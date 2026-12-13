@@ -1,5 +1,7 @@
 //! Structural/allocation budgets, not FPS. Synthetic 257-entry models only.
 //! OOM restriction: written, NOT RUN. No renderer override or service wiring.
+// Only the toggle fixture is used here; other gallery scenes are optional.
+#[allow(dead_code)] // Fixture module only, not this crate's test code or production.
 #[path = "../examples/support/gallery.rs"]
 mod gallery;
 use i_slint_backend_testing::ElementHandle;
