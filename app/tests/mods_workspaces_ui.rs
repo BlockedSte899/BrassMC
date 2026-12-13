@@ -95,9 +95,19 @@ fn mods_centered_workspaces_inline_scroll_and_controlled_switches() {
                     let recorded = intents.clone();
                     let weak = app.as_weak();
                     app.global::<ModsModel>().on_toggle(move |name, enabled| {
-                        recorded.borrow_mut().push((name.to_string(), enabled));
+                        let count = {
+                            let mut calls = recorded.borrow_mut();
+                            calls.push((name.to_string(), enabled));
+                            calls.len()
+                        };
+                        assert_eq!(
+                            count, 1,
+                            "duplicate toggle callback for {name} -> {enabled}"
+                        );
                         let app = weak.upgrade().unwrap();
-                        gallery::acknowledge_fixture_toggle(&app, &name, enabled).unwrap();
+                        gallery::acknowledge_fixture_toggle(&app, &name, enabled).unwrap_or_else(
+                            |error| panic!("fixture toggle {name} -> {enabled}: {error}"),
+                        );
                     });
                     turn().await;
                     let navigation = get(&app, "ModsTab::navigation");
@@ -331,6 +341,7 @@ fn mods_centered_workspaces_inline_scroll_and_controlled_switches() {
             }
         }
 
+        fixture_toggle_receipt_regressions(&app).await;
         gallery::show(&app, "settings-interface", "en", false).unwrap();
         let settings = app.global::<SettingsModel>();
         settings.set_autostart_known(true);
@@ -373,6 +384,185 @@ fn mods_centered_workspaces_inline_scroll_and_controlled_switches() {
     .unwrap();
     slint::run_event_loop().unwrap();
     assert!(done.get());
+}
+
+async fn receipt_scene(app: &AppWindow) -> ModelRc<mc_server_manager_lib::InstalledMod> {
+    gallery::show(app, "plugins-reference-long", "en", false).unwrap();
+    let _fixture = gallery::wire_plugins_demo(app);
+    turn().await; // Retire the previous source/scope before admitting a ticket.
+    app.global::<ModsModel>().get_installed()
+}
+
+fn receipt_state(
+    source: &ModelRc<mc_server_manager_lib::InstalledMod>,
+) -> Vec<(String, bool, String, String)> {
+    source
+        .iter()
+        .map(|row| {
+            (
+                row.name.to_string(),
+                row.enabled,
+                row.size_bytes.to_string(),
+                row.modified.to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn fixture_toggle_receipt_regressions(app: &AppWindow) {
+    let m = app.global::<ModsModel>();
+    let source = receipt_scene(app).await;
+    let name = source.row_data(0).unwrap().name;
+    let target = format!("{name}.disabled");
+    assert_eq!(
+        source.row_data(0).unwrap().icon.size().width,
+        0,
+        "empty-image reproduction"
+    );
+    assert!(
+        !source.iter().any(|row| row.name == target),
+        "not a collision fixture"
+    );
+    let initial = receipt_state(&source);
+    let scope = m.get_focus_scope();
+    let workspace = m.get_focus_workspace_revision();
+    let first = gallery::fixture_toggle_request(app, &name, false).unwrap();
+    let duplicate = gallery::fixture_toggle_request(app, &name, false).unwrap();
+    assert_eq!(
+        receipt_state(&source),
+        initial,
+        "admission alone cannot commit checked state"
+    );
+    assert_eq!(
+        get(app, "InstalledModRow::toggle").accessible_checked(),
+        Some(true)
+    );
+    first.acknowledge(app).unwrap();
+    assert_eq!(m.get_installed(), source, "no detached source model");
+    assert_eq!(m.get_focus_scope(), scope);
+    assert_eq!(m.get_focus_workspace_revision(), workspace);
+    assert_eq!(source.row_data(0).unwrap().name, target);
+    assert!(!source.row_data(0).unwrap().enabled);
+    assert_eq!(
+        get(app, "InstalledModRow::toggle").accessible_checked(),
+        Some(false)
+    );
+    let acknowledged = receipt_state(&source);
+    assert_eq!(&acknowledged[1..], &initial[1..], "no neighbour changed");
+    assert_eq!(
+        duplicate.acknowledge(app),
+        Err("Retired fixture scope/snapshot".to_owned()),
+        "one publication retires the other admitted ticket before row lookup"
+    );
+    assert!(
+        gallery::acknowledge_fixture_toggle(app, &name, false).is_err(),
+        "duplicate callback with the old exact name is not another acknowledgement"
+    );
+    assert_eq!(receipt_state(&source), acknowledged);
+    gallery::acknowledge_fixture_toggle(app, &target, true).unwrap();
+    assert_eq!(
+        receipt_state(&source),
+        initial,
+        "legitimate reverse acknowledgement"
+    );
+
+    // UI decoration/selection/filter notifications are not file-object changes.
+    // Commit must retain the LATEST presentation row, not copy admission's row.
+    for presentation in ["icon-labels", "selection", "filter"] {
+        let source = receipt_scene(app).await;
+        let mut row = source.row_data(0).unwrap();
+        let name = row.name.clone();
+        let pending = gallery::fixture_toggle_request(app, &name, false).unwrap();
+        match presentation {
+            "selection" => {
+                m.set_selecting(true);
+                row.selected = true;
+                m.set_selected_count(1);
+            }
+            "filter" => {
+                row.hidden = true;
+                m.set_visible_count(1);
+            }
+            _ => {
+                row.icon = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
+                    &[4u8, 5, 6, 255],
+                    1,
+                    1,
+                ));
+                row.display_name = "refreshed display label".into();
+                row.initial = "R".into();
+                row.size_text = "localized size label".into();
+            }
+        }
+        source.set_row_data(0, row.clone());
+        turn().await;
+        pending.acknowledge(app).unwrap();
+        let after = source.row_data(0).unwrap();
+        assert_eq!(after.name, format!("{name}.disabled"));
+        assert!(!after.enabled);
+        assert_eq!(after.display_name, row.display_name);
+        assert_eq!(after.initial, row.initial);
+        assert_eq!(after.size_text, row.size_text);
+        assert_eq!(after.selected, row.selected);
+        assert_eq!(after.hidden, row.hidden);
+        assert_eq!(after.icon.size(), row.icon.size());
+        if presentation == "icon-labels" {
+            let image = after.icon.to_rgba8().unwrap();
+            assert_eq!(image.as_slice()[0].r, 4);
+        }
+    }
+    // Every artifact field remains part of the receipt, independently of icons.
+    for changed in ["name", "enabled", "size-bytes", "modified"] {
+        let source = receipt_scene(app).await;
+        let mut row = source.row_data(0).unwrap();
+        let pending = gallery::fixture_toggle_request(app, &row.name, false).unwrap();
+        match changed {
+            "name" => row.name = "replacement.jar".into(),
+            "enabled" => row.enabled = false,
+            "size-bytes" => row.size_bytes = "999999".into(),
+            _ => row.modified = "replacement-file-stamp".into(),
+        }
+        source.set_row_data(0, row);
+        let replaced = receipt_state(&source);
+        assert!(
+            pending.acknowledge(app).is_err(),
+            "{changed} must retire the old receipt"
+        );
+        assert_eq!(
+            receipt_state(&source),
+            replaced,
+            "{changed}: failure cannot publish"
+        );
+    }
+    // Existing destination and destination created AFTER admission both fail
+    // closed, preserving the source and the separate disabled row.
+    for after_admission in [false, true] {
+        let source = receipt_scene(app).await;
+        let name = source.row_data(0).unwrap().name;
+        let pending =
+            after_admission.then(|| gallery::fixture_toggle_request(app, &name, false).unwrap());
+        let mut destination = source.row_data(1).unwrap();
+        destination.name = format!("{name}.disabled").into();
+        destination.enabled = false;
+        source.set_row_data(1, destination.clone());
+        let occupied = receipt_state(&source);
+        let error = if let Some(pending) = pending {
+            pending.acknowledge(app).unwrap_err()
+        } else {
+            match gallery::fixture_toggle_request(app, &name, false) {
+                Ok(_) => panic!("occupied destination was admitted"),
+                Err(error) => error,
+            }
+        };
+        assert_eq!(error, "Fixture destination already exists (no-clobber)");
+        assert!(gallery::fixture_toggle_request(app, &destination.name, true).is_err());
+        assert_eq!(receipt_state(&source), occupied);
+        assert_eq!(source.row_count(), 2);
+        assert_ne!(
+            source.row_data(0).unwrap().name,
+            source.row_data(1).unwrap().name
+        );
+    }
 }
 
 async fn toast_stack_sizes_to_single_wrapped_and_scrolling_content(app: &AppWindow) {

@@ -5928,7 +5928,7 @@ workspace/world transitions advance their scope even for ABA.
 
 Gallery Mods acknowledgements now have an explicit memory-only request ticket.
 Admission and acknowledgement both reject an occupied exact destination, missing/
-duplicate source, wrong status, source-model/row replacement or retired scope.
+duplicate source, wrong status, source-model/artifact-stamp replacement or retired scope.
 Both `foo.jar` and `foo.jar.disabled` may exist as distinct rows: neither direction
 may overwrite, merge or create duplicate names. A destination appearing while the
 request is pending is also refused. The immediate helper returns Result and uses
@@ -6120,6 +6120,53 @@ fmt/clippy success, 397 Rust lib tests passed and 1 failed; it is not a result f
 this patch. Native checkpoint remains 940×620/1280×820, EN/RU, normal verified ack,
 keyboard continuation, collisions, focus/workspace ABA and hidden cancellation.
 No new UI contract properties, callbacks, @testable or persistent formats.
+
+### CI26cc751: presentation rows are not artifact identity
+
+Source tracing distinguishes this failure from the earlier occupied filesystem
+fixture. `mods_workspaces_ui` shows two DIFFERENT filenames: the enabled
+`community-exploration-1.21.1.jar` and disabled `optional-community-tools.jar.disabled`.
+The first one's destination is absent; the immediate request/ack contains no
+await, source replacement or intervening model write. Both rows use default
+empty icons. The old acknowledgement compared the ENTIRE `InstalledMod` with its
+clone, including `icon`. In the cached pinned Slint1.18.1 source,
+`graphics/image.rs`674–691 has no `(ImageInner::None,ImageInner::None)` equality
+arm (fallback false); `Image` derives PartialEq. Thus that row comparison can
+reject an unchanged empty-icon row as "Changed fixture JAR or occupied
+destination". This does not establish duplicate pointer callbacks or a collision.
+
+Only the memory-only gallery receipt is changed: `FixtureArtifactStamp` compares
+the exact `name`, `enabled`, `size-bytes`, `modified` fields, not image/display/
+selection/filter state. A successful acknowledgement updates name/status on the
+LATEST source row, preserving newer icon, labels, selection and visibility.
+Source ModelRc identity, scope stamp, unique-source check, exact destination
+checks at admission AND completion, consume-by-value ticket and overlapping-ticket
+publication counter remain intact. Changed artifact and occupied destination now
+have distinct error strings. No icon is replaced merely to make equality pass.
+
+This fixture DTO has no filesystem object ID: same-name, same-metadata external
+replacement cannot be inferred from it. That limitation is not new authority;
+production still verifies its real file identity/readback/no-clobber transaction.
+There is no production Rust/Slint/callback/checked-state change here.
+
+The original workspace test retains its physical click, every layout/localized/
+state predicate, exact callback payload/count, full neighbour/status/selection
+comparison and unarmed-Space assertion. Its callback also diagnoses duplicates
+before acknowledgement. Additional headless regression source exercises default-
+empty-icon success, deferred icon/label/selection/filter updates, unchanged
+source/scope, reverse toggle, competing one-shot tickets and repeated old-name
+callbacks. Every artifact-stamp field change must reject without publishing.
+Separate admission-time and completion-time destination collisions preserve both
+exact rows and statuses, including the reverse direction.
+
+Dependent `toggle_focus_ui` and `virtual_lists_ui` use the same helper with empty
+icons, so this fixes their equivalent false rejection without weakening their
+scope/recycle/metadata/ABA/collision assertions. `mods_ui` records controlled
+intents only and has no receipt comparison. All these tests remain **NOT RUN**
+locally; the supplied CI lib success is not a result for this patch. Only direct
+rustfmt and local source/diff checks are permitted. Native behavior/visuals remain
+unverified; existing940×620/1280×820, EN/RU, dark/light checkpoint unchanged.
+No new UI contract properties, @testable, dependencies or persisted data formats.
 
 ### Flat filled segmented navigation
 

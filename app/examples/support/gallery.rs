@@ -103,11 +103,28 @@ fn plugin_fixture(
 // Match production's stable installed model: acknowledge only the exact live
 // filename, notify one row, and never detach the projection by replacing its
 // source. This function deliberately does not optimistically change the UI.
+#[derive(PartialEq, Eq)]
+struct FixtureArtifactStamp {
+    name: SharedString,
+    enabled: bool,
+    size_bytes: SharedString,
+    modified: SharedString,
+}
+impl FixtureArtifactStamp {
+    fn capture(row: &InstalledMod) -> Self {
+        Self {
+            name: row.name.clone(),
+            enabled: row.enabled,
+            size_bytes: row.size_bytes.clone(),
+            modified: row.modified.clone(),
+        }
+    }
+}
 pub struct FixtureToggle {
     stamp: mods_presentation::FocusStamp,
     lease: Option<mods_presentation::FocusLease>,
     source: ModelRc<InstalledMod>,
-    before: InstalledMod,
+    before: FixtureArtifactStamp,
     target: String,
     enabled: bool,
     version: std::rc::Rc<std::cell::Cell<u64>>,
@@ -164,7 +181,7 @@ pub fn fixture_toggle_request(
         stamp: mods_presentation::FocusStamp::capture(app),
         lease: mods_presentation::FocusLease::capture(app, name),
         source,
-        before: before.clone(),
+        before: FixtureArtifactStamp::capture(before),
         target,
         enabled,
         version,
@@ -189,8 +206,14 @@ impl FixtureToggle {
         let [(index, row)] = matches.as_slice() else {
             return Err("Retired fixture JAR".into());
         };
-        if row != &self.before || self.source.iter().any(|r| r.name == self.target) {
-            return Err("Changed fixture JAR or occupied destination (no-clobber)".into());
+        // InstalledMod includes presentation data, not just artifact identity.
+        // In pinned Slint 1.18.1 even two empty Images compare unequal. Icon,
+        // label, selection and filter updates must not retire a file receipt.
+        if FixtureArtifactStamp::capture(row) != self.before {
+            return Err("Changed fixture JAR".into());
+        }
+        if self.source.iter().any(|r| r.name == self.target) {
+            return Err("Fixture destination already exists (no-clobber)".into());
         }
         let focus = self
             .lease
