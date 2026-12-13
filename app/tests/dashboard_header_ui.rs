@@ -119,9 +119,9 @@ fn segment_fade(app: &AppWindow) {
     assert_eq!(
         paint[0],
         [
-            accent.red().into(),
-            accent.green().into(),
-            accent.blue().into()
+            f64::from(accent.red()),
+            f64::from(accent.green()),
+            f64::from(accent.blue())
         ]
     );
     app.global::<Motion>().set_reduced(false);
