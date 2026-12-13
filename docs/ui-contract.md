@@ -6064,6 +6064,63 @@ normal foreground ack; Hide/Show and activation loss (NO restoration expected);
 focus transferred before/after completion; Worlds same-turn ABA; held press,
 collision/error and rapid recycle. No source-level visual PASS is claimed.
 
+### CI1219abf: collision precondition versus actual rename focus
+
+The reported `timeout verified disabled keyboard handoff` does NOT by itself
+establish loss of native/logical focus. Source tracing found an invalid success
+fixture: the earlier pointer disable leaves `local.jar.disabled`; Delete is
+cancelled and explicitly asserts that file survives. Reinstalling `local.jar`
+uses `unique()` on the exact destination only, so both real variants exist at
+the later keyboard test. No intervening operation deletes that disabled file.
+`mods::toggle` therefore rejects `hard_link` to the occupied destination. The
+controller creates a readback receipt only on success; no valid disabled focus
+handoff is expected on this collision. Extending the timeout or acknowledging the
+row anyway would bypass the actual no-clobber contract.
+
+The success/hidden-focus scenarios now own a separate temporary fixture pair
+`keyboard-focus.jar` / `keyboard-focus.jar.disabled`, assert BOTH paths absent
+before creating it, and remove only their own fixture afterwards. The original
+`local.jar` pair is retained and its bytes are compared before/after the helper,
+so later legacy collision/cancellation checks keep the same fixture and assertions.
+Production file identity, no-clobber, receipt and focus-lease guards are unchanged.
+
+The success path now separates the stages deterministically using existing work-
+publication and post-list gates: real filesystem success and unchanged payload;
+exact reserved readback/receipt and live lease; accepted listing with matching
+verified file identity; stable source ModelRc/FilterModel; exactly one new restore
+ticket; exact disabled row/status and genuine keyboard focus ring; Tab to that
+row's Update, Backtab, Space and real reverse rename. Failure diagnostics expose
+the ticket/target/scope/owner/pointer/observer rather than silently attributing a
+filesystem error to focus. No timeout is lengthened.
+
+There is also a distinct headless presentation ordering issue. Production
+`render_installed` reconciles by exact filename: rename removes the old delegate
+and inserts the new key; it is not the old gallery's in-place row change.
+The pinned repeater drops removed instances and instantiates/initializes new
+ListView delegates during tree/layout visitation. The default testing backend
+event loop services timers/events but has no native redraw pass. Polling only
+`focused-toggle-name` does not drive this materialization. The focus wait now
+passively queries fresh viewport delegates (as the existing mock-time focus test
+already does) and requires both the exact reported owner and an actual focus
+ring. It never sets focus, scroll, checked state or an acknowledgement. This is
+fixture event/frame driving, not a production renderer change or evidence that
+this was the cause of the supplied CI timeout.
+
+Additional production headless regression source holds the accepted listing
+after successful real write/report, then transfers focus to the filter, performs
+focus ABA, or changes Installed→Search→Installed. All must reconcile the disabled
+file without issuing a restore ticket or stealing focus. A real occupied-
+destination case must preserve both payloads/statuses, report the no-clobber
+error, and publish no handoff. Hide/Show ordering checks use the same isolated
+pair and preserve the intentional cancellation policy above.
+
+These changes are source-only locally: all tests/compilation/clippy remain
+**NOT RUN** under the OOM restriction. The user-reported prior CI result was
+fmt/clippy success, 397 Rust lib tests passed and 1 failed; it is not a result for
+this patch. Native checkpoint remains 940×620/1280×820, EN/RU, normal verified ack,
+keyboard continuation, collisions, focus/workspace ABA and hidden cancellation.
+No new UI contract properties, callbacks, @testable or persistent formats.
+
 ### Flat filled segmented navigation
 
 DashboardTab is shared by dashboard server tabs, Mods Installed/Search, Players

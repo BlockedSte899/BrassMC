@@ -292,6 +292,58 @@ fn key(app: &AppWindow, text: impl Into<slint::SharedString>) {
     app.window()
         .dispatch_event(WindowEvent::KeyReleased { text });
 }
+fn installed_toggle(app: &AppWindow, name: &str) -> Option<ElementHandle> {
+    // A passive tree walk materializes the current ListView viewport. The
+    // testing backend processes timers/events, but has no native redraw pass.
+    // Do NOT repair this with a focus/scroll setter or synthetic acknowledgement.
+    ElementHandle::find_by_element_id(app, "ModsTab::installed-row")
+        .find(|row| row.accessible_label().as_deref() == Some(name))?
+        .query_descendants()
+        .match_id("InstalledModRow::toggle")
+        .find_first()
+}
+fn installed_toggle_focused(app: &AppWindow, name: &str) -> bool {
+    let actual = installed_toggle(app, name).is_some_and(|toggle| {
+        toggle
+            .query_descendants()
+            .match_id("ConfigSwitch::focus-ring")
+            .find_first()
+            .is_some()
+    });
+    actual && app.global::<ModsModel>().get_focused_toggle_name() == name
+}
+fn focus_installed_toggle(app: &AppWindow, name: &str) {
+    let m = app.global::<ModsModel>();
+    let index = m
+        .get_installed_rows()
+        .iter()
+        .position(|r| r.name == name)
+        .unwrap();
+    click(app, "ModsTab::installed-query");
+    key(app, Key::Tab); // Clear search.
+    key(app, Key::Tab); // First controlled row switch.
+    for _ in 0..index {
+        for _ in 0..3 {
+            key(app, Key::Tab);
+        }
+    }
+    assert_eq!(m.get_focused_toggle_name(), name);
+    assert!(
+        installed_toggle_focused(app, name),
+        "real keyboard owner: {name}"
+    );
+}
+fn toggle_focus_state(app: &AppWindow) -> String {
+    let m = app.global::<ModsModel>();
+    format!(
+        "focused={:?}, ticket={}, target={:?}, index={}, scope={:?}/{:?}, workspace={}, owner={}/{}, pointer={}/{}, observer={}/{}, error={:?}",
+        m.get_focused_toggle_name(), m.get_toggle_focus_ticket(), m.get_toggle_focus_name(),
+        m.get_toggle_focus_index(), m.get_focus_scope(), m.get_toggle_focus_scope(),
+        m.get_focus_workspace_revision(), m.get_focus_owner_revision(), m.get_toggle_focus_owner(),
+        m.get_focus_pointer_serial(), m.get_toggle_focus_pointer(),
+        m.get_focus_observer_serial(), m.get_toggle_focus_observer(), m.get_error(),
+    )
+}
 fn edit(app: &AppWindow, id: &str, text: &str) {
     click(app, id);
     app.window().dispatch_event(WindowEvent::KeyPressed {
@@ -935,69 +987,30 @@ pub(crate) async fn checks() {
     let _ = late.send(Some(local.clone()));
     settled(&app).await;
     assert!(!root.join("alpha/mods/local (2).jar").exists());
-    // Admission persists inside an already-running blocking transaction even
-    // when the UI cancels it and changes the selected server.
-    // First prove ordinary keyboard continuation through the REAL no-clobber
-    // write, reserved readback and accepted listing (no gallery acknowledgement).
-    show_installed(&app);
-    let m = app.global::<ModsModel>();
-    let index = m
-        .get_installed_rows()
-        .iter()
-        .position(|r| r.name == "local.jar")
-        .unwrap();
-    click(&app, "ModsTab::installed-query");
-    key(&app, Key::Tab); // Clear search.
-    key(&app, Key::Tab); // First controlled row switch.
-    for _ in 0..index {
-        for _ in 0..3 {
-            key(&app, Key::Tab);
-        }
-    }
-    assert_eq!(m.get_focused_toggle_name(), "local.jar");
-    key(&app, " ");
-    settled(&app).await;
-    until("verified disabled keyboard handoff", || {
-        m.get_focused_toggle_name() == "local.jar.disabled"
-    })
-    .await;
-    assert!(root.join("alpha/mods/local.jar.disabled").exists());
-    key(&app, Key::Tab);
-    let acknowledged = ElementHandle::find_by_element_id(&app, "ModsTab::installed-row")
-        .find(|r| r.accessible_label().as_deref() == Some("local.jar.disabled"))
-        .unwrap();
-    let update = acknowledged
-        .query_descendants()
-        .match_id("InstalledModRow::update")
-        .find_first()
-        .unwrap();
-    assert_eq!(
-        update
-            .query_descendants()
-            .match_id("FileAction::probe-focus")
-            .find_first()
-            .unwrap()
-            .accessible_label()
-            .as_deref(),
-        Some("focused")
-    );
-    key(&app, Key::Backtab);
-    assert_eq!(m.get_focused_toggle_name(), "local.jar.disabled");
-    key(&app, " ");
-    settled(&app).await;
-    until("verified enabled keyboard handoff", || {
-        m.get_focused_toggle_name() == "local.jar"
-    })
-    .await;
-    assert!(root.join("alpha/mods/local.jar").exists());
-    hidden_toggle_focus_checks(
+    // local.jar.disabled intentionally survives the earlier pointer toggle and
+    // cancelled Delete; reinstalling local.jar did NOT remove that destination.
+    // Preserve BOTH exact files for the original collision/cancellation checks.
+    let original_enabled = fs::read(root.join("alpha/mods/local.jar")).unwrap();
+    let original_disabled = fs::read(root.join("alpha/mods/local.jar.disabled")).unwrap();
+    keyboard_toggle_focus_checks(
         &app,
         &core,
         _bridge.mods_view(),
+        &root,
         &publication,
         &focus_listing_gate,
     )
     .await;
+    assert_eq!(
+        fs::read(root.join("alpha/mods/local.jar")).unwrap(),
+        original_enabled
+    );
+    assert_eq!(
+        fs::read(root.join("alpha/mods/local.jar.disabled")).unwrap(),
+        original_disabled
+    );
+    // Admission persists inside an already-running blocking transaction even
+    // when the UI cancels it and changes the selected server.
     let barrier = Arc::new(Gate::new());
     *gate.lock().unwrap() = Some(barrier.clone());
     show_installed(&app);
@@ -1976,6 +1989,288 @@ fn replace_equal_metadata(path: &std::path::Path, saved: &std::path::Path) {
     assert_eq!(actual.modified().unwrap(), modified);
 }
 
+const FOCUS_JAR: &str = "keyboard-focus.jar";
+const FOCUS_DISABLED: &str = "keyboard-focus.jar.disabled";
+
+async fn keyboard_toggle_focus_checks(
+    app: &AppWindow,
+    core: &CoreState,
+    controller: &ModsController,
+    root: &std::path::Path,
+    publication: &PublicationSlot,
+    listing_gate: &Arc<Mutex<Option<Arc<Gate>>>>,
+) {
+    let enabled = root.join("alpha/mods").join(FOCUS_JAR);
+    let disabled = root.join("alpha/mods").join(FOCUS_DISABLED);
+    assert!(
+        !enabled.exists() && !disabled.exists(),
+        "fresh success fixture, NOT local.jar's occupied destination"
+    );
+    jar(
+        &enabled,
+        &[("fixture", b"isolated real keyboard transaction")],
+    );
+    show_installed(app);
+    let m = app.global::<ModsModel>();
+    m.invoke_refresh();
+    settled(app).await;
+    let source = m.get_installed();
+    let projection = m.get_installed_rows();
+    let neighbours = installed_state(app)
+        .into_iter()
+        .filter(|(name, _)| name != FOCUS_JAR && name != FOCUS_DISABLED)
+        .collect::<Vec<_>>();
+    focus_installed_toggle(app, FOCUS_JAR);
+    assert_eq!(m.get_focused_toggle_name(), FOCUS_JAR);
+    let ticket = m.get_toggle_focus_ticket();
+    let original_bytes = fs::read(&enabled).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    *publication.lock().unwrap() = Some(("work", tx));
+    key(app, " ");
+    // Hold the REAL transaction completion, not a fake row acknowledgement.
+    let publish = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(m.get_busy());
+    assert!(!enabled.exists());
+    assert_eq!(fs::read(&disabled).unwrap(), original_bytes);
+    let scope = controller.scope().unwrap();
+    let readback = mods::Installed::read(&scope.identity, FOCUS_DISABLED).unwrap();
+    assert!(!readback.enabled);
+    assert!(source.iter().any(|r| r.name == FOCUS_JAR && r.enabled));
+    let listed = Arc::new(Gate::new());
+    *listing_gate.lock().unwrap() = Some(listed.clone());
+    publish();
+    until("verified toggle listing held", || {
+        listed.entered.load(Ordering::Acquire)
+    })
+    .await;
+    let prepared = {
+        let d = controller.session();
+        d.toggle_focus.as_ref().is_some_and(|receipt| {
+            receipt.stamp.matches(app)
+                && receipt.after.matches_verified(&readback)
+                && d.installed
+                    .get(FOCUS_JAR)
+                    .is_some_and(|old| old.matches_verified(&receipt.before))
+                && receipt
+                    .lease
+                    .prepare(app, FOCUS_JAR, FOCUS_DISABLED, false)
+                    .is_some()
+        })
+    };
+    listed.release();
+    assert!(
+        prepared,
+        "verified receipt/lease before reconciliation: {}",
+        toggle_focus_state(app)
+    );
+    settled(app).await;
+    assert_eq!(source, m.get_installed(), "stable authoritative source");
+    assert_eq!(
+        projection,
+        m.get_installed_rows(),
+        "same filtered projection"
+    );
+    assert!(!source.iter().any(|r| r.name == FOCUS_JAR));
+    assert_eq!(
+        source
+            .iter()
+            .filter(|r| r.name == FOCUS_DISABLED && !r.enabled)
+            .count(),
+        1
+    );
+    assert!(
+        controller
+            .session()
+            .installed
+            .get(FOCUS_DISABLED)
+            .is_some_and(|accepted| accepted.matches_verified(&readback)),
+        "accepted listing must match reserved readback"
+    );
+    assert_eq!(
+        m.get_toggle_focus_ticket(),
+        ticket.wrapping_add(1),
+        "verified handoff was published: {}",
+        toggle_focus_state(app)
+    );
+    until(
+        &format!(
+            "verified disabled keyboard handoff: {}",
+            toggle_focus_state(app)
+        ),
+        || installed_toggle_focused(app, FOCUS_DISABLED),
+    )
+    .await;
+    assert!(disabled.exists());
+    assert_eq!(
+        installed_toggle(app, FOCUS_DISABLED)
+            .unwrap()
+            .accessible_checked(),
+        Some(false)
+    );
+    assert_eq!(
+        ElementHandle::find_by_element_id(app, "ConfigSwitch::focus-ring").count(),
+        1,
+        "no cross-row keyboard focus"
+    );
+    key(app, Key::Tab);
+    let acknowledged = ElementHandle::find_by_element_id(app, "ModsTab::installed-row")
+        .find(|r| r.accessible_label().as_deref() == Some(FOCUS_DISABLED))
+        .unwrap();
+    let update = acknowledged
+        .query_descendants()
+        .match_id("InstalledModRow::update")
+        .find_first()
+        .unwrap();
+    assert_eq!(
+        update
+            .query_descendants()
+            .match_id("FileAction::probe-focus")
+            .find_first()
+            .unwrap()
+            .accessible_label()
+            .as_deref(),
+        Some("focused")
+    );
+    key(app, Key::Backtab);
+    assert_eq!(m.get_focused_toggle_name(), FOCUS_DISABLED);
+    key(app, " ");
+    settled(app).await;
+    until("verified enabled keyboard handoff", || {
+        installed_toggle_focused(app, FOCUS_JAR)
+    })
+    .await;
+    assert!(enabled.exists() && !disabled.exists());
+    assert_eq!(fs::read(&enabled).unwrap(), original_bytes);
+    keyboard_toggle_focus_retirement_checks(app, controller, root, publication, listing_gate).await;
+    hidden_toggle_focus_checks(app, core, controller, publication, listing_gate).await;
+    // Remove ONLY the fixture created above, never the pre-existing local pair.
+    assert!(enabled.exists() && !disabled.exists());
+    fs::remove_file(enabled).unwrap();
+    m.invoke_refresh();
+    settled(app).await;
+    assert_eq!(
+        installed_state(app),
+        neighbours,
+        "no other mod's identity/status changed"
+    );
+}
+
+// Retire a real rename's focus lease AFTER its report, BEFORE its accepted
+// listing. The file transaction succeeds; user ownership/context must still win.
+async fn keyboard_toggle_focus_retirement_checks(
+    app: &AppWindow,
+    controller: &ModsController,
+    root: &std::path::Path,
+    publication: &PublicationSlot,
+    listing_gate: &Arc<Mutex<Option<Arc<Gate>>>>,
+) {
+    let m = app.global::<ModsModel>();
+    let enabled = root.join("alpha/mods").join(FOCUS_JAR);
+    let disabled = root.join("alpha/mods").join(FOCUS_DISABLED);
+    for retirement in ["filter", "focus-aba", "workspace-aba"] {
+        focus_installed_toggle(app, FOCUS_JAR);
+        let ticket = m.get_toggle_focus_ticket();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *publication.lock().unwrap() = Some(("work", tx));
+        key(app, " ");
+        let publish = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!enabled.exists() && disabled.exists());
+        let held = Arc::new(Gate::new());
+        *listing_gate.lock().unwrap() = Some(held.clone());
+        publish();
+        until("retired focus listing held", || {
+            held.entered.load(Ordering::Acquire)
+        })
+        .await;
+        assert!(!m.get_busy());
+        assert!(controller.session().toggle_focus.is_some());
+        match retirement {
+            "focus-aba" => {
+                key(app, Key::Tab);
+                key(app, Key::Backtab);
+                assert!(
+                    installed_toggle_focused(app, FOCUS_JAR),
+                    "ABA returns to the same exact old name"
+                );
+            }
+            "workspace-aba" => {
+                // No provider request needed to retire the installed workspace.
+                show_search(app);
+                show_installed(app);
+                click(app, "ModsTab::installed-query");
+            }
+            _ => click(app, "ModsTab::installed-query"),
+        }
+        held.release();
+        settled(app).await;
+        // Passive materialization is necessary on the rejection path too:
+        // otherwise a deferred accidental restore could go unobserved.
+        let _ = installed_toggle(app, FOCUS_DISABLED);
+        turn().await;
+        assert_eq!(m.get_toggle_focus_ticket(), ticket, "{retirement}");
+        assert!(
+            !installed_toggle_focused(app, FOCUS_DISABLED),
+            "{retirement}"
+        );
+        assert!(controller.session().toggle_focus.is_none());
+        assert!(m
+            .get_installed()
+            .iter()
+            .any(|r| r.name == FOCUS_DISABLED && !r.enabled));
+        assert!(!enabled.exists() && disabled.exists());
+        if retirement != "focus-aba" {
+            key(app, "user owns filter");
+            assert_eq!(m.get_installed_query(), "user owns filter", "{retirement}");
+            m.invoke_installed_query_edited("".into());
+        }
+        // Return the fixture to its original status through the real service.
+        m.invoke_toggle(FOCUS_DISABLED.into(), true);
+        settled(app).await;
+        assert!(enabled.exists() && !disabled.exists());
+    }
+    // Both exact variants are real files. Collision must not be treated as
+    // acknowledgement or converted into a presentation-only checked assignment.
+    let original = fs::read(&enabled).unwrap();
+    let occupied = b"separate destination, must not be overwritten";
+    fs::write(&disabled, occupied).unwrap();
+    m.invoke_refresh();
+    settled(app).await;
+    focus_installed_toggle(app, FOCUS_JAR);
+    let ticket = m.get_toggle_focus_ticket();
+    key(app, " ");
+    settled(app).await;
+    assert!(m.get_error().contains("without overwriting destination"));
+    assert_eq!(fs::read(&enabled).unwrap(), original);
+    assert_eq!(fs::read(&disabled).unwrap(), occupied);
+    assert_eq!(m.get_toggle_focus_ticket(), ticket);
+    assert!(controller.session().toggle_focus.is_none());
+    assert_eq!(
+        m.get_installed()
+            .iter()
+            .filter(|r| r.name == FOCUS_JAR && r.enabled)
+            .count(),
+        1
+    );
+    assert_eq!(
+        m.get_installed()
+            .iter()
+            .filter(|r| r.name == FOCUS_DISABLED && !r.enabled)
+            .count(),
+        1
+    );
+    assert!(!installed_toggle_focused(app, FOCUS_DISABLED));
+    fs::remove_file(disabled).unwrap();
+    m.invoke_dismiss_error();
+    m.invoke_refresh();
+    settled(app).await;
+}
+
 // Both real finish_work orderings, with the accepted filesystem snapshot held
 // AFTER its read. Hiding intentionally cancels focus, not durable work/reporting.
 async fn hidden_toggle_focus_checks(
@@ -1994,7 +2289,7 @@ async fn hidden_toggle_focus_checks(
         let index = m
             .get_installed_rows()
             .iter()
-            .position(|r| r.name == "local.jar")
+            .position(|r| r.name == FOCUS_JAR)
             .unwrap();
         click(app, "ModsTab::installed-query");
         key(app, Key::Tab);
@@ -2004,7 +2299,7 @@ async fn hidden_toggle_focus_checks(
                 key(app, Key::Tab);
             }
         }
-        assert_eq!(m.get_focused_toggle_name(), "local.jar");
+        assert_eq!(m.get_focused_toggle_name(), FOCUS_JAR);
         let ticket = m.get_toggle_focus_ticket();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         *publication.lock().unwrap() = Some(("work", tx));
@@ -2027,10 +2322,7 @@ async fn hidden_toggle_focus_checks(
         if listing_first {
             held.release();
             settled(app).await;
-            assert!(m
-                .get_installed()
-                .iter()
-                .any(|r| r.name == "local.jar.disabled"));
+            assert!(m.get_installed().iter().any(|r| r.name == FOCUS_DISABLED));
         }
         core.ui_visible.store(true, Ordering::Release);
         click(app, "ModsTab::installed-query"); // User owns focus before report.
@@ -2061,12 +2353,12 @@ async fn hidden_toggle_focus_checks(
         m.invoke_installed_query_edited("".into());
         m.invoke_window_shown(); // Report/continuation cannot replay.
         assert_eq!(m.get_toggle_focus_ticket(), ticket);
-        m.invoke_toggle("local.jar.disabled".into(), true);
+        m.invoke_toggle(FOCUS_DISABLED.into(), true);
         settled(app).await;
         assert!(m
             .get_installed()
             .iter()
-            .any(|r| r.name == "local.jar" && r.enabled));
+            .any(|r| r.name == FOCUS_JAR && r.enabled));
     }
 }
 
