@@ -53,6 +53,36 @@ fn click(a: &AppWindow, item: &ElementHandle) {
         button: PointerEventButton::Left,
     });
 }
+fn inside(item: &ElementHandle, viewport: &ElementHandle) {
+    let p = item.absolute_position();
+    let s = item.size();
+    let v = viewport.absolute_position();
+    let vs = viewport.size();
+    assert!(
+        p.x >= v.x - 0.1
+            && p.y >= v.y - 0.1
+            && p.x + s.width <= v.x + vs.width + 0.1
+            && p.y + s.height <= v.y + vs.height + 0.1,
+        "keyboard must reveal the whole live row/card: {p:?}+{s:?} inside {v:?}+{vs:?}"
+    );
+}
+fn installed_row(a: &AppWindow, index: usize) -> ElementHandle {
+    let name = format!("fixture-{index:03}-Ж.jar");
+    ElementHandle::find_by_element_id(a, "ModsTab::installed-row")
+        .find(|item| item.accessible_label().as_deref() == Some(name.as_str()))
+        .unwrap_or_else(|| panic!("missing live installed row {index}"))
+}
+fn server_card(a: &AppWindow, index: usize) -> ElementHandle {
+    let name = format!("Server-{index:03}-Ж");
+    ElementHandle::find_by_element_id(a, "ServersScreen::card")
+        .find(|item| {
+            item.query_descendants()
+                .match_id("ServerCard::name")
+                .find_first()
+                .is_some_and(|n| n.accessible_label().as_deref() == Some(name.as_str()))
+        })
+        .unwrap_or_else(|| panic!("missing live server card {index}"))
+}
 fn installed(a: &AppWindow) {
     let m = a.global::<ModsModel>();
     m.set_ready(true);
@@ -135,6 +165,15 @@ fn installed(a: &AppWindow) {
         m.get_installed_scroll_y().abs() < 0.1,
         "short view clamps offset"
     );
+    last.hidden = true;
+    source.set_row_data(256, last.clone());
+    m.set_visible_count(0);
+    e(a, "ModsTab::no-installed-matches");
+    assert!(names(a, "InstalledModRow::name").is_empty());
+    assert_eq!(m.get_installed_rows().row_count(), 0);
+    assert!(m.get_installed_scroll_y().abs() < 0.1);
+    last.hidden = false;
+    source.set_row_data(256, last.clone());
     for index in 0..256 {
         let mut row = source.row_data(index).unwrap();
         row.hidden = false;
@@ -168,9 +207,46 @@ fn installed(a: &AppWindow) {
     key(a, Key::End);
     key(a, " ");
     assert_eq!(calls.borrow().last().unwrap().0, last.name.as_str());
+    inside(&installed_row(a, 256), &e(a, "ModsTab::installed-list"));
+    key(a, Key::Backtab); // Conditional Delete in the previous virtual row.
+    let previous = installed_row(a, 255);
+    inside(&previous, &e(a, "ModsTab::installed-list"));
+    let delete = previous
+        .query_descendants()
+        .match_id("InstalledModRow::delete")
+        .find_first()
+        .unwrap();
+    assert_eq!(
+        delete
+            .query_descendants()
+            .match_id("FileAction::probe-focus")
+            .find_first()
+            .unwrap()
+            .accessible_label()
+            .as_deref(),
+        Some("focused")
+    );
+    key(a, Key::Tab);
+    key(a, " ");
+    assert_eq!(calls.borrow().last().unwrap().0, last.name.as_str());
     key(a, Key::Home);
     key(a, " ");
     assert_eq!(calls.borrow().last().unwrap().0, "fixture-000-Ж.jar");
+    // Reflow the existing conditional workspace, not an always-mounted
+    // replacement. Reacquire live handles after each geometry change.
+    let original = a.window().size();
+    for (width, height) in [(1280., 820.), (940., 620.)] {
+        a.window().set_size(slint::LogicalSize::new(width, height));
+        key(a, Key::End);
+        key(a, " ");
+        assert_eq!(calls.borrow().last().unwrap().0, last.name.as_str());
+        inside(&installed_row(a, 256), &e(a, "ModsTab::installed-list"));
+        key(a, Key::Home);
+        key(a, " ");
+        assert_eq!(calls.borrow().last().unwrap().0, "fixture-000-Ж.jar");
+        inside(&installed_row(a, 0), &e(a, "ModsTab::installed-list"));
+    }
+    a.window().set_size(original);
     let selected = Rc::new(RefCell::new(Vec::new()));
     let recorded = selected.clone();
     m.on_select_row(move |name| recorded.borrow_mut().push(name.to_string()));
@@ -184,6 +260,10 @@ fn installed(a: &AppWindow) {
     key(a, Key::Backtab);
     key(a, " ");
     assert_eq!(selected.borrow().last().unwrap(), "fixture-255-Ж.jar");
+    inside(&installed_row(a, 255), &e(a, "ModsTab::installed-list"));
+    key(a, Key::Tab);
+    key(a, " ");
+    assert_eq!(selected.borrow().last().unwrap(), last.name.as_str());
     m.set_selecting(false);
 }
 fn servers(a: &AppWindow) {
@@ -245,15 +325,74 @@ fn servers(a: &AppWindow) {
     key(a, Key::End);
     key(a, Key::Return);
     assert_eq!(opened.borrow().last().unwrap(), "server-256");
+    inside(&server_card(a, 256), &e(a, "ServersScreen::grid"));
     key(a, Key::Home);
     key(a, Key::Return);
     assert_eq!(opened.borrow().last().unwrap(), "server-000");
+    inside(&server_card(a, 0), &e(a, "ServersScreen::grid"));
     key(a, Key::RightArrow);
     key(a, Key::Return);
     assert_eq!(opened.borrow().last().unwrap(), "server-001");
     key(a, Key::LeftArrow);
     key(a, Key::Return);
     assert_eq!(opened.borrow().last().unwrap(), "server-000");
+    let original = a.window().size();
+    for (width, height, columns) in [(1536., 820., 4), (940., 620., 2), (1280., 820., 3)] {
+        // Reflow can recycle grid-row delegates. Enter the fresh first card
+        // with a real pointer, then prove keyboard reveal without scrolling
+        // or assigning focus/offsets from this test.
+        a.window().set_size(slint::LogicalSize::new(width, height));
+        let geometry = metrics(a, "ServersScreen::grid-metrics");
+        assert_eq!(geometry[1], columns as f64);
+        click(a, &e(a, "ServerCard::area"));
+        key(a, Key::End);
+        key(a, Key::Return);
+        assert_eq!(opened.borrow().last().unwrap(), "server-256");
+        inside(&server_card(a, 256), &e(a, "ServersScreen::grid"));
+        key(a, Key::UpArrow);
+        key(a, Key::Return);
+        assert_eq!(
+            opened.borrow().last().unwrap(),
+            &format!("server-{:03}", 256 - columns)
+        );
+        inside(&server_card(a, 256 - columns), &e(a, "ServersScreen::grid"));
+        key(a, Key::Home);
+        key(a, Key::PageDown);
+        let step = columns
+            * ((geometry[3] / 166.).floor() as usize)
+                .saturating_sub(1)
+                .max(1);
+        key(a, Key::Return);
+        assert_eq!(
+            opened.borrow().last().unwrap(),
+            &format!("server-{step:03}")
+        );
+        inside(&server_card(a, step), &e(a, "ServersScreen::grid"));
+        key(a, Key::Home);
+    }
+    a.window().set_size(original);
+    click(a, &e(a, "ServerCard::area"));
+    key(a, Key::End);
+    // Nonempty→empty destroys the conditional ListView. Its local request
+    // state must retire with it, without retaining stale delegate handles.
+    let snapshot = model.iter().collect::<Vec<_>>();
+    a.global::<ServersModel>()
+        .set_items(ModelRc::new(VecModel::from(vec![snapshot[0].clone()])));
+    inside(&server_card(a, 0), &e(a, "ServersScreen::grid"));
+    assert!(a.global::<ServersModel>().get_scroll_y().abs() < 0.1);
+    a.global::<ServersModel>().set_items(ModelRc::default());
+    e(a, "ServersScreen::empty");
+    assert_eq!(
+        ElementHandle::find_by_element_id(a, "ServersScreen::grid").count(),
+        0
+    );
+    a.global::<ServersModel>()
+        .set_items(ModelRc::new(VecModel::from(snapshot)));
+    click(a, &e(a, "ServerCard::area"));
+    key(a, Key::End);
+    key(a, Key::Return);
+    assert_eq!(opened.borrow().last().unwrap(), "server-256");
+    inside(&server_card(a, 256), &e(a, "ServersScreen::grid"));
 }
 #[test]
 fn large_lists_bound_delegate_work_and_preserve_order_filter_focus_and_scroll() {

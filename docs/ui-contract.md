@@ -5760,6 +5760,53 @@ content-y; actual viewport height. They expose neither document/settings content
 nor new @testable properties. Constructor counters (unlike visible-element
 search counts alone) can detect accidental eager instantiation.
 
+### CI3c68f2d conditional-ID scope repair
+
+The pinned compiler's `lookup.rs::IdLookup` (lines380–418) skips repeated/`if`
+subtrees when searching from an outer scope; a runtime `if` guard in a function
+does NOT make a conditional element ID visible. `resolving.rs`2585–2586 emits the
+reported `Cannot access id 'grid'`. Context7's1.18.1 name-resolution/functions
+documentation and the cached exact compiler/widget sources were checked.
+
+`ServersScreen::grid.focus-card()` and
+`ModsTab::installed-list.focus-row()` now own their request index/ticket/last
+state INSIDE the respective ListView. Their own `self.content-y`,
+`self.visible-height` and current column count drive the unchanged reveal math.
+Only descendants call these functions through their visible ancestor ID.
+Unconditional outer screen functions no longer reach into either conditional
+workspace; pending requests retire with that workspace, while the existing
+two-way global scroll offsets retain their prior lifetime. The direct native
+ListView repeaters, filtered model and constructor budgets are unchanged.
+
+The same audit found outer `InstalledModRow` accesses to conditional `select`
+and `delete`, not just the analogous Installed ListView access. Conditional
+controls now receive focus locally through their own init/ticket handlers and
+acknowledge only a matching request; the unconditional switch keeps its original
+handler. The row observes selection focus through a private bool rather than
+dereferencing an absent checkbox. Control IDs, conditional existence, admission,
+callbacks, normal/reverse Tab ordering and keyboard focus styling are retained.
+No public Rust/Slint contract or @testable property is added by this repair.
+
+A read-only lexical guard in `.opencode/tmp/ci-3c68f2d-scope-audit.pl` checked all
+`app/ui/*.slint` local-ID references across `if`/`for` and popup boundaries.
+Against the original two files it reproduced17 invalid reference occurrences
+(grid7, installed-list6, selection3, Delete1); against the repaired tree it found
+none. It also rejects popup-local `popup.is-open`; the existing outer
+`root.popup-open` split and popup-local option/reveal/probe scopes are unchanged.
+This is a source guard, NOT a Slint parser, compiler, inherited-API check or
+behavioral proof. Existing Players/Settings ListView references stay local and
+need no changes.
+
+`virtual_lists_ui.rs` retains ALL257-entry/order/constructor-budget/rapid-wheel/
+status/restore checks. Added whole-row/card bounds after actual Home/End,
+reverse Tab into conditional Delete, forward/reverse selection traversal,
+zero-match filtering and recovery, geometry reflow (Servers2/3/4 columns),
+current-column Up/PageDown navigation, and nonempty→empty→257 remounting.
+For grid reflow, a real pointer enters a fresh delegate before the keyboard
+proof; these tests do NOT establish automatic focus retention when a resize
+destroys the focused delegate. No setter/wheel reveal repairs a failed keyboard
+assertion. Tests, compilation/clippy and native GUI remain NOT RUN (OOM).
+
 Written evidence, ALL NOT RUN:
 - Pure adapter unit regression with257 entries, exact source order/status/
   selection, updates/removal and a256-row hidden prefix.

@@ -165,18 +165,6 @@ export component ServersScreen inherits Rectangle {
     private property <string> pending-name;
     private property <int> server-count: ServersModel.items.length;
     private property <int> card-creations;
-    private property <int> focus-index: -1;
-    private property <int> focus-ticket;
-    private property <bool> focus-last;
-    function focus-card(index: int,last: bool) {
-        if index >= 0 && index < root.server-count {
-            root.focus-index = index; root.focus-last = last;
-            let top = floor(index / grid.cols) * 166px;
-            if top + grid.content-y < 0px { grid.content-y = -top; }
-            else if top + 150px + grid.content-y > grid.visible-height { grid.content-y = grid.visible-height - top - 150px; }
-            root.focus-ticket += 1;
-        }
-    }
     private property <bool> light: Theme.surface0.red + Theme.surface0.green + Theme.surface0.blue > 384;
     VerticalLayout { padding-left: 20px; padding-right: 20px; padding-top: 24px; padding-bottom: 24px; spacing: 20px;
         header := HorizontalLayout { min-height: 48px; max-height: 48px; vertical-stretch: 0; spacing: 8px;
@@ -215,6 +203,20 @@ export component ServersScreen inherits Rectangle {
         if root.server-count == 0 : Rectangle { vertical-stretch: 1; }
         if root.server-count > 0 : Rectangle { vertical-stretch: 1; min-height: 50px;
         grid := ListView {
+            // This ListView lives inside an `if` component. Keep all viewport
+            // access/request state here; an outer function cannot name `grid`.
+            private property <int> focus-index: -1;
+            private property <int> focus-ticket;
+            private property <bool> focus-last;
+            function focus-card(index: int,last: bool) {
+                if index >= 0 && index < root.server-count {
+                    self.focus-index = index; self.focus-last = last;
+                    let top = floor(index / self.cols) * 166px;
+                    if top + self.content-y < 0px { self.content-y = -top; }
+                    else if top + 150px + self.content-y > self.visible-height { self.content-y = self.visible-height - top - 150px; }
+                    self.focus-ticket += 1;
+                }
+            }
             // Put the scrollbar in the existing20px page margin, like the web
             // page scroller. Cards retain the FULL legacy grid width.
             x: 0px; y: 0px; width: parent.width + 10px; height: parent.height;
@@ -241,9 +243,9 @@ export component ServersScreen inherits Rectangle {
                 accessible-item-index: slot.i; accessible-item-count: root.server-count;
                 list-index: slot.i; list-count: root.server-count; list-columns: grid.cols;
                 page-step: grid.cols * max(1,floor(grid.visible-height / 166px) - 1);
-                focus-index: root.focus-index; focus-ticket: root.focus-ticket; focus-last: root.focus-last;
-                navigate(index,last) => { root.focus-card(index,last); }
-                focus-complete => { root.focus-index = -1; }
+                focus-index: grid.focus-index; focus-ticket: grid.focus-ticket; focus-last: grid.focus-last;
+                navigate(index,last) => { grid.focus-card(index,last); }
+                focus-complete => { grid.focus-index = -1; }
                 constructed => { root.card-creations += 1; }
                 request-delete => { if root.available { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("delete"); } }
                 request-restart => { if root.available && s.status == "running" { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("restart"); } }
