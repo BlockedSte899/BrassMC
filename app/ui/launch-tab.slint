@@ -4,7 +4,7 @@ import { LaunchModel } from "launch-model.slint";
 import { CoreChangeModel } from "core-change.slint";
 import { ServerView } from "widgets.slint";
 import { ThemedLineEdit as LineEdit, ThemedComboBox as ComboBox, ThemedRamEdit } from "themed-widgets.slint";
-import { DropdownSurface } from "dropdown-surface.slint";
+import { DropdownSurface, PopupMetrics } from "dropdown-surface.slint";
 import { ConfigSwitch } from "config-controls.slint";
 import { Divider, Notice, ModalFrame, Desktop, SectionTitle, Hint } from "desktop.slint";
 import { CodeFont } from "code-font.slint";
@@ -94,9 +94,16 @@ component VersionCombo inherits Rectangle {
         key-pressed(event) => { root.key(event) }
     }
     popup := PopupWindow {
-        y: root.height + 4px; width: root.width; height: min(root.model.length * 32px, 256px) + 12px;
+        x: PopupMetrics.menu-x(root.absolute-position.x,self.width);
+        y: PopupMetrics.menu-y(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
+        width: min(root.width,PopupMetrics.host-width - 8px);
+        height: PopupMetrics.menu-height(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
         close-policy: close-on-click-outside; forward-focus: popup-keys;
-        popup-surface := DropdownSurface { x: 0px; y: 0px; width: 100%; height: 100%; open: root.popup-open; }
+        popup-surface := DropdownSurface {
+            x: 0px; y: 0px; width: 100%; height: 100%; open: root.popup-open;
+            origin-x: root.absolute-position.x + PopupMetrics.menu-x(root.absolute-position.x,self.width);
+            origin-y: root.absolute-position.y + PopupMetrics.menu-y(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
+        }
         popup-keys := FocusScope { key-pressed(event) => {
             let target = event.text == Key.Home ? 0 : event.text == Key.End ? root.model.length - 1 : event.text == Key.DownArrow ? min(root.selection + 1,root.model.length - 1) : event.text == Key.UpArrow ? max(root.selection - 1,0) : -1;
             let result = root.key(event);
@@ -104,6 +111,7 @@ component VersionCombo inherits Rectangle {
             result
         } }
         options := ScrollView { x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px; content-width: self.visible-width; opacity: popup-surface.opacity;
+            horizontal-scrollbar-policy: always-off;
             private property <int> revealed-index: -1;
             private property <bool> opened: root.popup-open;
             function reveal(index: int) {
@@ -120,7 +128,7 @@ component VersionCombo inherits Rectangle {
             changed opened => { if self.opened { self.reveal(self.revealed-index); } }
             changed visible-height => { self.reveal(self.revealed-index); }
             changed content-height => { self.reveal(self.revealed-index); }
-            VerticalLayout { spacing: 0px; alignment: start;
+            VerticalLayout { spacing: 0px; padding: 0px; padding-right: 18px; alignment: start;
                 for value[index] in root.model : option-row := Rectangle {
                     private property <bool> chosen: value == root.model-value;
                     init => { if self.chosen { options.reveal(index); } }

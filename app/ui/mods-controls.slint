@@ -3,7 +3,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { UiIcon, Icons, IconHint } from "icons.slint";
 import { ThemedLineEdit } from "themed-widgets.slint";
-import { DropdownSurface } from "dropdown-surface.slint";
+import { DropdownSurface, PopupMetrics } from "dropdown-surface.slint";
 export component ModsDraft inherits ThemedLineEdit {
     in property <string> model-text;
     text: root.model-text;
@@ -63,9 +63,16 @@ export component ModsSelect inherits Rectangle {
         key-pressed(event) => { if root.enabled && (event.text == " " || event.text == Key.Return) { popup.show(); return accept; } return root.key(event); }
     }
     popup := PopupWindow {
-        y: root.height + 4px; width: root.width; height: min(256px,max(32px,root.model.length * 32px)) + 12px;
+        x: PopupMetrics.menu-x(root.absolute-position.x,self.width);
+        y: PopupMetrics.menu-y(root.absolute-position.y,root.height,min(256px,max(32px,root.model.length * 32px)) + 12px);
+        width: min(root.width,PopupMetrics.host-width - 8px);
+        height: PopupMetrics.menu-height(root.absolute-position.y,root.height,min(256px,max(32px,root.model.length * 32px)) + 12px);
         close-policy: close-on-click-outside; forward-focus: popup-keys;
-        popup-surface := DropdownSurface { x: 0px; y: 0px; width: 100%; height: 100%; open: root.popup-open; }
+        popup-surface := DropdownSurface {
+            x: 0px; y: 0px; width: 100%; height: 100%; open: root.popup-open;
+            origin-x: root.absolute-position.x + PopupMetrics.menu-x(root.absolute-position.x,self.width);
+            origin-y: root.absolute-position.y + PopupMetrics.menu-y(root.absolute-position.y,root.height,min(256px,max(32px,root.model.length * 32px)) + 12px);
+        }
         popup-keys := FocusScope { key-pressed(event) => {
             if event.text == Key.Return || event.text == " " { popup.close(); focus.focus(); return accept; }
             let target = event.text == Key.Home ? 0 : event.text == Key.End ? root.model.length - 1 : event.text == Key.DownArrow ? min(root.selection + 1,root.model.length - 1) : event.text == Key.UpArrow ? max(root.selection - 1,0) : -1;
@@ -74,6 +81,7 @@ export component ModsSelect inherits Rectangle {
             result
         } }
         options := ScrollView { x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px; content-width: self.visible-width; opacity: popup-surface.opacity;
+            horizontal-scrollbar-policy: always-off;
             private property <int> revealed-index: -1;
             private property <bool> opened: root.popup-open;
             function reveal(index: int) {
@@ -90,7 +98,7 @@ export component ModsSelect inherits Rectangle {
             changed opened => { if self.opened { self.reveal(self.revealed-index); } }
             changed visible-height => { self.reveal(self.revealed-index); }
             changed content-height => { self.reveal(self.revealed-index); }
-            VerticalLayout { spacing: 0px; alignment: start;
+            VerticalLayout { spacing: 0px; padding: 0px; padding-right: 18px; alignment: start;
                 for option[index] in root.model : option-row := Rectangle {
                     private property <bool> chosen: option == root.current-value;
                     init => { if self.chosen { options.reveal(index); } }

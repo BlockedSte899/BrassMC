@@ -7,7 +7,7 @@ import { ServerBackupsModel } from "backups-model.slint";
 import { DesktopModel } from "desktop-model.slint";
 import { ButtonInput } from "button-input.slint";
 import { ThemedRamEdit } from "themed-widgets.slint";
-import { DropdownSurface } from "dropdown-surface.slint";
+import { DropdownSurface, PopupMetrics } from "dropdown-surface.slint";
 
 // Local density/focus rules: other screens retain their existing controls.
 component WizardButton inherits Rectangle {
@@ -226,9 +226,10 @@ component WizardCombo inherits Rectangle {
         key-pressed(event) => { root.key(event) }
     }
     popup := PopupWindow {
-        y: root.core-icons ? root.popup-origin-y - root.absolute-position.y : root.height;
-        width: root.width;
-        height: root.core-icons ? root.bounded-popup-height : min(root.model.length * 32px, 256px) + 2 * root.popup-inset;
+        x: PopupMetrics.menu-x(root.absolute-position.x,self.width);
+        y: root.core-icons ? root.popup-origin-y - root.absolute-position.y : PopupMetrics.menu-y(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
+        width: min(root.width,PopupMetrics.host-width - 8px);
+        height: root.core-icons ? root.bounded-popup-height : PopupMetrics.menu-height(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
         close-policy: close-on-click-outside; forward-focus: popup-keys;
         popup-keys := FocusScope { key-pressed(event) => {
             let target = event.text == Key.Home ? 0 : event.text == Key.End ? root.model.length - 1 : event.text == Key.DownArrow ? min(root.selection + 1,root.model.length - 1) : event.text == Key.UpArrow ? max(root.selection - 1,0) : -1;
@@ -239,10 +240,12 @@ component WizardCombo inherits Rectangle {
         popup-frame := DropdownSurface {
         x: 0px; y: 0px; width: 100%; height: 100%; clip: root.core-icons;
         open: root.popup-open;
+        origin-x: root.absolute-position.x + PopupMetrics.menu-x(root.absolute-position.x,self.width);
+        origin-y: root.core-icons ? root.popup-origin-y : root.absolute-position.y + PopupMetrics.menu-y(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
         option-scroll := ScrollView {
             x: root.popup-inset; y: self.x;
             width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
-            horizontal-scrollbar-policy: root.core-icons ? always-off : as-needed;
+            horizontal-scrollbar-policy: always-off;
             content-width: self.visible-width;
             content-height: option-list.preferred-height;
             private property <int> revealed-index: -1;
@@ -262,7 +265,7 @@ component WizardCombo inherits Rectangle {
             changed visible-height => { self.reveal(self.revealed-index); }
             changed content-height => { self.reveal(self.revealed-index); }
             option-list := VerticalLayout {
-            spacing: 0px; alignment: start;
+            spacing: 0px; padding: 0px; padding-right: 18px; alignment: start;
             for value[index] in root.model : option-row := Rectangle {
                 private property <bool> chosen: value == root.current-value;
                 init => { if self.chosen { option-scroll.reveal(index); } }

@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Motion } from "motion.slint";
 import { ConfirmDialog, ServerItem, ServersModel, TestProbe, Nav } from "widgets.slint";
@@ -29,6 +29,28 @@ component ServerCard inherits Rectangle {
     private property <bool> keyboard-focus: focus.has-focus && root.keyboard-armed && root.focus-serial == ButtonInput.pointer-serial;
     in property <ServerItem> server;
     in property <bool> enabled: true;
+    in property <int> list-index;
+    in property <int> list-count;
+    in property <int> list-columns: 1;
+    in property <int> page-step: 1;
+    in property <int> focus-index: -1;
+    in property <int> focus-ticket;
+    in property <bool> focus-last;
+    callback navigate(int,bool);
+    callback focus-complete();
+    callback constructed();
+    function receive-focus() {
+        if root.enabled && root.focus-index == root.list-index {
+            if root.focus-last { delete.focus(); } else {
+                root.keyboard-armed = true;
+                root.focus-serial = ButtonInput.pointer-serial;
+                focus.focus();
+            }
+            root.focus-complete();
+        }
+    }
+    changed focus-ticket => { root.receive-focus(); }
+    init => { root.constructed(); root.receive-focus(); }
     callback request-delete(); callback request-restart();
     private property <bool> editing-name: ServersModel.rename-open && ServersModel.rename-id == root.server.id;
     changed editing-name => { if !root.editing-name && root.enabled && Nav.current-screen == "servers" { edit-name.focus(); } }
@@ -60,6 +82,26 @@ component ServerCard inherits Rectangle {
     }
     // Parent observer, not an overlaid click target: pinned TouchArea forwards
     // events to its children. Body100 and footer actions keep separate dispatch.
+    card-keys := FocusScope {
+    x: 0px; y: 0px; width: 100%; height: 100%;
+    focus-on-tab-navigation: false; focus-on-click: false;
+    key-pressed(event) => {
+        if !root.enabled { return reject; }
+        let backwards = event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift);
+        let forwards = event.text == Key.Tab && !event.modifiers.shift;
+        if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+            if backwards && focus.has-focus && root.list-index > 0 { root.navigate(root.list-index - 1,true); return accept; }
+            if forwards && delete.logical-focus && root.list-index + 1 < root.list-count { root.navigate(root.list-index + 1,false); return accept; }
+        }
+        let target = event.text == Key.Home ? 0 : event.text == Key.End ? root.list-count - 1
+            : event.text == Key.RightArrow ? root.list-index + 1 : event.text == Key.LeftArrow ? root.list-index - 1
+            : event.text == Key.DownArrow ? min(root.list-count - 1,root.list-index + root.list-columns)
+            : event.text == Key.UpArrow ? max(0,root.list-index - root.list-columns)
+            : event.text == Key.PageDown ? min(root.list-count - 1,root.list-index + root.page-step)
+            : event.text == Key.PageUp ? max(0,root.list-index - root.page-step) : -1;
+        if target >= 0 && target < root.list-count { root.navigate(target,false); return accept; }
+        reject
+    }
     hover := TouchArea { x: 0px; y: 0px; width: 100%; height: 100%; enabled: root.enabled;
     body := Rectangle { x: 0px; y: 0px; height: 100px; width: 100%;
         area := TouchArea { x: 0px; y: 0px; width: 100%; height: 100%; enabled: root.enabled; mouse-cursor: pointer; clicked => { ButtonInput.pointer-activated(); root.keyboard-armed = false; focus.focus(); ServersModel.open-server(root.server.id); root.keyboard-armed = false; } }
@@ -107,6 +149,7 @@ component ServerCard inherits Rectangle {
         }
     }
     }
+    }
     // Read-only structural probes use the actual animated/style bindings, not
     // duplicated test math or production setters. No geometry/input impact.
     probe-outline := TestProbe { value: "\{root.border-color.red},\{root.border-color.green},\{root.border-color.blue}"; }
@@ -121,6 +164,19 @@ export component ServersScreen inherits Rectangle {
     private property <string> pending-id;
     private property <string> pending-name;
     private property <int> server-count: ServersModel.items.length;
+    private property <int> card-creations;
+    private property <int> focus-index: -1;
+    private property <int> focus-ticket;
+    private property <bool> focus-last;
+    function focus-card(index: int,last: bool) {
+        if index >= 0 && index < root.server-count {
+            root.focus-index = index; root.focus-last = last;
+            let top = floor(index / grid.cols) * 166px;
+            if top + grid.content-y < 0px { grid.content-y = -top; }
+            else if top + 150px + grid.content-y > grid.visible-height { grid.content-y = grid.visible-height - top - 150px; }
+            root.focus-ticket += 1;
+        }
+    }
     private property <bool> light: Theme.surface0.red + Theme.surface0.green + Theme.surface0.blue > 384;
     VerticalLayout { padding-left: 20px; padding-right: 20px; padding-top: 24px; padding-bottom: 24px; spacing: 20px;
         header := HorizontalLayout { min-height: 48px; max-height: 48px; vertical-stretch: 0; spacing: 8px;
@@ -158,7 +214,7 @@ export component ServersScreen inherits Rectangle {
         }
         if root.server-count == 0 : Rectangle { vertical-stretch: 1; }
         if root.server-count > 0 : Rectangle { vertical-stretch: 1; min-height: 50px;
-        grid := ScrollView {
+        grid := ListView {
             // Put the scrollbar in the existing20px page margin, like the web
             // page scroller. Cards retain the FULL legacy grid width.
             x: 0px; y: 0px; width: parent.width + 10px; height: parent.height;
@@ -169,14 +225,33 @@ export component ServersScreen inherits Rectangle {
             private property <length> usable-width: self.visible-width - 10px;
             private property <length> tile-w: (self.usable-width - (self.cols - 1)*16px) / self.cols;
             content-width: self.visible-width;
-            content-height: ceil(root.server-count / self.cols) * 166px - 16px;
-            for s[i] in ServersModel.items : card := ServerCard {
-                x: mod(i,grid.cols) * (grid.tile-w + 16px); y: floor(i / grid.cols) * 166px;
+            content-y <=> ServersModel.scroll-y;
+            private property <int> rows: ceil(root.server-count / self.cols);
+            accessible-item-count: root.server-count;
+            for row in grid.rows : grid-row := Rectangle {
+              width: grid.usable-width;
+              height: row == grid.rows - 1 ? 150px : 166px;
+              for column in grid.cols : slot := Rectangle {
+               x: column * (grid.tile-w + 16px); y: 0px; width: grid.tile-w; height: 150px;
+               private property <int> i: row * grid.cols + column;
+               if slot.i < root.server-count : card := ServerCard {
+                private property <ServerItem> s: ServersModel.items[slot.i];
+                x: 0px; y: 0px;
                 width: grid.tile-w; height: 150px; server: s; enabled: root.available;
+                accessible-item-index: slot.i; accessible-item-count: root.server-count;
+                list-index: slot.i; list-count: root.server-count; list-columns: grid.cols;
+                page-step: grid.cols * max(1,floor(grid.visible-height / 166px) - 1);
+                focus-index: root.focus-index; focus-ticket: root.focus-ticket; focus-last: root.focus-last;
+                navigate(index,last) => { root.focus-card(index,last); }
+                focus-complete => { root.focus-index = -1; }
+                constructed => { root.card-creations += 1; }
                 request-delete => { if root.available { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("delete"); } }
                 request-restart => { if root.available && s.status == "running" { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("restart"); } }
+             }
+             }
             }
         }
+        grid-metrics := TestProbe { x: 1px; y: 1px; value: "\{root.card-creations};\{grid.cols};\{grid.content-y / 1px};\{grid.visible-height / 1px}"; }
         }
     }
     ConfirmDialog { with-icons: true;

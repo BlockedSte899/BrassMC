@@ -12,6 +12,7 @@ import { ServerScreen } from "server-screen.slint";
 import { SettingsScreen } from "settings-screen.slint";
 import { SettingsModel } from "settings-model.slint";
 import { Theme } from "theme.slint";
+import { PopupMetrics } from "dropdown-surface.slint";
 import { Typography } from "typography.slint";
 export { Typography } from "typography.slint";
 import { DesktopModel } from "desktop-model.slint";
@@ -670,7 +671,11 @@ export component AppWindow inherits Window {
     copy-text(text) => { clipboard.text = text; clipboard.select-all(); clipboard.copy(); clipboard.text = ""; }
     clipboard := TextInput { width: 1px; height: 1px; opacity: 0; accessible-role: none; }
 
+    changed width => { PopupMetrics.host-width = root.width; }
+    changed height => { PopupMetrics.host-height = root.height; }
     init => {
+        PopupMetrics.host-width = root.width;
+        PopupMetrics.host-height = root.height;
         Palette.color-scheme = root.native-light ? ColorScheme.light : ColorScheme.dark;
     }
 

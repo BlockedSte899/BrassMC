@@ -16,8 +16,11 @@ export component DashboardTab inherits Rectangle {
     callback clicked();
     out property <bool> has-focus: root.enabled && focus.has-focus && root.keyboard-armed && root.focus-serial == ButtonInput.pointer-serial;
     private property <bool> keyboard-focus;
-    out property <color> fill: root.selected ? (area.has-hover ? Theme.accent.mix(#000000,0.85) : Theme.accent) : area.has-hover ? Theme.surface3 : Theme.surface1;
-    out property <color> ink: root.selected ? IconColors.ink(root.fill) : Theme.fg;
+    out property <color> fill: root.selected ? Theme.accent : area.has-hover ? Theme.surface3 : Theme.surface1;
+    // Derive contrast from the ACTUAL interpolated fill. Cross-fading black and
+    // white text independently would lose contrast halfway through a transition.
+    out property <color> ink: root.selected ? IconColors.ink(root.fill) : IconColors.accent-ink(root.fill,Theme.fg);
+    animate fill { duration: Motion.gentle; easing: ease-in-out; }
     min-height: 34px; max-height: 34px; vertical-stretch: 0; horizontal-stretch: 0;
     min-width: caption.preferred-width + (root.dense ? 33px : 41px); preferred-width: self.min-width; max-width: self.min-width;
     // Opaque idle surface equals the track. Do not depend on a transparent
@@ -37,13 +40,8 @@ export component DashboardTab inherits Rectangle {
     }
     glyph := UiIcon { x: root.dense ? 6px : 10px; y: 9.5px; width: 15px; height: 15px; source: root.icon; ink: root.ink; }
     caption := Text { x: root.dense ? 27px : 31px; y: 0px; width: parent.width - (root.dense ? 33px : 41px); height: 34px; text: root.label; color: root.ink; font-size: 13px; font-weight: 600; vertical-alignment: center; accessible-role: none; }
-    // Keep selected fill/text contrast instantaneous; only this small cue fades.
-    selection-cue := Rectangle {
-        x: 12px; y: parent.height - 4px; width: max(0px,parent.width - 24px); height: 2px;
-        background: root.ink; border-radius: 1px; opacity: root.selected ? 0.7 : 0;
-        accessible-role: none;
-        animate opacity { duration: Motion.quick; easing: ease-in-out; }
-    }
+    // Selection is the full rounded segment, never an underline. Track gaps
+    // remain thin and neutral; pointer hover cannot darken the selected pill.
     // Keyboard-only theme ring, separated from accent selection by1px of track.
     // Both frames are INSIDE the unchanged segment; adjacent segments never overlap.
     if root.has-focus && root.keyboard-focus : focus-gap := Rectangle {

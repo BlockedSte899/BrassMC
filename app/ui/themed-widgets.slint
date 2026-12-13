@@ -7,7 +7,7 @@ import { Desktop } from "desktop.slint";
 import { Icons, UiIcon } from "icons.slint";
 import { TestProbe } from "widgets.slint";
 import { ButtonInput } from "button-input.slint";
-import { DropdownSurface } from "dropdown-surface.slint";
+import { DropdownSurface, PopupMetrics } from "dropdown-surface.slint";
 import { Motion } from "motion.slint";
 
 export component ThemedLineEdit inherits Rectangle {
@@ -60,6 +60,14 @@ export component ThemedLineEdit inherits Rectangle {
 }
 
 export component ThemedCheckBox inherits Rectangle {
+    out property <bool> has-focus: focus.has-focus;
+    public function focus-from-keyboard() {
+        if root.enabled {
+            root.keyboard-armed = true;
+            root.focus-serial = ButtonInput.pointer-serial;
+            focus.focus();
+        }
+    }
     private property <int> focus-serial;
     private property <bool> keyboard-armed: true;
     private property <bool> keyboard-focus: focus.has-focus && root.keyboard-armed && root.focus-serial == ButtonInput.pointer-serial;
@@ -147,12 +155,17 @@ export component ThemedComboBox inherits Rectangle {
     popup := PopupWindow {
         // A compact arrow's wider menu grows LEFT, never beyond its form's
         // right edge on a small window.
-        x: root.icon-only ? root.width - self.width : 0px;
-        y: root.height + 4px;
+        x: PopupMetrics.menu-x(root.absolute-position.x + (root.icon-only ? root.width - self.width : 0px),self.width) + (root.icon-only ? root.width - self.width : 0px);
+        y: PopupMetrics.menu-y(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
         private property <length> inset: 6px;
-        width: max(root.width,112px); height: min(root.model.length * 32px, 256px) + 2 * self.inset;
+        width: min(max(root.width,112px),PopupMetrics.host-width - 8px);
+        height: PopupMetrics.menu-height(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
         close-policy: close-on-click-outside; forward-focus: popup-keys;
-        popup-surface := DropdownSurface { x: 0px; y: 0px; width: 100%; height: 100%; open: root.popup-open; border-width: root.outlined-popup ? 2px : 1px; }
+        popup-surface := DropdownSurface {
+            x: 0px; y: 0px; width: 100%; height: 100%; open: root.popup-open; border-width: root.outlined-popup ? 2px : 1px;
+            origin-x: clamp(root.absolute-position.x + (root.icon-only ? root.width - self.width : 0px),4px,PopupMetrics.host-width - self.width - 4px);
+            origin-y: root.absolute-position.y + PopupMetrics.menu-y(root.absolute-position.y,root.height,min(root.model.length * 32px,256px) + 12px);
+        }
         popup-keys := FocusScope { key-pressed(event) => {
             let target = event.text == Key.Home ? 0 : event.text == Key.End ? root.model.length - 1 : event.text == Key.DownArrow ? min(root.current-index + 1,root.model.length - 1) : event.text == Key.UpArrow ? max(root.current-index - 1,0) : -1;
             let result = root.key(event);
@@ -161,6 +174,7 @@ export component ThemedComboBox inherits Rectangle {
         } }
         options := ScrollView {
             x: popup.inset; y: popup.inset; width: parent.width - 2 * popup.inset; height: parent.height - 2 * popup.inset; content-width: self.visible-width; opacity: popup-surface.opacity;
+            horizontal-scrollbar-policy: always-off;
             // Popup descendants stay private to this popup's compiled component.
             private property <int> revealed-index: -1;
             private property <bool> opened: root.popup-open;
@@ -179,7 +193,7 @@ export component ThemedComboBox inherits Rectangle {
             changed visible-height => { self.reveal(self.revealed-index); }
             changed content-height => { self.reveal(self.revealed-index); }
             VerticalLayout {
-            spacing: 0px; alignment: start;
+            spacing: 0px; padding: 0px; padding-right: 18px; alignment: start;
             for value[index] in root.model : option-row := Rectangle {
                 private property <bool> chosen: value == root.current-value;
                 init => { if self.chosen { options.reveal(index); } }

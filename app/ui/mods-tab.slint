@@ -1,6 +1,6 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { ActionButton } from "widgets.slint";
+import { ActionButton, TestProbe } from "widgets.slint";
 import { ModsModel, InstalledMod, ModProject } from "mods-model.slint";
 import { Notice, SectionTitle, ModalFrame } from "desktop.slint";
 import { Icons, UiIcon, IconHint } from "icons.slint";
@@ -18,7 +18,45 @@ component ModIcon inherits Rectangle {
 }
 component InstalledModRow inherits Rectangle {
     in property <InstalledMod> entry; in property <bool> enabled;
+    in property <int> row-index;
+    in property <int> row-count;
+    in property <int> page-rows: 1;
+    in property <int> focus-index: -1;
+    in property <int> focus-ticket;
+    in property <bool> focus-last;
+    private property <bool> delete-focused;
+    callback navigate(int,bool);
+    callback focus-complete();
+    callback constructed();
+    function receive-focus() {
+        if root.enabled && root.focus-index == root.row-index {
+            if ModsModel.selecting { select.focus-from-keyboard(); }
+            else if root.focus-last { delete.focus(); }
+            else { toggle.focus(); }
+            root.focus-complete();
+        }
+    }
+    changed focus-ticket => { root.receive-focus(); }
+    init => { root.constructed(); root.receive-focus(); }
     height: 48px; vertical-stretch: 0; border-radius: 6px; background: root.entry.selected && ModsModel.selecting ? Theme.accent.mix(Theme.surface2,0.14) : Theme.surface1;
+    row-keys := FocusScope {
+      x: 0px; y: 0px; width: 100%; height: 100%;
+      focus-on-tab-navigation: false; focus-on-click: false;
+      key-pressed(event) => {
+        if !root.enabled { return reject; }
+        let backwards = event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift);
+        let forwards = event.text == Key.Tab && !event.modifiers.shift;
+        if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+            if backwards && (ModsModel.selecting ? select.has-focus : toggle.has-focus) && root.row-index > 0 { root.navigate(root.row-index - 1,true); return accept; }
+            if forwards && (ModsModel.selecting ? select.has-focus : root.delete-focused) && root.row-index + 1 < root.row-count { root.navigate(root.row-index + 1,false); return accept; }
+        }
+        let target = event.text == Key.Home ? 0 : event.text == Key.End ? root.row-count - 1
+            : event.text == Key.DownArrow ? root.row-index + 1 : event.text == Key.UpArrow ? root.row-index - 1
+            : event.text == Key.PageDown ? min(root.row-count - 1,root.row-index + root.page-rows)
+            : event.text == Key.PageUp ? max(0,root.row-index - root.page-rows) : -1;
+        if target >= 0 && target < root.row-count { root.navigate(target,false); return accept; }
+        reject
+      }
     HorizontalLayout { padding: 7px; spacing: 8px;
         toggle := ConfigSwitch { compact: true; accessible-label: root.entry.enabled ? @tr("Disable {0}",root.entry.name) : @tr("Enable {0}",root.entry.name); checked: root.entry.enabled; enabled: root.enabled && !ModsModel.selecting; toggled(value) => { ModsModel.toggle(root.entry.name,value); } }
         ModIcon { edge: 32px; icon: root.entry.icon; name: root.entry.initial; }
@@ -27,7 +65,8 @@ component InstalledModRow inherits Rectangle {
         }
         if ModsModel.selecting : select := ThemedCheckBox { text: @tr("Select {0}",root.entry.name); compact: true; checked: root.entry.selected; enabled: root.enabled; toggled => { ModsModel.select-row(root.entry.name); } }
         if !ModsModel.selecting : update := FileAction { label: @tr("Update {0}",root.entry.name); icon: Icons.refresh; icon-only: true; control-height: 34px; enabled: root.enabled; clicked => { ModsModel.update(root.entry.name); } }
-        if !ModsModel.selecting : delete := FileAction { label: @tr("Delete {0}",root.entry.name); icon: Icons.trash; icon-only: true; control-height: 34px; danger: true; enabled: root.enabled; clicked => { ModsModel.request-delete(root.entry.name); } }
+        if !ModsModel.selecting : delete := FileAction { label: @tr("Delete {0}",root.entry.name); icon: Icons.trash; icon-only: true; control-height: 34px; danger: true; enabled: root.enabled; focus-state-changed(focused) => { root.delete-focused = focused; } clicked => { ModsModel.request-delete(root.entry.name); } }
+    }
     }
 }
 component ModProjectRow inherits Rectangle {
@@ -104,6 +143,19 @@ export component ModsTab inherits Rectangle {
     private property <bool> available: ModsModel.ready && !ModsModel.loading && !ModsModel.busy && !ModsModel.picking && !ModsModel.delete-confirm && ModsModel.viewer-index < 0;
     private property <bool> custom-open: false;
     private property <bool> search-page: ModsModel.active-page == "search";
+    private property <int> row-creations;
+    private property <int> focus-index: -1;
+    private property <int> focus-ticket;
+    private property <bool> focus-last;
+    function focus-row(index: int,last: bool) {
+        if index >= 0 && index < ModsModel.installed-rows.length {
+            root.focus-index = index; root.focus-last = last;
+            let top = index * 48px;
+            if top + installed-list.content-y < 0px { installed-list.content-y = -top; }
+            else if top + 48px + installed-list.content-y > installed-list.visible-height { installed-list.content-y = installed-list.visible-height - top - 48px; }
+            root.focus-ticket += 1;
+        }
+    }
     VerticalLayout { spacing: 8px;
         HorizontalLayout { height: 42px; vertical-stretch: 0; alignment: center;
             navigation := Rectangle { min-width: segments.preferred-width; max-width: self.min-width; height: 42px; background: Theme.surface1; border-radius: 16px; border-width: 1px; border-color: Theme.edge; accessible-role: tab-list;
@@ -207,13 +259,34 @@ export component ModsTab inherits Rectangle {
                         if ModsModel.installed-query != "" : visible-count := Text { text: @tr("{0} of {1} files",ModsModel.visible-count,ModsModel.installed.length); accessible-label: self.text; color: Theme.fg-dim; vertical-alignment: center; }
                         if ModsModel.selecting : select-visible := FileAction { label: @tr("Select visible files"); icon: Icons.select-all; control-height: 34px; enabled: root.available; clicked => { ModsModel.select-visible(); } }
                     }
-                    installed-list := ScrollView { vertical-stretch: 1; content-width: self.visible-width; VerticalLayout { alignment: start; spacing: 0px; padding-right: 14px;
+                    if ModsModel.installed-rows.length == 0 : VerticalLayout { alignment: start; spacing: 0px; vertical-stretch: 0;
                     if !ModsModel.installed-snapshot && (ModsModel.loading || ModsModel.refreshing) : Text { text: ModsModel.is-plugins ? @tr("Loading installed plugins…") : @tr("Loading installed mods…"); color: Theme.fg-dim; height: 40px; vertical-alignment: center; }
                     if ModsModel.installed-snapshot && ModsModel.ready && ModsModel.installed.length == 0 : Text { text: ModsModel.is-plugins ? @tr("No plugins installed yet.") : @tr("No mods installed yet."); color: Theme.fg-dim; height: 40px; vertical-alignment: center; }
                     if ModsModel.installed-query != "" && ModsModel.installed.length > 0 && ModsModel.visible-count == 0 : no-installed-matches := Text { text: @tr("No installed files match your search."); color: Theme.fg-dim; height: 40px; vertical-alignment: center; }
-                    for entry in ModsModel.installed : installed-row := InstalledModRow { visible: !entry.hidden; height: entry.hidden ? 0px : 48px; entry: entry; enabled: root.available && !entry.hidden; }
-                    } }
+                    }
+                    installed-list := ListView {
+                        vertical-stretch: 1; content-width: self.visible-width;
+                        horizontal-scrollbar-policy: always-off;
+                        accessible-item-count: ModsModel.installed-rows.length;
+                        content-y <=> ModsModel.installed-scroll-y;
+                        for entry[index] in ModsModel.installed-rows : installed-row := InstalledModRow {
+                            width: installed-list.visible-width - 14px;
+                            // The production projection contains no hidden rows.
+                            // Keep legacy unfiltered synthetic hosts honest too.
+                            visible: !entry.hidden; height: entry.hidden ? 0px : 48px;
+                            entry: entry; enabled: root.available && !entry.hidden;
+                            accessible-role: list-item; accessible-label: entry.name;
+                            accessible-item-index: index; accessible-item-count: ModsModel.installed-rows.length;
+                            row-index: index; row-count: ModsModel.installed-rows.length;
+                            page-rows: max(1,floor(installed-list.visible-height / 48px) - 1);
+                            focus-index: root.focus-index; focus-ticket: root.focus-ticket; focus-last: root.focus-last;
+                            navigate(index,last) => { root.focus-row(index,last); }
+                            focus-complete => { root.focus-index = -1; }
+                            constructed => { root.row-creations += 1; }
+                        }
+                    }
                 }
+                list-metrics := TestProbe { x: 1px; y: 1px; value: "\{root.row-creations};\{ModsModel.installed-rows.length};\{installed-list.content-y / 1px};\{installed-list.visible-height / 1px}"; }
             }
     }
 }

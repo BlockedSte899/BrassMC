@@ -5375,9 +5375,9 @@ copy. Track40×24, circular light thumb18×18,34px interaction row and44px compa
 width. Thumb travel and track color animate; keyboard focus, accessible checked
 state and callbacks are immediate. Bright track colors are darkened for the
 light thumb, with contrast-derived neutral/active outlines. Theme colors/data
-are not rewritten. DashboardTab selected fill/ink and semantic state stay
-instantaneous (avoids transient text-contrast failures); only a small selection
-cue fades. Existing server-card hover and console suggestion fade use the same
+are not rewritten. DashboardTab semantic state stays instantaneous; §33 replaces
+the old underline cue with an animated filled segment and contrast derived from
+its actual interpolated background. Existing server-card hover and console suggestion fade use the same
 motion tokens. No delayed activation, focus animation or animated layout/input.
 `mods_ui.rs` follows this shared design, not the old38px track assertion: at both
 940×620/1280×820 and EN/RU it requires the unchanged44×34 compact hitbox,40×24
@@ -5687,3 +5687,162 @@ custom, switches on/off/focus/disabled, popup first/last/selected/outside/Escape
 Tab/scroll, all four RAM forms and validation, sustained metrics/identity change/
 unknown/reduced motion, partial/failed screenshot galleries and viewer navigation,
 and raw focus/native selection/horizontal+vertical scrolling.
+
+## 33. Viewport-bounded lists, filled segments and mounted dropdown motion
+
+Source-only implementation checkpoint, 2026-12-13. The user's confirmation of
+the PREVIOUS build covers their editor, screenshot viewer and RU workflow only.
+It is not evidence for the changes below. No local build/test/GUI/profile run
+was permitted (OOM); no FPS, frame-time, memory or visual improvement is claimed.
+Linux's software-renderer default, release/version, settings and stored formats
+are unchanged. The four user-edited agent/skill configuration files are not part
+of this implementation.
+
+### List cost diagnosis and bounded presentation
+
+Previously Installed used ScrollView + VerticalLayout + a repeater over EVERY
+installed row; hidden rows were zero-height, not absent delegates. The main
+Servers grid similarly repeated every heavy ServerCard. A 257-row model could
+therefore create257 row/card subtrees, with nested text, rounded/clip geometry,
+icons, action scopes and tooltip owners, irrespective of viewport size. Clipping
+is not virtualization. Filtering/reconciliation also visits the full Rust model,
+but those callbacks are not driven by wheel events. Existing catalog paging and
+Files thumbnail-range admission are separate and are not rewritten here.
+
+Installed now uses the pinned standard ListView's native repeater virtualization
+at48px pitch, not a hand-written for-every-row visibility predicate. The main
+Servers ListView virtualizes grid ROWS: each row contains only2/3/4 current
+columns, with the same150px cards,166px pitch,16px gaps and old breakpoints.
+Only the final grid row drops its trailing16px, preserving the original extent.
+This is intended to bound expensive delegate creation/layout to the viewport.
+No renderer switch, animation-only performance workaround or item truncation.
+
+`mods_presentation::visible_installed(ModelRc<InstalledMod>) -> ModelRc<InstalledMod>`
+uses a notification-aware FilterModel over `!hidden`. This is essential: a long
+zero-height hidden prefix would force a native virtualizer to visit that prefix
+just to find the first positive-height row. Rust's full `ModsModel.installed`
+remains the authoritative, ordered snapshot with the SAME names, counts,
+statuses, hidden flags, selection and identity checks. Search/sorting/admission
+semantics and action payloads are not changed. View projection is attached when
+the production VecModel is created and before filtering; row status/selection
+notifications update it in place. Close/context retirement clears projection
+and its offset with the existing installed snapshot.
+
+Additive UI contract:
+
+| Property/API | Meaning |
+|---|---|
+| `ModsModel.installed-rows` / `installed_rows` | filtered view model; production binds the adapter above, not a duplicate snapshot |
+| `ModsModel.installed-scroll-y` / `installed_scroll_y` | view-only logical offset, two-way with ListView, retained across workspace changes, cleared on controller close |
+| `ServersModel.scroll-y` / `scroll_y` | view-only grid offset, retained across route changes; never persisted |
+| `ConfigSwitch.has-focus`, `ThemedCheckBox.has-focus` | raw logical focus, for virtual-list boundary traversal only |
+| `IconButton.logical-focus` | raw focus; existing guarded `has-focus`/keyboard-ring semantics unchanged |
+| `ThemedCheckBox.focus-from-keyboard()` | enabled-only focus/keyboard admission for a recycled selection control; never toggles its value |
+
+For compatibility, `installed-rows` initially follows `installed` in unconnected,
+unfiltered hosts. A synthetic/custom host that supplies hidden rows must bind
+`visible_installed(source)` too; the fallback still hides them but is not the
+bounded-filter performance path. Gallery explicitly resets view offsets when
+entering a fixture, not when production changes workspace.
+
+List items/cards retain their existing qualified IDs and filename/server-ID
+callbacks. Offscreen DELEGATE handles are no longer lifetime-stable; model data
+and captured confirmation targets remain stable. New ancestor key scopes are
+explicitly NOT Tab stops. They route boundary Tab/Backtab and arrows/Home/End/
+Page keys to a requested model index, reveal it, focus the newly materialized
+real control, and acknowledge the request so later wheel materialization cannot
+steal focus. Lists expose counts/item indices. Busy/selection/modal guards and
+normal traversal within each row/card remain in the original controls.
+
+`ModsTab::list-metrics` and `ServersScreen::grid-metrics` are silent TestProbes:
+cumulative delegate constructor calls; view row count / grid columns; actual
+content-y; actual viewport height. They expose neither document/settings content
+nor new @testable properties. Constructor counters (unlike visible-element
+search counts alone) can detect accidental eager instantiation.
+
+Written evidence, ALL NOT RUN:
+- Pure adapter unit regression with257 entries, exact source order/status/
+  selection, updates/removal and a256-row hidden prefix.
+- `virtual_lists_ui.rs`:257 installed entries and257 servers, EN/RU at940×620 and
+  1280×820; initial/per-jump constructor budgets proportional to viewport rows
+  (strictly below100 for these fixtures),40 alternating rapid large jumps,
+  complete reachability/order, status-update scroll retention, workspace
+  restoration, filter clamping and real keyboard traversal across viewports.
+- Existing two Servers web-parity suites no longer retain handles from a fake
+  2400px-tall window after shrinking it. All20 cards' original geometry,
+  metadata/metrics/icons/admission assertions are performed on freshly revealed
+  live cards at EACH supported size/theme/language. Keyboard final-card proofs
+  use strict non-scrolling lookups; geometry reachability uses genuine wheel.
+- Existing Mods/controller/search/selection/modal tests remain enabled.
+
+Budgets are future executable structural measurements, not measured runtime
+results. Initial filter mapping/full-snapshot reconciliation still scale with
+model size; native accessibility, focus after recycling and model-reset scroll
+behavior require CI plus a later permitted native checkpoint. No allocator/RSS,
+software rasterization or frame-time profile has been collected.
+
+### Flat filled segmented navigation
+
+DashboardTab is shared by dashboard server tabs, Mods Installed/Search, Players
+groups and backup scope navigation. The selected segment is a flat rounded
+accent fill even under hover; the shared neutral track/gaps remain thin. The old
+`DashboardTab::selection-cue` underline is intentionally removed. Segment sizes,
+label/icon budgets, accessibility role/selected state, callbacks and theme-owned
+keyboard rings remain. Actual fill interpolates for Motion.gentle; semantic
+selection is immediate. Ink is derived from the ACTUAL interpolated fill using
+the existing contrast helper, rather than cross-fading black/white into an
+unreadable gray. Reduced motion remains immediate.
+
+`dashboard_header_ui.rs` retains all contrast/focus/theme checks and compares
+selected endpoint colors with Start only AFTER advancing its existing mock clock,
+not by disabling animations. Added checks sample real start/middle/end fill,
+contrast at each sample, immediate selected semantics, no underline, and reduced
+motion. No native pixels have been inspected for this new style.
+
+### Connected dropdowns with dedicated gutter and actual opening animation
+
+ThemedComboBox, VersionCombo, ModsSelect and WizardCombo retain their IDs, popup-
+local keyboard/reveal logic, native ScrollView and selection callbacks. All four
+have explicit zero list padding except a dedicated18px right gutter; the native
+scrollbar can overlay THAT empty lane, not option text/checkmarks. Horizontal
+scrollbars are disabled. The external frame/scrollport inset remains symmetric6px
+top/bottom/left/right. Wizard Core keeps its bounded above/below form viewport.
+
+The other menus now use a1px anchor seam rather than a detached4px gap and choose
+above/below placement within the logical host-window budget, including horizontal
+edge clamping. New `PopupMetrics.host-width/host-height` are view-only, initialized
+and updated by AppWindow's size-change handlers. Resize handlers require an event
+turn; synchronous synthetic hosts must process that turn before edge assertions.
+No native display/workarea API or persisted geometry was introduced.
+
+The old `opacity: open ? 1 : 0` starts ALREADY true when PopupWindow is constructed
+and thus did not guarantee an opening animation. DropdownSurface now starts with
+`entered=false`; a1ms popup-local Timer first reads the real animated opacity,
+then changes the dependency to true. This materializes a zero initial value
+before the actual animated0→1 transition, even if the timer precedes first paint.
+Close resets it; a new instance/reopen starts again. Motion.reduced bypasses the
+timer/fade immediately. No layout/hitbox animation, input lockout, fake delayed
+selection or outer access to popup descendants/internal popup.is-open.
+
+New opening-probe reports actual animated opacity and mount phase;
+geometry-probe reports requested host origin plus actual frame width/height.
+These are TestProbes, never document/model-content mirrors or pixel proof.
+`dropdown_motion_ui.rs` writes tests for all four production families, reopen,
+actual intermediate opacity, reduced motion,6px symmetric insets, scrollbar
+gutter, selected-last-row reveal and requested edge/seam bounds at both sizes,
+EN/RU dark/light. Existing popup Tab/Shift+Tab/Backtab/outside/keyboard tests remain.
+
+### Checkpoint still required
+
+All new/updated tests: NOT RUN. Compilation/clippy/build/Nix/GUI: NOT RUN under
+the explicit OOM restriction. Only direct rustfmt and source/diff checks are
+allowed. Context7 and the cached exact1.18.1 compiler/core/widget sources informed
+ListView/FilterModel and animation choices; this is not compiler execution.
+
+Later GUI checkpoint:940×620/1280×820, EN/RU, dark/light and bundled/custom themes;
+257+ rows, fast wheel/page/Tab/reverse traversal, row status/filter changes and
+workspace restoration; segment contrast/focus and reduced motion; dropdown
+first/reopen/selected/hover/Escape/Tab, scrollbar drag and screen edges. Record
+frame timing/delegate counts/software-renderer conditions before claiming
+performance. Functional NOT RUN; structural SOURCE REVIEW ONLY; capture NOT RUN;
+visual NOT VERIFIED. The old-build user approval cannot be extended to this delta.

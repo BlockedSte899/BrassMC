@@ -650,6 +650,8 @@ impl ModsController {
         m.set_search_completed(false);
         m.set_remote_results(ModelRc::default());
         m.set_installed(ModelRc::default());
+        m.set_installed_rows(ModelRc::default());
+        m.set_installed_scroll_y(0.);
         m.set_installed_query("".into());
         m.set_visible_count(0);
         m.set_viewer_index(-1);
@@ -2267,6 +2269,7 @@ impl ModsController {
     }
     fn apply_installed_filter(&self, app: &AppWindow) {
         let m = app.global::<ModsModel>();
+        ensure_installed_projection(app);
         let query = m.get_installed_query();
         let selected = {
             let mut d = self.session();
@@ -2751,7 +2754,11 @@ fn render_installed(app: &AppWindow, items: &[mods::Installed], selected: &BTree
         .is_none()
     {
         m.set_installed(ModelRc::new(VecModel::<InstalledMod>::default()));
+        m.set_installed_rows(crate::mods_presentation::visible_installed(
+            m.get_installed(),
+        ));
     }
+    ensure_installed_projection(app);
     let model = m.get_installed();
     let Some(v) = model.as_any().downcast_ref::<VecModel<InstalledMod>>() else {
         return;
@@ -2815,6 +2822,18 @@ fn render_installed(app: &AppWindow, items: &[mods::Installed], selected: &BTree
                 icon: slint::Image::default(),
             },
         );
+    }
+}
+fn ensure_installed_projection(app: &AppWindow) {
+    let m = app.global::<ModsModel>();
+    if m.get_installed_rows()
+        .as_any()
+        .downcast_ref::<crate::mods_presentation::VisibleInstalled>()
+        .is_none()
+    {
+        m.set_installed_rows(crate::mods_presentation::visible_installed(
+            m.get_installed(),
+        ));
     }
 }
 pub(crate) fn connect(

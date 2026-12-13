@@ -2012,6 +2012,10 @@ pub fn show(app: &AppWindow, preset: &str, lang: &str, light: bool) -> Result<()
         return Err("Unknown gallery preset/language".into());
     }
     let preset = fixture_preset(preset);
+    // Fixture entry is explicit reset, unlike production workspace navigation
+    // which retains these view-only positions.
+    app.global::<ServersModel>().set_scroll_y(0.);
+    app.global::<ModsModel>().set_installed_scroll_y(0.);
     slint::select_bundled_translation(lang).map_err(|e| e.to_string())?;
     // Reset the route draft before selecting the scene. Native gallery runs
     // select exactly one preset; headless reuse resets the tested viewports.

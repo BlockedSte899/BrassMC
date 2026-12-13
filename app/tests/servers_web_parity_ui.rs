@@ -1,6 +1,8 @@
 //! Servers-only web reference density/identity/dispatch regression; no services.
 #[path = "../examples/support/gallery.rs"]
 mod gallery;
+#[path = "support/server_cards.rs"]
+mod server_cards;
 use i_slint_backend_testing::ElementHandle;
 use mc_server_manager_lib::{
     AppWindow, ImportModel, Nav, ServersModel, SettingsModel, WizardModel,
@@ -29,6 +31,8 @@ fn key(app: &AppWindow, k: impl Into<slint::SharedString>) {
         .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
     app.window()
         .dispatch_event(WindowEvent::KeyReleased { text });
+    slint::platform::update_timers_and_animations();
+    let _ = ElementHandle::find_by_element_type_name(app, "ServerCard").count();
 }
 fn inside(e: &ElementHandle, parent: &ElementHandle) {
     let p = e.absolute_position();
@@ -79,7 +83,18 @@ struct Card {
     status: ElementHandle,
 }
 fn cards(app: &AppWindow) -> Vec<Card> {
+    let grid = element(app, "ServersScreen::grid");
+    let v = grid.absolute_position();
+    let vs = grid.size();
     ElementHandle::find_by_element_type_name(app, "ServerCard")
+        .filter(|root| {
+            let p = root.absolute_position();
+            let s = root.size();
+            p.x >= v.x - 0.1
+                && p.y >= v.y - 0.1
+                && p.x + s.width <= v.x + vs.width + 0.1
+                && p.y + s.height <= v.y + vs.height + 0.1
+        })
         .map(|root| Card {
             pencil: child(&root, "ServerCard::edit-name"),
             body: child(&root, "ServerCard::body"),
@@ -120,11 +135,14 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
         let app=AppWindow::new().unwrap();gallery::wire_view_only(&app);app.show().unwrap();
         for lang in ["en","ru"] {for theme in ["dark","light","kanagawa"] {for (w,h,columns) in [(940.,620.,2),(1280.,820.,3),(1291.,975.,3),(1536.,820.,4)] {
             scene(&app,"servers-reference",lang,theme);
-            // Acquire stable handles before clipping; searches intentionally
-            // omit fully clipped rows. No offscreen focus/activation shortcut.
-            app.window().set_size(slint::LogicalSize::new(w,2400.));
-            let rows=cards(&app);assert_eq!(rows.len(),20);
-            for (index,row) in rows.iter().enumerate() {
+            app.window().set_size(slint::LogicalSize::new(w,h));
+            assert_eq!(app.global::<ServersModel>().get_items().row_count(),20);
+            let mut steps=0;
+            for index in 0..20 {
+                server_cards::reveal_card(&app,index,columns);
+                let mut live=cards(&app);
+                let model_name=app.global::<ServersModel>().get_items().row_data(index).unwrap().name;
+                let row=live.remove(live.iter().position(|r|child(&r.root,"ServerCard::name").accessible_label().as_deref()==Some(model_name.as_str())).unwrap());
                 let model=app.global::<ServersModel>().get_items().row_data(index).unwrap();
                 let meta=(if model.is_proxy {"velocity".to_string()} else {format!("mc {}",model.mc_version)})+&if model.loader_version.is_empty(){String::new()}else{format!(" · {}",model.loader_version)};
                 assert_eq!(child(&row.root,"ServerCard::metadata").accessible_label().unwrap(),meta);
@@ -133,8 +151,23 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
                 assert!(row.root.query_descendants().match_id("ServerCard::console").find_first().is_none());
                 assert_eq!(row.restart.is_some(), model.status == "running");
                 for (action,size) in row.actions.iter().zip([13.,15.,14.]).chain(row.restart.iter().map(|r|(r,14.))) {assert_eq!(child(action,"IconButton::glyph").size(),slint::LogicalSize::new(size,size));}
+                assert_eq!(row.root.size().height,150.);assert_eq!(row.footer.size().height,50.);assert_eq!(row.body.size().height,100.);
+                assert!((row.footer.absolute_position().y-row.root.absolute_position().y-100.).abs()<0.1);
+                inside(&row.root,&element(&app,"ServersScreen::grid"));
+                inside(&row.footer,&row.root);inside(&row.stats,&row.body);inside(&row.status,&row.body);
+                for metric in &row.metrics {inside(metric,&row.stats);assert_eq!(metric.size().height,18.);}
+                for action in row.actions.iter().chain(&row.restart) {inside(action,&row.footer);assert_eq!(action.size().height,34.);}
+                for ghost in row.actions[1..].iter().chain(&row.restart) {assert_eq!(ghost.size().width,36.);assert!(ghost.accessible_description().unwrap().contains("server") || ghost.accessible_description().unwrap().contains("Сервер"));}
+                assert!(row.actions[1].absolute_position().x>row.actions[0].absolute_position().x+row.actions[0].size().width);
+                let running=[1,4,8].contains(&index);
+                assert_eq!(row.metrics[1].accessible_value().unwrap(),if running && index!=8 {"8.3%"} else {"—"});
+                assert_eq!(row.metrics[2].accessible_value().unwrap(),if running && index!=8 {"1.5 GB / 4.0 GB"} else {"—"});
+                assert_eq!(row.metrics[0].accessible_value().unwrap(),if index==8 {"—"} else if running {if lang=="en" {"12 online"} else {"12 онлайн"}} else if lang=="en" {"0 online"} else {"0 онлайн"});
+                assert_eq!(row.actions[0].accessible_enabled().unwrap(),index!=2 && index!=3);
+                if index<19 {steps+=1+row.actions.iter().chain(&row.restart).chain(std::iter::once(&row.pencil)).filter(|e|e.accessible_enabled()==Some(true)).count();}
             }
-            app.window().set_size(slint::LogicalSize::new(w,h));
+            element(&app,"ServersScreen::grid").scroll(0.,100000.);
+            let rows=cards(&app);
             for id in ["ServersScreen::settings","ServersScreen::new-server"] {let e=element(&app,id);assert!(e.absolute_position().x>=20. && e.absolute_position().x+e.size().width<=w-20.+0.1);assert_eq!(e.size().height,if id.ends_with("new-server") {38.}else{34.});}
             for id in ["ServersScreen::import","ServersScreen::new-proxy"] {assert!(ElementHandle::find_by_element_id(&app,id).next().is_none());}
             let grid=element(&app,"ServersScreen::grid");grid.scroll(0.,10000.);
@@ -142,20 +175,6 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
             assert!((rows[0].root.size().width-reference_width).abs()<0.1,"card width must match legacy page20px/gap16px, not sacrifice another gutter: {:?} vs {reference_width}",rows[0].root.size());
             assert!((rows[columns].root.absolute_position().y-rows[0].root.absolute_position().y-166.).abs()<0.1);
             for i in 1..columns {assert!((rows[i].root.absolute_position().y-rows[0].root.absolute_position().y).abs()<0.1);assert!((rows[i].root.absolute_position().x-rows[i-1].root.absolute_position().x-rows[i-1].root.size().width-16.).abs()<0.1);}
-            for (i,row) in rows.iter().enumerate(){
-                assert_eq!(row.root.size().height,150.);assert_eq!(row.footer.size().height,50.);assert_eq!(row.body.size().height,100.);
-                assert!((row.footer.absolute_position().y-row.root.absolute_position().y-100.).abs()<0.1);
-                inside(&row.footer,&row.root);inside(&row.stats,&row.body);inside(&row.status,&row.body);
-                for metric in &row.metrics {inside(metric,&row.stats);assert_eq!(metric.size().height,18.);}
-                for action in row.actions.iter().chain(&row.restart) {inside(action,&row.footer);assert_eq!(action.size().height,34.);}
-                for ghost in row.actions[1..].iter().chain(&row.restart) {assert_eq!(ghost.size().width,36.);assert!(ghost.accessible_description().unwrap().contains("server") || ghost.accessible_description().unwrap().contains("Сервер"));}
-                assert!(row.actions[1].absolute_position().x>row.actions[0].absolute_position().x+row.actions[0].size().width);
-                let running=[1,4,8].contains(&i);
-                assert_eq!(row.metrics[1].accessible_value().unwrap(),if running && i!=8 {"8.3%"} else {"—"});
-                assert_eq!(row.metrics[2].accessible_value().unwrap(),if running && i!=8 {"1.5 GB / 4.0 GB"} else {"—"});
-                assert_eq!(row.metrics[0].accessible_value().unwrap(),if i==8 {"—"} else if running {if lang=="en" {"12 online"} else {"12 онлайн"}} else if lang=="en" {"0 online"} else {"0 онлайн"});
-                assert_eq!(row.actions[0].accessible_enabled().unwrap(),i!=2 && i!=3);
-            }
             let model = app.global::<ServersModel>().get_items();
             let original = model.row_data(1).unwrap();
             let mut small = original.clone();
@@ -169,13 +188,12 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
             model.set_row_data(1,original);
             // Actual embedded icon render items have useful, not zero, bounds.
             for icon in ElementHandle::find_by_element_type_name(&app,"UiIcon") {assert!((13. ..=16.).contains(&icon.size().width));}
-            grid.scroll(0.,-100000.);inside(&rows[19].root,&grid);
-            grid.scroll(0.,100000.);inside(&rows[0].root,&grid);
+            grid.scroll(0.,-100000.);inside(&server_cards::find_card(&app,19),&grid);
+            grid.scroll(0.,100000.);let rows=cards(&app);inside(&rows[0].root,&grid);
             let open=Rc::new(RefCell::new(String::new()));let record=open.clone();app.global::<ServersModel>().on_open_server(move|id|*record.borrow_mut()=id.to_string());
             let p=rows[0].body.absolute_position();pointer(&app,p.x+60.,p.y+20.);assert_eq!(&*open.borrow(),"gallery-0");
-             let steps=rows[..19].iter().map(|row|1+row.actions.iter().chain(&row.restart).chain(std::iter::once(&row.pencil)).filter(|e|e.accessible_enabled()==Some(true)).count()).sum::<usize>();
             for _ in 0..steps {key(&app,Key::Tab);}key(&app,Key::Return);
-            assert_eq!(&*open.borrow(),"gallery-19","last card reached by real Tab");inside(&rows[19].root,&grid);
+            assert_eq!(&*open.borrow(),"gallery-19","last card reached by real Tab");inside(&server_cards::find_card(&app,19),&grid);
             eprintln!("{lang} {theme} {w}x{h}: {columns} cols, 20x150px, wheel/Tab last full card");
         }}}
         // Record every footer/header dispatch; no services/controllers wired.
@@ -187,9 +205,8 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
         let c=routing.clone();app.global::<WizardModel>().on_open(move|core|c.borrow_mut().push(core.to_string()));
         let c=routing.clone();app.global::<SettingsModel>().on_open(move||c.borrow_mut().push("settings".into()));
         let c=routing.clone();app.global::<ImportModel>().on_open(move||c.borrow_mut().push("import".into()));
-        app.window().set_size(slint::LogicalSize::new(940.,2400.));
-        let rows=cards(&app);
         app.window().set_size(slint::LogicalSize::new(940.,620.));
+        let rows=cards(&app);
          for (action,expected) in [(&rows[0].actions[0],"start:gallery-0"),(&rows[1].actions[0],"stop:gallery-1"),(&rows[0].pencil,"rename:gallery-0"),(&rows[0].actions[1],"manage:gallery-0")] {
             log.borrow_mut().clear();action.single_click(PointerEventButton::Left).await;assert_eq!(*log.borrow(),[expected]);
         }

@@ -1,15 +1,53 @@
 import { Theme } from "theme.slint";
 import { Motion } from "motion.slint";
 import { IconColors } from "icons.slint";
+import { TestProbe } from "widgets.slint";
+
+// Per-AppWindow presentation metrics, never persisted OS/window settings.
+export global PopupMetrics {
+    in-out property <length> host-width: 1280px;
+    in-out property <length> host-height: 820px;
+    public pure function menu-height(y: length, anchor-height: length, desired: length) -> length {
+        let anchor = clamp(y,4px,max(4px,self.host-height - anchor-height - 4px));
+        let below = max(0px,self.host-height - 4px - anchor - anchor-height - 1px);
+        let above = max(0px,anchor - 5px);
+        return min(desired,max(below,above));
+    }
+    public pure function menu-y(y: length, anchor-height: length, desired: length) -> length {
+        let anchor = clamp(y,4px,max(4px,self.host-height - anchor-height - 4px));
+        let below = max(0px,self.host-height - 4px - anchor - anchor-height - 1px);
+        let above = max(0px,anchor - 5px);
+        return (below < desired && above > below ? anchor - self.menu-height(y,anchor-height,desired) - 1px : anchor + anchor-height + 1px) - y;
+    }
+    public pure function menu-x(x: length, width: length) -> length {
+        return clamp(x,4px,max(4px,self.host-width - width - 4px)) - x;
+    }
+}
 
 // A complete frame outside the inset scrollport. No translated/scaled hitboxes.
 export component DropdownSurface inherits Rectangle {
     in property <bool> open;
+    in property <length> origin-x;
+    in property <length> origin-y;
     out property <color> outline: (max(IconColors.luminance(Theme.control-border),IconColors.luminance(Theme.surface1))+0.05)/(min(IconColors.luminance(Theme.control-border),IconColors.luminance(Theme.surface1))+0.05) >= 3 ? Theme.control-border : IconColors.accent-ink(Theme.surface1,Theme.fg-dim);
     out property <color> focus-ink: IconColors.accent-ink(Theme.surface1,Theme.accent);
     background: Theme.surface1;
     border-width: 1px; border-color: root.outline; border-radius: 8px;
-    opacity: root.open ? 1 : 0;
+    private property <bool> entered: false;
+    // Popup bindings are already initialized to open=true at construction:
+    // animate a REAL later change, not the initial value of `open`.
+    opacity: !root.open ? 0 : Motion.reduced ? 1 : root.entered ? 1 : 0;
     animate opacity { duration: Motion.quick; easing: ease-in-out; }
+    changed open => { if !root.open { root.entered = false; } }
+    Timer {
+        interval: 1ms; running: root.open && !Motion.reduced && !root.entered;
+        triggered => {
+            // Materialize the animated property's initial zero BEFORE changing
+            // its dependency. This also covers a timer firing before first paint.
+            if root.opacity >= 0 { root.entered = true; }
+        }
+    }
+    opening-probe := TestProbe { x: 1px; y: 1px; value: "\{root.opacity};" + (root.entered ? "entered" : "initial"); }
+    geometry-probe := TestProbe { x: 2px; y: 1px; value: "\{root.origin-x / 1px};\{root.origin-y / 1px};\{root.width / 1px};\{root.height / 1px}"; }
     @children
 }

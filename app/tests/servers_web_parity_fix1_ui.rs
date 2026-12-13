@@ -1,6 +1,8 @@
 //! WP1–3: coordinates, not just correct component dimensions/accessible values.
 #[path = "../examples/support/gallery.rs"]
 mod gallery;
+#[path = "support/server_cards.rs"]
+mod server_cards;
 use i_slint_backend_testing::ElementHandle;
 use mc_server_manager_lib::{AppWindow, Nav, ServersModel};
 use slint::{ComponentHandle, Model};
@@ -31,17 +33,10 @@ fn servers_child_origins_metrics_divider_and_outer_edges_match_reference() {
         for preset in ["servers-reference","servers-reference-stopped"] {for lang in ["ru","en"] {for theme in ["kanagawa","light","dark"] {for (w,h,columns) in [(940.,620.,2),(1280.,820.,3),(1291.,975.,3),(1536.,820.,4)] {
             app.global::<Nav>().set_current_screen("import".into());element(&app,"ImportScreen::back").size();
             gallery::show(&app,preset,lang,theme=="light").unwrap();gallery::palette_named(&app,theme);
-            // Retain handles before clipping. Subsequent positions are measured
-            // at actual supported sizes, with ordinary wheel to reset the view.
-            app.window().set_size(slint::LogicalSize::new(w,2400.));
-            let rows=ElementHandle::find_by_element_type_name(&app,"ServerCard").collect::<Vec<_>>();assert_eq!(rows.len(),20);
-            for (index,row) in rows.iter().enumerate() {let model=app.global::<ServersModel>().get_items().row_data(index).unwrap();
-                let expected=(if model.is_proxy {"velocity".to_string()} else {format!("mc {}",model.mc_version)})+&if model.loader_version.is_empty(){String::new()}else{format!(" · {}",model.loader_version)};
-                assert_eq!(row.accessible_description().unwrap(),expected);
-                if preset.ends_with("-stopped") {assert_eq!(model.status,"stopped");assert_eq!(child(row,"ServerCard::cpu").accessible_value().unwrap(),"—");assert_eq!(child(row,"ServerCard::memory").accessible_value().unwrap(),"—");}
-            }
+            app.window().set_size(slint::LogicalSize::new(w,h));
+            assert_eq!(app.global::<ServersModel>().get_items().row_count(),20);
             if preset.ends_with("-stopped") {let rows=app.global::<ServersModel>().get_items();assert_eq!(rows.row_data(0).unwrap().mc_version,"1.20.4");assert_eq!(rows.row_data(1).unwrap().mc_version,"26.2");assert_eq!(rows.row_data(2).unwrap().loader_version,"0.20.1");assert_eq!(rows.row_data(12).unwrap().name,"server");}
-            let parts=rows.iter().map(|row| {
+            let parts=|row: &ElementHandle| {
                 let body=child(row,"ServerCard::body");let footer=child(row,"ServerCard::footer");
                 // The three decorative rectangles existed unnamed pre-fix.
                 // Identify by exact shape and demand uniqueness, allowing RED
@@ -55,19 +50,30 @@ fn servers_child_origins_metrics_divider_and_outer_edges_match_reference() {
                 });
                 let actions=["start-stop","restart","manage","delete"].into_iter().filter_map(|name| row.query_descendants().match_id(format!("ServerCard::{name}")).find_first()).map(|action| {let glyph=child(&action,"IconButton::glyph");let caption=child(&action,"IconButton::caption");(action,glyph,caption)}).collect::<Vec<_>>();
                 (body,footer,find(49.),find(12.),find(1.),child(row,"ServerCard::identity"),child(row,"ServerCard::stats"),child(row,"ServerCard::dot"),child(row,"ServerCard::status-text"),metrics,child(row,"ServerCard::focus"),child(row,"ServerCard::area"),child(row,"ServerCard::avatar"),actions)
-            }).collect::<Vec<_>>();
-            app.window().set_size(slint::LogicalSize::new(w,h));let grid=element(&app,"ServersScreen::grid");grid.scroll(0.,100000.);
+            };
+            let grid=element(&app,"ServersScreen::grid");grid.scroll(0.,100000.);
             let mut failures=Vec::new();
-            near(&mut failures,"first card x",rows[0].absolute_position().x,20.);
-            near(&mut failures,"first card y",rows[0].absolute_position().y,92.);
-            let last=&rows[columns-1];near(&mut failures,"last column right",last.absolute_position().x+last.size().width,w-20.);
+            let first=server_cards::find_card(&app,0);
+            near(&mut failures,"first card x",first.absolute_position().x,20.);
+            near(&mut failures,"first card y",first.absolute_position().y,92.);
+            let last=server_cards::find_card(&app,columns-1);near(&mut failures,"last column right",last.absolute_position().x+last.size().width,w-20.);
             near(&mut failures,"grid x/header left",grid.absolute_position().x,element(&app,"ServersScreen::header").absolute_position().x);
             let header=element(&app,"ServersScreen::header");near(&mut failures,"header top",header.absolute_position().y,24.);near(&mut failures,"header height",header.size().height,48.);
             near(&mut failures,"New Server y",element(&app,"ServersScreen::new-server").absolute_position().y,29.);
             near(&mut failures,"Settings y",element(&app,"ServersScreen::settings").absolute_position().y,31.);
             for removed in ["ServersScreen::new-proxy","ServersScreen::import"] {assert!(ElementHandle::find_by_element_id(&app,removed).next().is_none());}
             let width=(w-40.-16.*(columns-1) as f32)/columns as f32;
-            for (index,(row,(body,footer,background,cap,divider,identity,stats,dot,status,metrics,focus,area,avatar,actions))) in rows.iter().zip(&parts).enumerate() {
+            for index in 0..20 {
+                // Measure every card while really visible at THIS supported
+                // size, never through a handle destroyed by virtualization.
+                let live=server_cards::reveal_card(&app,index,columns);
+                let row=&live;
+                let model=app.global::<ServersModel>().get_items().row_data(index).unwrap();
+                let expected=(if model.is_proxy {"velocity".to_string()} else {format!("mc {}",model.mc_version)})+&if model.loader_version.is_empty(){String::new()}else{format!(" · {}",model.loader_version)};
+                assert_eq!(row.accessible_description().unwrap(),expected);
+                if preset.ends_with("-stopped") {assert_eq!(model.status,"stopped");assert_eq!(child(row,"ServerCard::cpu").accessible_value().unwrap(),"—");assert_eq!(child(row,"ServerCard::memory").accessible_value().unwrap(),"—");}
+                let live_parts=parts(row);
+                let (body,footer,background,cap,divider,identity,stats,dot,status,metrics,focus,area,avatar,actions)=&live_parts;
                 let p=row.absolute_position();let f=footer.absolute_position();let b=body.absolute_position();
                 let prefix=format!("card {index}");
                 near(&mut failures,&format!("{prefix} width"),row.size().width,width);
@@ -101,7 +107,7 @@ fn servers_child_origins_metrics_divider_and_outer_edges_match_reference() {
                     if divider.absolute_position().y+divider.size().height>a.y {failures.push(format!("{prefix} divider crosses action at {a:?}"));}
                 }
             }
-            eprintln!("{preset} {lang} {theme} {w}x{h}: card {:?}, body {:?}, stats {:?}, footer {:?}, cap {:?}, divider {:?}, glyph {:?}, caption {:?}, header {:?}",rows[0].absolute_position(),parts[0].0.absolute_position(),parts[0].6.absolute_position(),parts[0].1.absolute_position(),parts[0].3.absolute_position(),parts[0].4.absolute_position(),parts[0].9[0].1.absolute_position(),parts[0].9[0].2.absolute_position(),header.size());
+            eprintln!("{preset} {lang} {theme} {w}x{h}: all20 live cards checked at supported size; header {:?}",header.size());
             assert!(failures.is_empty(),"{} coordinate violations:\n{}",failures.len(),failures.join("\n"));
         }}}}
         app.hide().unwrap();slint::quit_event_loop().unwrap();

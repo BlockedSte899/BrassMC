@@ -19,6 +19,7 @@ mod files_view;
 pub mod font_view;
 mod icon_import;
 mod launch_view;
+pub mod mods_presentation;
 mod mods_view;
 mod native_events;
 mod paged_presentation;

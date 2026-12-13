@@ -28,6 +28,10 @@ export global ModsModel {
     in-out property <bool> searching; in-out property <bool> search-completed; in-out property <string> search-error;
     in-out property <[ModProject]> remote-results;
     in-out property <[InstalledMod]> installed;
+    // Full snapshot stays public/authoritative. Rust binds a notification-aware
+    // filtered view in production; unfiltered synthetic hosts retain fallback.
+    in-out property <[InstalledMod]> installed-rows: self.installed;
+    in-out property <length> installed-scroll-y;
     in-out property <string> installed-query;
     in-out property <int> visible-count;
     callback installed-query-edited(string);

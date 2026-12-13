@@ -3,7 +3,7 @@
 #[path = "../examples/support/gallery.rs"]
 mod gallery;
 use i_slint_backend_testing::ElementHandle;
-use mc_server_manager_lib::{services::theme, AppWindow, ServerView, ServersModel, Theme};
+use mc_server_manager_lib::{services::theme, AppWindow, Motion, ServerView, ServersModel, Theme};
 use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
     ComponentHandle,
@@ -71,6 +71,60 @@ fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 fn tick() {
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+}
+fn settled_segment(node: &ElementHandle) -> Vec<[f64; 3]> {
+    let _ = node.accessible_label(); // Start the actual animated binding.
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(180));
+    colors(&node.accessible_label().unwrap())
+}
+fn segment_fade(app: &AppWindow) {
+    gallery::wire_view_only(app); // Later scenarios may have replaced route callbacks.
+    gallery::show(app, "dashboard-header", "en", false).unwrap();
+    gallery::palette_named(app, "dark");
+    let console = e(app, "ServerScreen::console-tab");
+    let logs = e(app, "ServerScreen::logs-tab");
+    settled_segment(&c(&logs, "DashboardTab::probe-paints"));
+    logs.invoke_accessible_default_action();
+    assert_eq!(
+        logs.accessible_item_selected(),
+        Some(true),
+        "semantic selection is immediate"
+    );
+    let paint = c(&logs, "DashboardTab::probe-paints");
+    let start = colors(&paint.accessible_label().unwrap());
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(80));
+    let middle = colors(&paint.accessible_label().unwrap());
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+    let end = colors(&paint.accessible_label().unwrap());
+    assert_ne!(start[0], middle[0], "real filled-segment transition");
+    assert_ne!(middle[0], end[0]);
+    for sample in [start, middle, end] {
+        assert!(
+            contrast(sample[0], sample[1]) >= 4.5,
+            "actual intermediate fill/ink"
+        );
+    }
+    assert_eq!(
+        ElementHandle::find_by_element_id(app, "DashboardTab::selection-cue").count(),
+        0
+    );
+    app.global::<Motion>().set_reduced(true);
+    console.invoke_accessible_default_action();
+    let paint = colors(
+        &c(&console, "DashboardTab::probe-paints")
+            .accessible_label()
+            .unwrap(),
+    );
+    let accent = app.global::<Theme>().get_accent();
+    assert_eq!(
+        paint[0],
+        [
+            accent.red().into(),
+            accent.green().into(),
+            accent.blue().into()
+        ]
+    );
+    app.global::<Motion>().set_reduced(false);
 }
 
 fn shift_tab(app: &AppWindow) {
@@ -486,14 +540,10 @@ fn dashboard_identity_centered_segments_theme_and_safe_header_actions() {
                     app.window().dispatch_event(WindowEvent::PointerMoved {
                         position: slint::LogicalPosition::new(5., 5.),
                     });
-                    let paint = colors(
-                        &c(
-                            &e(&app, "ServerScreen::console-tab"),
-                            "DashboardTab::probe-paints",
-                        )
-                        .accessible_label()
-                        .unwrap(),
-                    );
+                    let paint = settled_segment(&c(
+                        &e(&app, "ServerScreen::console-tab"),
+                        "DashboardTab::probe-paints",
+                    ));
                     assert!(contrast(paint[0], paint[1]) >= 4.5);
                     let accent = app.global::<Theme>().get_accent();
                     assert_eq!(
@@ -558,7 +608,7 @@ fn dashboard_identity_centered_segments_theme_and_safe_header_actions() {
             let paint = colors(&start_paints.accessible_label().unwrap());
             assert_eq!(paint[0], [r as f64, g as f64, b as f64]);
             assert!(contrast(paint[0], paint[1]) >= 4.5);
-            let paint = colors(&selected_paints.accessible_label().unwrap());
+            let paint = settled_segment(&selected_paints);
             assert!(contrast(paint[0], paint[1]) >= 4.5);
             assert_eq!(
                 paint,
@@ -721,5 +771,6 @@ fn dashboard_identity_centered_segments_theme_and_safe_header_actions() {
     app.global::<ServerView>().set_status("stopped".into());
     e(&app, "ServerScreen::start-stop").mock_single_click(PointerEventButton::Left);
     assert_eq!(app.global::<ServerView>().get_status(), "starting");
+    segment_fade(&app);
     app.hide().unwrap();
 }

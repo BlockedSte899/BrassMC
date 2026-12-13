@@ -10,6 +10,7 @@ export component ConfigSwitch inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> checked;
     in property <bool> compact;
+    out property <bool> has-focus: focus.has-focus;
     callback toggled(bool);
     min-height: 34px; max-height: 34px; vertical-stretch: 0;
     min-width: root.compact ? 44px : 48px;
