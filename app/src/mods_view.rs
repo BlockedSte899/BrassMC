@@ -410,6 +410,7 @@ struct Session {
     selecting: bool,
     selected: BTreeSet<String>,
     installed: HashMap<String, mods::Installed>,
+    toggle_focus: Option<ToggleFocusReceipt>,
     confirm: Option<Confirmation>,
     confirm_ticket: i32,
     refreshing: bool,
@@ -427,6 +428,12 @@ struct Session {
     version_request: u64,
     versions_loaded: bool,
     version_cancel: Option<Arc<AtomicBool>>,
+}
+struct ToggleFocusReceipt {
+    lease: crate::mods_presentation::FocusLease,
+    stamp: crate::mods_presentation::FocusStamp,
+    before: mods::Installed,
+    after: mods::Installed,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -607,6 +614,7 @@ impl ModsController {
             d.selecting = false;
             d.selected.clear();
             d.installed.clear();
+            d.toggle_focus = None;
             d.version_request += 1;
             d.versions_loaded = false;
             if let Some(c) = d.version_cancel.take() {
@@ -625,6 +633,15 @@ impl ModsController {
             d.pending_report = None;
         }
         let m = app.global::<ModsModel>();
+        crate::mods_presentation::invalidate_focus(app);
+        m.set_focus_scope(
+            format!(
+                "{}:{}",
+                self.session().generation,
+                self.core.directory_epoch.load(Ordering::Acquire)
+            )
+            .into(),
+        );
         m.set_server_id("".into());
         m.set_active_page("installed".into());
         m.set_selecting(false);
@@ -818,11 +835,51 @@ impl ModsController {
                     this.refresh_installed(&app, s, RefreshIntent::Automatic);
                     return;
                 }
+                let toggle_focus = this.session().toggle_focus.take();
                 match result {
                     Ok(items) => {
                         if this.session().listing_error {
                             this.dismiss_error(&app);
                         }
+                        // A same-name replacement is NOT the old logical file,
+                        // including same size/mtime but a changed verified file ID.
+                        let replaced = {
+                            let d = this.session();
+                            items.iter().any(|new| {
+                                d.installed
+                                    .get(&new.name)
+                                    .is_some_and(|old| !old.matches_verified(new))
+                            })
+                        };
+                        if replaced {
+                            crate::mods_presentation::invalidate_focus(&app);
+                        }
+                        let handoff = toggle_focus.and_then(|receipt| {
+                            let verified = receipt.stamp.matches(&app)
+                                && this.foreground(&app)
+                                && this
+                                    .session()
+                                    .installed
+                                    .get(&receipt.before.name)
+                                    .is_some_and(|old| old.matches_verified(&receipt.before))
+                                && !items.iter().any(|r| r.name == receipt.before.name)
+                                && items
+                                    .iter()
+                                    .filter(|r| r.name == receipt.after.name)
+                                    .count()
+                                    == 1
+                                && items.iter().any(|r| r.matches_verified(&receipt.after));
+                            if verified {
+                                receipt.lease.prepare(
+                                    &app,
+                                    &receipt.before.name,
+                                    &receipt.after.name,
+                                    receipt.after.enabled,
+                                )
+                            } else {
+                                None
+                            }
+                        });
                         let selected = {
                             let mut d = this.session();
                             let fresh: HashMap<_, _> = items
@@ -848,6 +905,7 @@ impl ModsController {
                         m.set_selected_count(selected.len() as i32);
                         render_installed(&app, &items, &selected);
                         this.apply_installed_filter(&app);
+                        crate::mods_presentation::commit_toggle_focus(&app, handoff);
                         m.set_installed_snapshot(true);
                         let projects = {
                             let d = this.session();
@@ -1001,6 +1059,7 @@ impl ModsController {
             clear_gallery(app);
         }
         self.session().search_page = search;
+        crate::mods_presentation::invalidate_focus(app);
         m.set_active_page(page.into());
         if search {
             let (first_visit, deferred) = {
@@ -1430,7 +1489,14 @@ impl ModsController {
             self.search(app, &m.get_source());
         }
     }
+    pub(crate) fn retire_toggle_focus(&self, app: &AppWindow) {
+        crate::mods_presentation::invalidate_focus(app);
+        self.session().toggle_focus = None;
+    }
     fn suspend_search(&self, app: &AppWindow) {
+        // Hide/suspension is an explicit cancellation of keyboard continuity,
+        // NOT of the file transaction or its eventual deferred user report.
+        self.retire_toggle_focus(app);
         let m = app.global::<ModsModel>();
         m.set_viewer_index(-1);
         let mut d = self.session();
@@ -1929,6 +1995,7 @@ impl ModsController {
         {
             let mut d = self.session();
             d.work = Some(flag.clone());
+            d.toggle_focus = None;
             // Invalidate before work can commit, not merely when its UI
             // completion is delivered (an old listing may already be queued).
             d.listing_revision += 1;
@@ -1992,6 +2059,10 @@ impl ModsController {
                 if this.foreground(&app) {
                     report(&this, &app);
                 } else {
+                    // A deferred report is notification-only. Retire its captured
+                    // lease before any listing can finish, independent of ordering
+                    // of accepted readback, Show and report replay.
+                    this.retire_toggle_focus(&app);
                     this.session().pending_report = Some(Box::new(report));
                 }
                 this.refresh_installed(&app, s, RefreshIntent::Automatic);
@@ -2078,6 +2149,9 @@ impl ModsController {
         let Some((s, flag)) = self.begin(app) else {
             return;
         };
+        let stamp = crate::mods_presentation::FocusStamp::capture(app);
+        let lease = crate::mods_presentation::FocusLease::capture(app, &name);
+        let original = target.clone();
         let this = self.clone();
         tokio::spawn(async move {
             let work_flag = flag.clone();
@@ -2092,22 +2166,45 @@ impl ModsController {
                     (c.deps.before_work)();
                     c.validate_blocking(&scope)?;
                     mods::cancelled(&flag)?;
-                    mods::toggle(&_op.identity, &target, enabled)
+                    let renamed = mods::toggle(&_op.identity, &target, enabled)?;
+                    // Still under the real reservation/no-clobber operation.
+                    // The later accepted listing must match this exact readback.
+                    mods::Installed::read(&_op.identity, &renamed)
                 })
                 .await
                 .map_err(|e| e.to_string())?
             }
             .await;
-            this.finish(
-                s,
-                work_flag,
-                result,
-                if enabled {
-                    "Enabled {0}"
-                } else {
-                    "Disabled {0}"
-                },
-            );
+            this.finish_work(s, work_flag, move |controller, app| match result {
+                Ok(after) => {
+                    let name = after.name.clone();
+                    if let Some(lease) = lease.filter(|_| stamp.matches(app)) {
+                        controller.session().toggle_focus = Some(ToggleFocusReceipt {
+                            lease,
+                            stamp,
+                            before: original,
+                            after,
+                        });
+                    }
+                    toast(
+                        app,
+                        if enabled {
+                            "Enabled {0}"
+                        } else {
+                            "Disabled {0}"
+                        },
+                        &[&name],
+                        "success",
+                    );
+                }
+                Err(e) if e == "Operation cancelled" => {
+                    toast(app, "Operation cancelled", &[], "info")
+                }
+                Err(e) => {
+                    controller.error(app, &e);
+                    toast(app, "Artifact operation failed", &[], "error");
+                }
+            });
         });
     }
     fn install(&self, app: &AppWindow, key: String) {

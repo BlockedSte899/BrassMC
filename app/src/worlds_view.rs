@@ -228,6 +228,7 @@ type SettingsRead = Result<settings::LoadedSettings, String>;
 
 #[derive(Default)]
 struct Session {
+    focus_generation: u128,
     generation: u64,
     world_epoch: u64,
     scope: Option<Scope>,
@@ -248,6 +249,12 @@ struct Session {
     archive_inventory: std::collections::BTreeMap<String, worlds::ArchiveIdentity>,
     auto_baseline: Option<(worlds::DirectoryId, i64)>,
     auto_confirm: Option<AutoDraft>,
+}
+impl Session {
+    fn next_focus_scope(&mut self) -> String {
+        self.focus_generation += 1;
+        self.focus_generation.to_string()
+    }
 }
 #[derive(Clone)]
 pub(crate) struct WorldsController {
@@ -364,6 +371,7 @@ impl WorldsController {
         d.catalog.retire_dialog();
         drop(d);
         let m = app.global::<WorldsModel>();
+        self.sync_focus_scope(app);
         m.set_auto_loading(false);
         m.set_refreshing(false);
         m.set_packs_refreshing(false);
@@ -421,6 +429,7 @@ impl WorldsController {
     }
     fn clear_selected(&self, app: &AppWindow) {
         self.session().settings = None;
+        self.sync_focus_scope(app);
         let m = app.global::<WorldsModel>();
         m.set_selected_world("".into());
         m.set_datapacks(ModelRc::default());
@@ -435,6 +444,10 @@ impl WorldsController {
         m.set_allow_cheats(false);
         m.set_gamerules(ModelRc::default());
         self.reset_settings_state(app);
+    }
+    fn sync_focus_scope(&self, app: &AppWindow) {
+        let token = self.session().next_focus_scope();
+        app.global::<WorldsModel>().set_focus_scope(token.into());
     }
     fn open(&self, app: &AppWindow, id: &str) {
         if !self.active(app) || app.global::<ServerView>().get_server_id() != id {
@@ -732,7 +745,7 @@ impl WorldsController {
                             && !m.get_mr_dialog()
                         {
                             this.clear_selected(&app);
-                            this.select_scope(None);
+                            this.select_scope(&app, None);
                         }
                         this.render_worlds(&app, items);
                         this.render_backups(&app, backups);
@@ -760,7 +773,7 @@ impl WorldsController {
         }
         self.clear_selected(app);
         self.clear_catalog_ui(app);
-        self.select_scope((!same).then_some(world));
+        self.select_scope(app, (!same).then_some(world));
         let m = app.global::<WorldsModel>();
         if !same {
             m.set_selected_world(world.into());
@@ -784,7 +797,7 @@ impl WorldsController {
             self.load_selected(app, true);
         }
     }
-    fn select_scope(&self, world: Option<&str>) {
+    fn select_scope(&self, app: &AppWindow, world: Option<&str>) {
         {
             let mut d = self.session();
             d.world_epoch += 1;
@@ -797,6 +810,8 @@ impl WorldsController {
                 s.world = world.unwrap_or_default().into();
             }
         }
+        // Publish AFTER advancing world_epoch, synchronously even for A→B→A.
+        self.sync_focus_scope(app);
     }
     fn load_selected(&self, app: &AppWindow, settings_read: bool) {
         let Some(s) = self.scope().filter(|s| !s.world.is_empty()) else {
@@ -812,6 +827,7 @@ impl WorldsController {
             });
             (d.pack_revision, settings_revision)
         };
+        self.sync_focus_scope(app);
         if settings_read {
             m.set_settings_loading(true);
             m.set_settings_error("".into());
@@ -924,7 +940,7 @@ impl WorldsController {
                 self.toast(app, outcome, "success");
                 if selection == SelectionUpdate::Clear {
                     self.clear_selected(app);
-                    self.select_scope(None);
+                    self.select_scope(app, None);
                 }
                 self.refresh_after_write(app);
                 if self.accepted(app, s, true) && selection != SelectionUpdate::Clear {
@@ -986,6 +1002,7 @@ impl WorldsController {
             d.list_revision += 1;
             d.pack_revision += 1;
         }
+        self.sync_focus_scope(app);
         let m = app.global::<WorldsModel>();
         m.set_busy(true);
         m.set_packs_refreshing(false);
@@ -1023,6 +1040,7 @@ impl WorldsController {
         // Retire any pack listing started before admission. Keep the old rows,
         // draft and outer viewport while the real write and its readback run.
         self.session().pack_revision += 1;
+        self.sync_focus_scope(app);
         m.set_pack_toggle_name(name.as_str().into());
         m.set_pack_toggle_enabled(!enabled);
         m.set_busy(true);
@@ -1273,6 +1291,9 @@ impl WorldsController {
                     }
                     d.archive_read.take().flatten()
                 };
+                if result.is_ok() {
+                    this.sync_focus_scope(&app);
+                }
                 if let Some(read) = deferred.filter(|_| selection == SelectionUpdate::Keep) {
                     this.publish_settings(&app, read);
                 }

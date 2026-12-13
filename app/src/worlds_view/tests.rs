@@ -14,6 +14,28 @@ use std::{
     sync::{atomic::AtomicUsize, Condvar},
     time::Instant,
 };
+#[test]
+fn presentation_generation_never_reuses_a_world_or_pack_scope() {
+    let mut d = Session::default();
+    let initial = d.next_focus_scope();
+    d.world_epoch += 1;
+    let b = d.next_focus_scope();
+    d.world_epoch += 1;
+    let a_again = d.next_focus_scope();
+    d.pack_revision += 1;
+    let reread = d.next_focus_scope();
+    assert_eq!(
+        [
+            initial.as_str(),
+            b.as_str(),
+            a_again.as_str(),
+            reread.as_str()
+        ],
+        ["1", "2", "3", "4"]
+    );
+    assert_eq!(d.world_epoch, 2);
+    assert_eq!(d.pack_revision, 1);
+}
 fn element(app: &AppWindow, id: &str) -> ElementHandle {
     ElementHandle::find_by_element_id(app, id)
         .next()
@@ -1484,6 +1506,60 @@ pub(crate) async fn checks() {
     assert_eq!(app.get_worlds_pack_count(), 1);
     let m = app.global::<WorldsModel>();
     let model = m.get_datapacks();
+    // Preserve the SAME delegate/model while the real controller changes scope
+    // twice in ONE UI turn. No deferred binding handler may revive A's lease.
+    for retirement in ["world-aba", "pack-read"] {
+        edit(&app, "WorldsTab::download-url", "");
+        key(&app, Key::Tab);
+        let pack = element(&app, "WorldsTab::toggle-pack");
+        assert!(pack
+            .query_descendants()
+            .match_id("ConfigSwitch::focus-ring")
+            .find_first()
+            .is_some());
+        let p = pack.absolute_position();
+        let size = pack.size();
+        let position = slint::LogicalPosition::new(p.x + size.width / 2., p.y + size.height / 2.);
+        app.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        app.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        let old = m.get_focus_scope();
+        if retirement == "world-aba" {
+            let epoch = bridge.worlds_view().session().world_epoch;
+            bridge.worlds_view().select_scope(&app, Some("other:мир"));
+            m.set_selected_world("other:мир".into());
+            let intermediate = m.get_focus_scope();
+            bridge.worlds_view().select_scope(&app, Some("world"));
+            m.set_selected_world("world".into());
+            assert_ne!(old, intermediate);
+            assert_ne!(intermediate, m.get_focus_scope());
+            assert_eq!(bridge.worlds_view().session().world_epoch, epoch + 2);
+        } else {
+            let revision = bridge.worlds_view().session().pack_revision;
+            bridge.worlds_view().load_selected(&app, false);
+            assert_eq!(bridge.worlds_view().session().pack_revision, revision + 1);
+        }
+        assert_ne!(old, m.get_focus_scope());
+        // No turn/await between retirement, release and Space.
+        app.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        key(&app, " ");
+        assert!(!m.get_busy(), "{retirement}: stale intent admitted a write");
+        assert!(model.row_data(0).unwrap().enabled);
+        settled(&app).await;
+        assert!(model == m.get_datapacks());
+        assert!(model.row_data(0).unwrap().enabled);
+        assert!(pack
+            .query_descendants()
+            .match_id("ConfigSwitch::focus-ring")
+            .find_first()
+            .is_none());
+    }
     let geometry = || {
         [
             "WorldsTab::content",

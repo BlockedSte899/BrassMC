@@ -280,7 +280,7 @@ export component ActionButton inherits Rectangle {
     area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { ButtonInput.pointer-activated(); root.keyboard-armed = false; focus.focus(); root.keyboard-armed = false; root.clicked(); root.keyboard-armed = false; } }
     focus := FocusScope { width: 100%; height: 100%; focus-on-click: false; focus-on-tab-navigation: root.enabled;
         changed has-focus => { if self.has-focus && root.keyboard-armed { root.focus-serial = ButtonInput.pointer-serial; } }
-        focus-changed-event(reason) => { if self.has-focus && (reason == FocusReason.tab-navigation || reason == FocusReason.programmatic) { root.keyboard-armed = true; root.focus-serial = ButtonInput.pointer-serial; } }
+        focus-changed-event(reason) => { if self.has-focus { ButtonInput.focus-activated(); } if self.has-focus && (reason == FocusReason.tab-navigation || reason == FocusReason.programmatic) { root.keyboard-armed = true; root.focus-serial = ButtonInput.pointer-serial; } }
         key-pressed(event) => { if root.enabled && root.keyboard-focus && (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; } reject }
     }
     if root.icon.width > 0 : action-glyph := UiIcon { x: 8px; y: (parent.height - self.height) / 2; source: root.icon; ink: root.accent ? Theme.surface0 : Theme.fg; }

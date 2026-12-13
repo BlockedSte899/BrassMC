@@ -6,6 +6,7 @@ export struct DatapackProject { project-id: string, title: string, description: 
 export struct BackupWorldChoice { name: string, selected: bool, present: bool }
 export global WorldsModel {
     in-out property <string> server-id;
+    in-out property <string> focus-scope;
     in-out property <bool> loading;
     in-out property <bool> refreshing;
     in-out property <bool> packs-refreshing;

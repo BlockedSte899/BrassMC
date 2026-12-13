@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { ActionButton, ServerView, TestProbe } from "widgets.slint";
+import { ActionButton, ServerView, TestProbe, Nav } from "widgets.slint";
 import { DesktopModel } from "desktop-model.slint";
 import { ThemedLineEdit, ThemedComboBox, ThemedCheckBox } from "themed-widgets.slint";
 import { WorldsModel, WorldItem, DatapackProject } from "worlds-model.slint";
@@ -251,7 +251,17 @@ export component WorldsTab inherits Rectangle {
                         for pack in WorldsModel.datapacks : pack-row := VerticalLayout { spacing: 3px;
                             Divider {}
                             HorizontalLayout { spacing: 6px; height: 34px;
-                                toggle-pack := ConfigSwitch { text: pack.enabled ? @tr("Disable {0}", pack.name) : @tr("Enable {0}", pack.name); compact: true; checked: pack.enabled; enabled: root.available && !WorldsModel.settings-loading; toggled(on) => { WorldsModel.toggle-pack(pack.name,on); } }
+                                toggle-pack := ConfigSwitch {
+                                    identity: pack.name;
+                                    identity-scope: WorldsModel.focus-scope;
+                                    identity-context: {
+                                        screen: Nav.screen-revision, view: ServerView.view-revision,
+                                        world: WorldsModel.selected-world, kind: pack.kind,
+                                    };
+                                    text: pack.enabled ? @tr("Disable {0}", pack.name) : @tr("Enable {0}", pack.name);
+                                    compact: true; checked: pack.enabled; enabled: root.available && !WorldsModel.settings-loading;
+                                    toggled(on) => { WorldsModel.toggle-pack(pack.name,on); }
+                                }
                                 WorldLabel { text: pack.name; horizontal-stretch: 1; }
                                 Text { text: pack.kind == "dir" ? @tr("Folder") : "ZIP"; color: Theme.fg-dim; font-size: 12px; vertical-alignment: center; }
                                 Rectangle { width: 34px; height: 34px;

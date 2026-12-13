@@ -318,7 +318,7 @@ pub struct Installed {
     file_id: Option<FileId>,
 }
 impl Installed {
-    fn read(id: &Identity, name: &str) -> Result<Self, String> {
+    pub(crate) fn read(id: &Identity, name: &str) -> Result<Self, String> {
         Self::read_path(name, &path(id, name)?)
     }
     fn read_path(name: &str, path: &Path) -> Result<Self, String> {

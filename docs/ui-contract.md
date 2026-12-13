@@ -5828,6 +5828,242 @@ model size; native accessibility, focus after recycling and model-reset scroll
 behavior require CI plus a later permitted native checkpoint. No allocator/RSS,
 software rasterization or frame-time profile has been collected.
 
+### CI51559ec controlled-row investigation and recycle guard
+
+The failure in `mods_workspaces_ui.rs` is retained, not changed to accept the old
+value. The source shows ConfigSwitch is controlled: its checked input comes from
+the live row; `toggled(!checked)` only reports intent. The old gallery callback
+replaced the complete installed ModelRc on every acknowledgement and selection-
+mode change, unlike production's stable VecModel reconciliation. The fixture
+now notifies the exact matching row in place, including its `.disabled` rename,
+without changing other filenames/status/selection or replacing a bound source.
+Its exact-name acknowledgement helper is shared by the new delayed tests.
+Unconnected gallery hosts retain their existing installed-rows fallback; the
+257-row tests explicitly attach the production filtered projection.
+
+This is not sufficient source evidence to claim the precise CI runtime cause:
+`ElementHandle::single_click`1.18.1 uses a weak item for press and again for
+release after50ms (`search_api.rs`962–994); a destroyed delegate silently skips
+release. The previous test neither counted callbacks nor pinned the post-click
+state to a filename. The strengthened test retains the SAME physical click and
+checked assertion, adding exactly-one/exact-JAR/desired-value callback evidence,
+full model status/selection comparison and a fresh row lookup after its rename.
+There is no retry, timeout extension, extra settling delay, accessible-action
+substitution or relaxed expected value.
+
+A separate production hazard IS visible in the pinned sources:
+`repeater.rs`467–484 reuses an instance and updates its model data on row_changed.
+`input_items.rs`124–175 captures the TouchArea on press, then calls clicked on
+release BEFORE its pointer-up callback. Previously a pressed/focused Mods switch
+could therefore emit against a replacement filename at that same view slot.
+New optional `ConfigSwitch.identity:string=""` is bound to the exact JAR name by
+InstalledModRow. A keyed pointer gesture captures identity AND checked status at
+down; release is admitted only if both still match. Cancel/up/disabling retires admission;
+identity changes retire pending pointer intent and old logical keyboard focus.
+Unkeyed switch callers keep their old behavior. Accessible/keyboard fresh actions
+still emit the current exact filename/desired status; no local checked assignment
+or optimistic rename is introduced. No Rust callback/data format or @testable
+change.
+
+`virtual_lists_ui.rs` retains its existing budgets/order/focus/filter checks and
+adds257-row scenarios: A→B under a held pointer, stale filename acknowledgement,
+reused keyboard focus, status/selection admission changed during a press, bounded rapid scrolling,
+two intents before a delayed acknowledgement without local state change,
+offscreen completion/remount with exact `.disabled` identity, unaffected
+neighbours/selection, and full source+matching projection replacement. These
+assertions require fresh live target handles; they never silently follow a
+delegate as if its old identity were still valid. All tests/build/clippy/GUI:
+NOT RUN under OOM. No network or user data was used. CI must establish both the
+original failing scenario and the new production guard's behavior.
+
+### Review follow-up: verified rename focus, collision-safe fixtures, Worlds
+
+The previous exact-name guard is NOT permission to discard keyboard continuity
+after a successful toggle. Focus is now a separate, one-shot presentation handoff,
+never a `.disabled`-stripped identity or authority to write another path.
+
+Production Mods keeps the real `mods::toggle` hard-link/no-clobber + source
+identity checks unchanged. Under that SAME reservation it reads the actual new
+Installed snapshot. The completion remembers an exact before/after receipt and
+the UI scope at admission. Only an accepted, current-generation listing that
+matches that verified destination, still matches the old accepted source, and
+contains no old-name collision can prepare a focus handoff. Failure, collision,
+changed metadata, listing error or retired context provides no handoff.
+
+Before reconciling, prepare checks the currently keyboard-focused exact filename,
+pointer serial, unique source and absent destination. After reconciliation and
+filtering, commit checks the same source model/context and unique visible target
+with acknowledged status. The existing conditional ListView consumes the request
+once, reveals its fresh view index, and focuses the actual matching name/context,
+including when sorting removed/recreated its old delegate. A remounted workspace
+does not replay the request. Wheel scrolling retires pending keyboard ownership.
+Source ModelRc replacement also invalidates the focus workspace revision.
+Accepted same-name file-object/metadata replacement invalidates it too, including
+a changed verified file ID with unchanged size/mtime. Per-row metadata is included
+in pending focus/gesture context; raw stale row indices cannot continue that lease.
+
+ConfigSwitch still cancels a held gesture on any exact identity/scope change or
+status mismatch. It records identity/scope on real FocusIn, not from a cached row
+index. A deferred change handler only retires focus if that recorded identity/
+scope is obsolete. `focus-from-keyboard()` forces a real new focus observation,
+making verified restoration independent of the order of deferred identity and
+restore callbacks. Pointer activation never gets this keyboard handoff.
+
+Additive presentation contract (all ephemeral; no file/settings format change):
+
+| Owner | Properties/callbacks |
+|---|---|
+| ConfigSwitch | `identity-scope:string=""` (opaque); additive `identity-context:SwitchContext`; `logical-focus-changed(string exact-id,bool)`, `focus-intent-changed()`; enabled-only `focus-from-keyboard()` |
+| ModsModel | `focus-scope:string=""` = controller generation/directory epoch; `focus-workspace-revision:int=0` invalidates workspace ABA/source replacement |
+| ModsModel | `focused-toggle-name:string=""`, `focused-toggle-pointer:int=0`, `focus-owner-revision:int=0`, read-only `focus-pointer-serial:int`, `focus-observer-serial:int` = live keyboard ownership observations, not filesystem identity |
+| ModsModel | `toggle-focus-ticket:int=0`, `toggle-focus-name:string=""`, `toggle-focus-index:int=-1`, `toggle-focus-scope:string=""`, `toggle-focus-server:string=""`, additive `toggle-focus-context:SwitchContext`, `toggle-focus-owner:int=0`, `toggle-focus-pointer:int=0`, `toggle-focus-observer:int=0` = one-shot verified restoration request |
+| WorldsModel | `focus-scope:string=""` = controller-issued monotonic opaque generation for row gesture/focus retirement |
+
+`mods_presentation::{FocusStamp,prepare_toggle_focus,commit_toggle_focus,
+invalidate_focus}` performs no IO. Its stamps compare server IDs, controller
+scope, workspace revision, Nav.screen-revision, ServerView.view-revision and the
+actual screen/tab/workspace. They are not a service authorization fallback.
+Existing raw setters are not navigation APIs; supported controller/gallery
+workspace/world transitions advance their scope even for ABA.
+
+Gallery Mods acknowledgements now have an explicit memory-only request ticket.
+Admission and acknowledgement both reject an occupied exact destination, missing/
+duplicate source, wrong status, source-model/row replacement or retired scope.
+Both `foo.jar` and `foo.jar.disabled` may exist as distinct rows: neither direction
+may overwrite, merge or create duplicate names. A destination appearing while the
+request is pending is also refused. The immediate helper returns Result and uses
+this same path; no local checked assignment pretends a collision succeeded.
+Overlapping fake tickets share a weak, model-lifetime-bounded publication counter:
+two newer successful renames cannot revive an older request after a spelling/
+status ABA. No counter or synthetic identity is written into saved file metadata.
+
+Worlds investigation: Datapacks is NOT virtualized: `ScrollView` + ordinary
+repeater. It IS reconciled by Rust `render_packs`: unique basename survives a
+status flip; if either snapshot has both real variants, key includes enabled
+state, so they remain distinct delegates. Disable relocates to `.disabled/name`,
+NOT `name.disabled`; the presented basename stays unchanged. The pack switch now
+guards exact kind/basename and generation/world/route context. Thus a normal
+same-basename status flip does not itself require a rename handoff. A different
+pack/world/scope retires pressed/keyboard state. Production also retires the
+gesture/focus scope at pack write/read admission (see follow-up below); it does
+not promise automatic focus restoration after that asynchronous operation. The delayed gallery
+pack callback additionally checks source model, server, selected world, scope
+and route revisions before updating; existing destination variant still blocks
+its acknowledgement. Production datapack IO/collision checks are not bypassed.
+Limitation: DatapackItem has no file-object ID; this guard cannot establish that
+an externally replaced object at the SAME kind/name/path is the old object. It
+does not upgrade the existing datapack service's path/reservation semantics or
+claim atomic no-clobber stronger than that service implements.
+
+Written evidence, ALL NOT RUN:
+- `toggle_focus_ui.rs`, mock-time headless, EN/RU at940×620 and1280×820:257 Mods,
+  verified normal disable/enable with continued Tab/Backtab/Space, delayed
+  completion after focus moved, both existing filenames, destination appearing
+  after admission, source replacement/recycle, server/workspace ABA and generation
+  retirement; Worlds normal same-basename status flips, held-pointer replacement,
+  context retirement, both pack variants and delayed world ABA.
+- Existing production Mods-controller chain now performs keyboard toggle through
+  actual reserved filesystem write/readback/listing and verifies focus on the
+  renamed JAR, then Tab/Backtab and real reverse toggle. Its existing no-clobber/
+  scope/generation tests and service collision checks remain enabled.
+- Existing Worlds production collision/readback/stale-list tests, existing
+  257-row allocation/reachability tests and the original CI assertion remain.
+
+No local Cargo/Nix/build/clippy/test/GUI or network was run. Direct rustfmt and
+source/diff checks are not compilation or native behavior evidence. New globals
+are not @testable. Later native checkpoint: both sizes, normal and delayed ack,
+keyboard continuation, collision/error, rapid wheel/recycle, server/workspace/
+world changes and focus moved elsewhere. CI still has to establish correctness.
+
+### Follow-up: background completion, monotonic Worlds scope, structural tuples
+
+**Intentional cancellation policy:** hiding/suspending Mods, losing window
+activation, or transferring focus cancels the keyboard continuation lease.
+Returning to the exact same server/workspace/generation does NOT restore that
+lease. This is presentation cancellation only: an admitted file transaction,
+accepted snapshot reconciliation and pending report retain their existing rules.
+We do not promise focus restoration across Hide/Show or window deactivation.
+
+The desktop hide path already calls `ModsModel.suspend-search()` synchronously;
+that now invalidates focus and drops any receipt before a quick Show can revive
+it. Independently, `finish_work` invalidates the lease before deferring a hidden
+report and before starting its listing. Thus `pending_report` is notification-
+only regardless of whether accepted listing/readback or foreground report replay
+comes first. Report replay cannot create a viable receipt for a later refresh.
+No readback is fabricated, skipped, or treated as file-mutation authority.
+
+Foreground-only continuity requires a `FocusLease` captured at admission, not
+merely the currently equal filename at completion. It tracks exact name,
+keyboard ownership revision and pointer serial: Tab away/back is not the original
+lease. Real focus transfers and window activation events advance ownership;
+identity-driven internal FocusOut during verified reconciliation is distinguished
+from user transfer. A published restore and its eventual materialized row both
+check the captured owner/pointer again, so a transfer after commit but before a
+deferred restore also cancels. Existing `logical-focus-changed(string,bool)` and
+toggle callback signatures remain unchanged; the additive focus-intent callback
+does not mutate checked state. Activation alone does not rearm a stale switch.
+Shared ConfigSwitch/FileAction/ActionButton/IconButton/DashboardTab FocusIn also
+advances the additive `ButtonInput.focus-serial`, independently of pointer/ring
+admission. The lease, restore and materialized row check that observer too: after
+destruction of the old delegate there may be no old FocusOut to observe a new
+toolbar owner. The Installed native filter's live `has-focus` is checked directly
+at both deferred gates, not through a delayed change handler.
+The existing native router independently retires Mods focus on `Focused(false)`,
+occlusion, close and destruction, including the interval after an old delegate
+was destroyed and cannot receive item FocusOut. This does not cancel the file
+transaction. A production-router headless regression seeds that no-item pending
+restore and verifies native focus loss/occlusion clears it and invalidates stamps.
+
+Worlds publishes a controller-owned monotonic `Session.focus_generation` as an
+opaque decimal string synchronously on scope retirement. `select_scope` now
+publishes AFTER each `world_epoch` advance, including A→B→A in one UI turn.
+Every `pack_revision` advance (selected read, admitted toggle/operation and
+successful archive mutation) also publishes a fresh token. Clear, close and dirty
+tab-leave retire it too. Tokens are ephemeral, are not derived from world names,
+and are not stored in settings/files. This is a separate presentation generation,
+not a replacement for the service's world/generation/readback validation.
+Production pack admission already disables the switch while busy; no automatic
+post-write refocus is added. A controlled same-name status-only update without a
+scope retirement retains its focus, as before.
+
+The previous colon-joined contexts were NOT injective for arbitrary fields:
+`size="1:2",modified="3:мир"` and `size="1",modified="2:3:мир"` produced the same
+string. Likewise `(kind="zip:a",name="b")` and `(kind="zip",name="a:b")`.
+These contexts now use a structural `SwitchContext` tuple with independently
+compared `screen:int`, `view:int`, `workspace:int`, `size-bytes:string`,
+`modified:string`, `world:string`, `kind:string`. `identity` is the exact filename/
+basename; `identity-scope` and `toggle-focus-scope` contain only the opaque scope,
+never a joined tuple. `SwitchContexts.equal` compares all fields, without hashing,
+escaping, normalization or serialization. Rust publishes `toggle-focus-context`
+with the same fields; delegates also store typed focus requests. Non-row users of
+ConfigSwitch keep default empty context. This is additive, no persistent DTO or
+file format change, no new `@testable`.
+
+Added deterministic headless regression SOURCE, all **NOT RUN**:
+- Production Mods holds the real work publication and the subsequent accepted
+  listing snapshot separately. Both listing-before-report and report-before-
+  listing must preserve the user's filter-input focus, never issue/replay a
+  restore ticket, and leave no receipt to be consumed by a later refresh.
+- Memory-only Mods checks focus ABA, window deactivation/reactivation, transfer
+  after acknowledgement but before deferred restoration, and delimiter-colliding
+  metadata with held pointer + immediate Space. Arbitrary Unicode/colon metadata
+  must still restore normally when unchanged.
+  The queued-transfer case covers both the native filter and keyboard Backtab
+  into its preceding toolbar control without changing the pointer serial.
+- Production Worlds keeps the same model/delegate across real `select_scope`
+  A→B→A calls in one turn, verifies each fresh token and world epoch, then releases
+  the old press and sends Space without awaiting. A real `load_selected` pack-
+  revision advance has the same denial check. Existing no-clobber, controlled
+  state, focus, geometry and 257-row assertions are not removed or weakened.
+- Memory-only Worlds checks the formerly colliding kind/basename pair.
+
+Only direct rustfmt and local source/diff audits are permitted by the OOM limit.
+Compilation, cargo test/clippy, Nix, GUI and native focus behavior remain NOT RUN/
+NOT VERIFIED. Later checkpoint remains 940×620/1280×820, EN/RU, dark/light:
+normal foreground ack; Hide/Show and activation loss (NO restoration expected);
+focus transferred before/after completion; Worlds same-turn ABA; held press,
+collision/error and rapid recycle. No source-level visual PASS is claimed.
+
 ### Flat filled segmented navigation
 
 DashboardTab is shared by dashboard server tabs, Mods Installed/Search, Players

@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { IconColors, IconHint } from "icons.slint";
 import { ButtonInput } from "button-input.slint";
 import { Motion } from "motion.slint";
+import { SwitchContext, SwitchContexts } from "switch-context.slint";
 
 export component ConfigSwitch inherits Rectangle {
     private property <int> focus-serial;
@@ -10,8 +11,54 @@ export component ConfigSwitch inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> checked;
     in property <bool> compact;
+    // Optional exact target identity for virtual/reconciled rows. A gesture
+    // begun on one target must never commit against a replacement at release.
+    in property <string> identity;
+    in property <string> identity-scope;
+    in property <SwitchContext> identity-context;
+    private property <SwitchContext> pressed-context;
+    private property <SwitchContext> focused-context;
+    private property <string> pressed-identity;
+    private property <string> pressed-scope;
+    private property <string> focused-identity;
+    private property <string> focused-scope;
+    private property <bool> pressed-checked;
+    private property <bool> pointer-armed;
+    private property <bool> retiring-identity;
+    function retire-identity-focus() {
+        root.retiring-identity = true;
+        focus.clear-focus();
+        root.retiring-identity = false;
+    }
+    changed identity => {
+        root.pointer-armed = false;
+        if focus.has-focus && root.focused-identity != root.identity { root.retire-identity-focus(); }
+    }
+    changed identity-scope => {
+        root.pointer-armed = false;
+        if focus.has-focus && root.focused-scope != root.identity-scope { root.retire-identity-focus(); }
+    }
+    changed identity-context => {
+        root.pointer-armed = false;
+        if focus.has-focus && !SwitchContexts.equal(root.focused-context,root.identity-context) { root.retire-identity-focus(); }
+    }
+    changed enabled => { if !root.enabled { root.pointer-armed = false; } }
     out property <bool> has-focus: focus.has-focus;
     callback toggled(bool);
+    callback logical-focus-changed(string,bool);
+    // Internal identity retirement is expected during verified reconciliation.
+    // Every other focus event invalidates a queued continuation lease.
+    callback focus-intent-changed();
+    public function focus-from-keyboard() {
+        if root.enabled {
+            // Force a real new focus observation even when the delegate survived
+            // a verified rename. Deferred identity handlers then see THIS target,
+            // independent of change-handler ordering.
+            focus.clear-focus();
+            root.focus-serial = ButtonInput.pointer-serial;
+            focus.focus();
+        }
+    }
     min-height: 34px; max-height: 34px; vertical-stretch: 0;
     min-width: root.compact ? 44px : 48px;
     max-width: root.compact ? 44px : 100000px;
@@ -38,7 +85,22 @@ export component ConfigSwitch inherits Rectangle {
     }
     if !root.compact : Text { x: 48px; width: max(0px,parent.width - 48px); height: 34px; text: root.text; color: Theme.fg; font-size: 13px; wrap: word-wrap; vertical-alignment: center; accessible-role: none; }
     if root.enabled && focus.has-focus && root.focus-serial == ButtonInput.pointer-serial : focus-ring := Rectangle { x: track.x - 2px; y: 3px; width: 44px; height: 28px; border-radius: 14px; border-width: 2px; border-color: root.focus-ink; }
-    TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => {
+    TouchArea { enabled: root.enabled; mouse-cursor: pointer;
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            root.pressed-identity = root.identity;
+            root.pressed-scope = root.identity-scope;
+            root.pressed-context = root.identity-context;
+            root.pressed-checked = root.checked;
+            root.pointer-armed = true;
+        } else if event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.up {
+            root.pointer-armed = false;
+        }
+    }
+    clicked => {
+        let admitted = root.identity == "" || (root.pointer-armed && root.pressed-identity == root.identity && root.pressed-scope == root.identity-scope && SwitchContexts.equal(root.pressed-context,root.identity-context) && root.pressed-checked == root.checked);
+        root.pointer-armed = false;
+        if !admitted { return; }
         ButtonInput.pointer-activated();
         // Never steal another control's focus. Retire our own keyboard focus
         // if this was a pointer activation of the previously tabbed switch.
@@ -49,8 +111,32 @@ export component ConfigSwitch inherits Rectangle {
     // stale. Let it receive FocusOut; gate Tab and activation separately.
     focus := FocusScope { width: 100%; height: 100%; focus-on-click: false; focus-on-tab-navigation: root.enabled;
         changed has-focus => { if self.has-focus { root.focus-serial = ButtonInput.pointer-serial; } }
-        focus-changed-event(reason) => { if self.has-focus && reason == FocusReason.tab-navigation { root.focus-serial = ButtonInput.pointer-serial; } }
-        key-pressed(event) => { if root.enabled && root.focus-serial == ButtonInput.pointer-serial && (event.text == " " || event.text == Key.Return) { root.toggle(); return accept; } reject }
+        focus-changed-event(reason) => {
+            if self.has-focus { ButtonInput.focus-activated(); }
+            if self.has-focus && reason == FocusReason.tab-navigation { root.focus-serial = ButtonInput.pointer-serial; }
+            if reason == FocusReason.window-activation {
+                // Deactivation retires continuity; activation is not user Tab.
+                root.pointer-armed = false;
+                root.focus-intent-changed();
+                root.logical-focus-changed(root.focused-identity,false);
+                root.focused-identity = "";
+            } else {
+                if !root.retiring-identity { root.focus-intent-changed(); }
+                if self.has-focus {
+                    root.focused-identity = root.identity;
+                    root.focused-scope = root.identity-scope;
+                    root.focused-context = root.identity-context;
+                    root.logical-focus-changed(root.focused-identity,true);
+                } else {
+                    root.logical-focus-changed(root.focused-identity,false);
+                    root.focused-identity = "";
+                }
+            }
+        }
+        key-pressed(event) => {
+            if root.identity != "" && (root.focused-identity != root.identity || root.focused-scope != root.identity-scope || !SwitchContexts.equal(root.focused-context,root.identity-context)) { focus.clear-focus(); return reject; }
+            if root.enabled && root.focus-serial == ButtonInput.pointer-serial && (event.text == " " || event.text == Key.Return) { root.toggle(); return accept; } reject
+        }
     }
     if root.compact && root.enabled : Tooltip { IconHint { text: root.accessible-label; } }
 }

@@ -3,5 +3,9 @@
 // may remain for natural Tab order; actual Tab explicitly rearms the owner.
 export global ButtonInput {
     in-out property <int> pointer-serial;
+    // Separate from pointer/ring admission: observes focus acquired by another
+    // shared control even when the old virtual delegate no longer exists.
+    in-out property <int> focus-serial;
+    public function focus-activated() { self.focus-serial += 1; }
     public function pointer-activated() { self.pointer-serial += 1; }
 }

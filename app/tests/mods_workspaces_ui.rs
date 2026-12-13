@@ -4,8 +4,11 @@ mod gallery;
 use i_slint_backend_testing::ElementHandle;
 use mc_server_manager_lib::{AppWindow, ModsModel, SettingsModel, ToastItem, ToastsModel};
 use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, ModelRc, VecModel};
-use std::{cell::Cell, rc::Rc};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc, VecModel};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 fn get(app: &AppWindow, id: &str) -> ElementHandle {
     ElementHandle::find_by_element_id(app, id)
@@ -88,6 +91,14 @@ fn mods_centered_workspaces_inline_scroll_and_controlled_switches() {
                     app.window().set_size(LogicalSize::new(w, h));
                     gallery::show(&app, "plugins-reference-long", lang, light).unwrap();
                     let _fixture = gallery::wire_plugins_demo(&app);
+                    let intents = Rc::new(RefCell::new(Vec::new()));
+                    let recorded = intents.clone();
+                    let weak = app.as_weak();
+                    app.global::<ModsModel>().on_toggle(move |name, enabled| {
+                        recorded.borrow_mut().push((name.to_string(), enabled));
+                        let app = weak.upgrade().unwrap();
+                        gallery::acknowledge_fixture_toggle(&app, &name, enabled).unwrap();
+                    });
                     turn().await;
                     let navigation = get(&app, "ModsTab::navigation");
                     assert!(
@@ -124,15 +135,76 @@ fn mods_centered_workspaces_inline_scroll_and_controlled_switches() {
                         absent(&app, "ModsTab::query") && absent(&app, "ModsTab::restart-note")
                     );
                     let toggle = get(&app, "InstalledModRow::toggle");
+                    let target = row.accessible_label().unwrap();
+                    assert!(toggle
+                        .accessible_label()
+                        .unwrap()
+                        .ends_with(target.as_str()));
+                    let before = app
+                        .global::<ModsModel>()
+                        .get_installed()
+                        .iter()
+                        .map(|r| (r.name.to_string(), r.enabled, r.selected))
+                        .collect::<Vec<_>>();
                     let old = toggle.accessible_checked().unwrap();
                     toggle
                         .single_click(slint::platform::PointerEventButton::Left)
                         .await;
                     assert_eq!(
+                        *intents.borrow(),
+                        vec![(target.to_string(), !old)],
+                        "one physical click must reach the exact displayed JAR once"
+                    );
+                    let base = target.strip_suffix(".disabled").unwrap_or(&target);
+                    let acknowledged = if old {
+                        format!("{base}.disabled")
+                    } else {
+                        base.to_owned()
+                    };
+                    let expected = before
+                        .iter()
+                        .map(|(name, enabled, selected)| {
+                            if name == target.as_str() {
+                                (acknowledged.clone(), !old, *selected)
+                            } else {
+                                (name.clone(), *enabled, *selected)
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        app.global::<ModsModel>()
+                            .get_installed()
+                            .iter()
+                            .map(|r| (r.name.to_string(), r.enabled, r.selected))
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "controller acknowledgement changes no other JAR/status/selection"
+                    );
+                    assert_eq!(
                         get(&app, "InstalledModRow::toggle").accessible_checked(),
                         Some(!old)
                     );
+                    let acknowledged_row =
+                        ElementHandle::find_by_element_id(&app, "ModsTab::installed-row")
+                            .find(|r| {
+                                r.accessible_label().as_deref() == Some(acknowledged.as_str())
+                            })
+                            .unwrap();
+                    assert_eq!(
+                        acknowledged_row
+                            .query_descendants()
+                            .match_id("InstalledModRow::toggle")
+                            .find_first()
+                            .unwrap()
+                            .accessible_checked(),
+                        Some(!old)
+                    );
                     key(&app, " ");
+                    assert_eq!(
+                        intents.borrow().len(),
+                        1,
+                        "pointer activation must not leave Space armed"
+                    );
                     let toggle = get(&app, "InstalledModRow::toggle");
                     assert_eq!(toggle.accessible_checked(), Some(!old));
                     let name = get(&app, "InstalledModRow::name");

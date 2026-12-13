@@ -1,6 +1,7 @@
 import { ScrollView, ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { ActionButton, TestProbe } from "widgets.slint";
+import { ActionButton, TestProbe, ServerView, Nav } from "widgets.slint";
+import { ButtonInput } from "button-input.slint";
 import { ModsModel, InstalledMod, ModProject } from "mods-model.slint";
 import { Notice, SectionTitle, ModalFrame } from "desktop.slint";
 import { Icons, UiIcon, IconHint } from "icons.slint";
@@ -8,6 +9,7 @@ import { FileAction } from "file-controls.slint";
 import { ModsSelect, ModsDraft } from "mods-controls.slint";
 import { DashboardTab } from "dashboard-navigation.slint";
 import { ConfigSwitch } from "config-controls.slint";
+import { SwitchContext, SwitchContexts } from "switch-context.slint";
 import { ThemedCheckBox } from "themed-widgets.slint";
 component ModIcon inherits Rectangle {
     in property <image> icon; in property <string> name;
@@ -24,16 +26,38 @@ component InstalledModRow inherits Rectangle {
     in property <int> focus-index: -1;
     in property <int> focus-ticket;
     in property <bool> focus-last;
+    in property <string> focus-name;
+    in property <SwitchContext> focus-context;
+    in property <string> focus-scope;
+    in property <int> focus-owner;
+    in property <int> focus-pointer;
+    in property <int> focus-observer;
+    in property <bool> filter-focused;
+    private property <SwitchContext> current-context: {
+        screen: Nav.screen-revision, view: ServerView.view-revision,
+        workspace: ModsModel.focus-workspace-revision,
+        size-bytes: root.entry.size-bytes, modified: root.entry.modified,
+    };
     private property <bool> delete-focused;
     private property <bool> select-focused;
     callback navigate(int,bool);
     callback focus-complete();
     callback constructed();
+    pure function accepts-focus() -> bool {
+        return root.enabled && root.focus-index == root.row-index
+            && !root.filter-focused
+            && root.focus-owner == ModsModel.focus-owner-revision
+            && root.focus-pointer == ButtonInput.pointer-serial
+            && root.focus-observer == ButtonInput.focus-serial
+            && root.focus-name == root.entry.name
+            && root.focus-scope == ModsModel.focus-scope
+            && SwitchContexts.equal(root.focus-context,root.current-context);
+    }
     function receive-focus() {
         // Only the unconditional first control is visible from this scope.
         // The conditional selection/Delete controls consume their own request.
-        if root.enabled && root.focus-index == root.row-index && !ModsModel.selecting && !root.focus-last {
-            toggle.focus();
+        if root.accepts-focus() && !ModsModel.selecting && !root.focus-last {
+            toggle.focus-from-keyboard();
             root.focus-complete();
         }
     }
@@ -59,7 +83,21 @@ component InstalledModRow inherits Rectangle {
         reject
       }
     HorizontalLayout { padding: 7px; spacing: 8px;
-        toggle := ConfigSwitch { compact: true; accessible-label: root.entry.enabled ? @tr("Disable {0}",root.entry.name) : @tr("Enable {0}",root.entry.name); checked: root.entry.enabled; enabled: root.enabled && !ModsModel.selecting; toggled(value) => { ModsModel.toggle(root.entry.name,value); } }
+        toggle := ConfigSwitch {
+            compact: true; identity: root.entry.name;
+            identity-scope: ModsModel.focus-scope;
+            identity-context: root.current-context;
+            accessible-label: root.entry.enabled ? @tr("Disable {0}",root.entry.name) : @tr("Enable {0}",root.entry.name);
+            checked: root.entry.enabled; enabled: root.enabled && !ModsModel.selecting;
+            focus-intent-changed => { ModsModel.focus-owner-revision += 1; }
+            logical-focus-changed(name,on) => {
+                if on {
+                    ModsModel.focused-toggle-name = name;
+                    ModsModel.focused-toggle-pointer = ButtonInput.pointer-serial;
+                } else if ModsModel.focused-toggle-name == name { ModsModel.focused-toggle-name = ""; }
+            }
+            toggled(value) => { ModsModel.toggle(root.entry.name,value); }
+        }
         ModIcon { edge: 32px; icon: root.entry.icon; name: root.entry.initial; }
         name := Text { text: root.entry.display-name == "" ? root.entry.name : root.entry.display-name; accessible-label: root.entry.name; color: root.entry.enabled ? Theme.fg : Theme.fg-dim; overflow: elide; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center;
             Tooltip { IconHint { text: root.entry.name; } }
@@ -67,7 +105,7 @@ component InstalledModRow inherits Rectangle {
         if ModsModel.selecting : select := ThemedCheckBox {
             private property <int> requested-ticket: root.focus-ticket;
             function receive-focus() {
-                if root.enabled && root.focus-index == root.row-index && ModsModel.selecting {
+                if root.accepts-focus() && ModsModel.selecting {
                     self.focus-from-keyboard();
                     root.focus-complete();
                 }
@@ -82,7 +120,7 @@ component InstalledModRow inherits Rectangle {
         if !ModsModel.selecting : delete := FileAction {
             private property <int> requested-ticket: root.focus-ticket;
             function receive-focus() {
-                if root.enabled && root.focus-index == root.row-index && !ModsModel.selecting && root.focus-last {
+                if root.accepts-focus() && !ModsModel.selecting && root.focus-last {
                     self.focus();
                     root.focus-complete();
                 }
@@ -280,14 +318,56 @@ export component ModsTab inherits Rectangle {
                     if ModsModel.installed-query != "" && ModsModel.installed.length > 0 && ModsModel.visible-count == 0 : no-installed-matches := Text { text: @tr("No installed files match your search."); color: Theme.fg-dim; height: 40px; vertical-alignment: center; }
                     }
                     installed-list := ListView {
+                        private property <int> restore-ticket: ModsModel.toggle-focus-ticket;
+                        changed restore-ticket => {
+                            let index = ModsModel.toggle-focus-index;
+                            if root.available && !ModsModel.selecting
+                                && !installed-query.has-focus
+                                && ModsModel.toggle-focus-owner == ModsModel.focus-owner-revision
+                                && ModsModel.toggle-focus-pointer == ButtonInput.pointer-serial
+                                && ModsModel.toggle-focus-observer == ButtonInput.focus-serial
+                                && ModsModel.toggle-focus-server == ModsModel.server-id
+                                && ModsModel.toggle-focus-server == ServerView.server-id
+                                && index >= 0 && index < ModsModel.installed-rows.length
+                                && ModsModel.installed-rows[index].name == ModsModel.toggle-focus-name
+                                && ModsModel.toggle-focus-scope == ModsModel.focus-scope
+                                && SwitchContexts.equal(ModsModel.toggle-focus-context,{
+                                    screen: Nav.screen-revision, view: ServerView.view-revision,
+                                    workspace: ModsModel.focus-workspace-revision,
+                                    size-bytes: ModsModel.installed-rows[index].size-bytes,
+                                    modified: ModsModel.installed-rows[index].modified,
+                                }) {
+                                self.focus-row(index,false);
+                            }
+                            // One attempt only; remounting a workspace cannot replay it.
+                            ModsModel.toggle-focus-name = "";
+                        }
+                        scrolled => { self.focus-index = -1; ModsModel.focused-toggle-name = ""; }
                         // The Installed branch owns both the viewport and its
                         // pending focus request, never an outer conditional ID.
                         private property <int> focus-index: -1;
                         private property <int> focus-ticket;
                         private property <bool> focus-last;
+                        private property <string> focus-name;
+                        private property <SwitchContext> focus-context;
+                        private property <string> focus-scope;
+                        private property <int> focus-owner;
+                        private property <int> focus-pointer;
+                        private property <int> focus-observer;
                         function focus-row(index: int,last: bool) {
                             if index >= 0 && index < ModsModel.installed-rows.length {
                                 self.focus-index = index; self.focus-last = last;
+                                self.focus-name = ModsModel.installed-rows[index].name;
+                                self.focus-owner = ModsModel.focus-owner-revision;
+                                self.focus-pointer = ButtonInput.pointer-serial;
+                                self.focus-observer = ButtonInput.focus-serial;
+                                self.focus-scope = ModsModel.focus-scope;
+                                self.focus-context = {
+                                    screen: Nav.screen-revision, view: ServerView.view-revision,
+                                    workspace: ModsModel.focus-workspace-revision,
+                                    size-bytes: ModsModel.installed-rows[index].size-bytes,
+                                    modified: ModsModel.installed-rows[index].modified,
+                                };
                                 let top = index * 48px;
                                 if top + self.content-y < 0px { self.content-y = -top; }
                                 else if top + 48px + self.content-y > self.visible-height { self.content-y = self.visible-height - top - 48px; }
@@ -309,6 +389,10 @@ export component ModsTab inherits Rectangle {
                             row-index: index; row-count: ModsModel.installed-rows.length;
                             page-rows: max(1,floor(installed-list.visible-height / 48px) - 1);
                             focus-index: installed-list.focus-index; focus-ticket: installed-list.focus-ticket; focus-last: installed-list.focus-last;
+                            focus-name: installed-list.focus-name; focus-context: installed-list.focus-context;
+                            focus-scope: installed-list.focus-scope;
+                            focus-owner: installed-list.focus-owner; focus-pointer: installed-list.focus-pointer;
+                            focus-observer: installed-list.focus-observer; filter-focused: installed-query.has-focus;
                             navigate(index,last) => { installed-list.focus-row(index,last); }
                             focus-complete => { installed-list.focus-index = -1; }
                             constructed => { root.row-creations += 1; }

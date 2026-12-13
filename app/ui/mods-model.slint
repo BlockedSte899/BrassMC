@@ -1,3 +1,5 @@
+import { ButtonInput } from "button-input.slint";
+import { SwitchContext } from "switch-context.slint";
 export struct InstalledMod { name:string, display-name:string, initial:string, enabled:bool, selected:bool, hidden:bool, size-text:string, size-bytes:string, modified:string, icon:image }
 export struct ModProject { key:string, source:string, project-id:string, title:string, initial:string, description:string, downloads:string, versions:string, server-support:string, installable:bool, icon:image }
 export struct GalleryImage { key:string, url:string, image:image, failed:bool }
@@ -28,10 +30,32 @@ export global ModsModel {
     in-out property <bool> searching; in-out property <bool> search-completed; in-out property <string> search-error;
     in-out property <[ModProject]> remote-results;
     in-out property <[InstalledMod]> installed;
+    changed installed => {
+        self.focus-workspace-revision += 1;
+        self.focused-toggle-name = "";
+        self.toggle-focus-name = "";
+    }
     // Full snapshot stays public/authoritative. Rust binds a notification-aware
     // filtered view in production; unfiltered synthetic hosts retain fallback.
     in-out property <[InstalledMod]> installed-rows: self.installed;
     in-out property <length> installed-scroll-y;
+    // Ephemeral, controller-verified keyboard continuation; never file identity.
+    in-out property <string> focus-scope;
+    in-out property <int> focus-workspace-revision;
+    in-out property <string> focused-toggle-name;
+    in-out property <int> focused-toggle-pointer;
+    in-out property <int> focus-owner-revision;
+    out property <int> focus-pointer-serial: ButtonInput.pointer-serial;
+    out property <int> focus-observer-serial: ButtonInput.focus-serial;
+    in-out property <int> toggle-focus-ticket;
+    in-out property <string> toggle-focus-name;
+    in-out property <int> toggle-focus-index: -1;
+    in-out property <string> toggle-focus-scope;
+    in-out property <SwitchContext> toggle-focus-context;
+    in-out property <int> toggle-focus-owner;
+    in-out property <int> toggle-focus-pointer;
+    in-out property <int> toggle-focus-observer;
+    in-out property <string> toggle-focus-server;
     in-out property <string> installed-query;
     in-out property <int> visible-count;
     callback installed-query-edited(string);

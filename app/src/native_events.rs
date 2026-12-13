@@ -30,6 +30,11 @@ impl Router {
     }
     pub(crate) fn event(&self, app: &AppWindow, event: &WindowEvent) {
         match event {
+            WindowEvent::Focused(false) => {
+                // Window loss must retire a queued continuation even if its old
+                // virtual delegate was already destroyed (no item FocusOut).
+                self.mods.retire_toggle_focus(app);
+            }
             WindowEvent::HoveredFile(path) => {
                 app.global::<FilesModel>()
                     .set_dragging(self.files.drop_allowed(app));
@@ -47,6 +52,7 @@ impl Router {
                 self.mods.cancel_native_drop(app);
             }
             WindowEvent::CloseRequested | WindowEvent::Destroyed | WindowEvent::Occluded(true) => {
+                self.mods.retire_toggle_focus(app);
                 app.global::<FilesModel>().set_dragging(false);
                 self.mods.cancel_native_drop(app);
                 self.details.cancel_icon(app);

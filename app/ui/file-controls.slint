@@ -83,6 +83,7 @@ export component FileAction inherits Rectangle {
     focus := FocusScope { width: 100%; height: 100%; focus-on-click: false; focus-on-tab-navigation: root.enabled;
         changed has-focus => { if self.has-focus && root.enabled { if root.keyboard-armed { root.focus-serial = ButtonInput.pointer-serial; } root.focused(); } }
         focus-changed-event(reason) => {
+            if self.has-focus { ButtonInput.focus-activated(); }
             if self.has-focus && (reason == FocusReason.tab-navigation || reason == FocusReason.programmatic) { root.keyboard-armed = true; root.focus-serial = ButtonInput.pointer-serial; root.hint-dismissed = false; }
             // Window activation does not change which item owns logical focus.
             if reason != FocusReason.window-activation { root.focus-state-changed(self.has-focus); }

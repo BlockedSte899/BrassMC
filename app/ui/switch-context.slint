@@ -1,0 +1,12 @@
+// Structural tuple, never delimiter-joined user strings. Ephemeral UI state only.
+export struct SwitchContext {
+    screen: int, view: int, workspace: int,
+    size-bytes: string, modified: string, world: string, kind: string,
+}
+export global SwitchContexts {
+    public pure function equal(a: SwitchContext, b: SwitchContext) -> bool {
+        return a.screen == b.screen && a.view == b.view && a.workspace == b.workspace
+            && a.size-bytes == b.size-bytes && a.modified == b.modified
+            && a.world == b.world && a.kind == b.kind;
+    }
+}

@@ -2,6 +2,14 @@
 //! No filesystem, settings load, runtime/service/controller, Java or HTTP calls.
 use mc_server_manager_lib::*;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+fn next_fixture_scope() -> SharedString {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "fixture:{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+    .into()
+}
 
 // Generated, opaque screenshot-like color blocks. Local bytes only; use the
 // same guarded decode/thumbnail path as production, not a model-count mock.
@@ -90,6 +98,118 @@ fn plugin_fixture(
         icon: icon.clone(), downloads: if i == 0 { "156.0k" } else { "1.5k" }.into(),
         versions: "1.21.1, 1.21, 1.20.1".into(), server_support: "required".into(), installable: source == "modrinth",
     }).collect())
+}
+
+// Match production's stable installed model: acknowledge only the exact live
+// filename, notify one row, and never detach the projection by replacing its
+// source. This function deliberately does not optimistically change the UI.
+pub struct FixtureToggle {
+    stamp: mods_presentation::FocusStamp,
+    lease: Option<mods_presentation::FocusLease>,
+    source: ModelRc<InstalledMod>,
+    before: InstalledMod,
+    target: String,
+    enabled: bool,
+    version: std::rc::Rc<std::cell::Cell<u64>>,
+    revision: u64,
+}
+fn fixture_toggle_version(source: &ModelRc<InstalledMod>) -> std::rc::Rc<std::cell::Cell<u64>> {
+    // Only overlapping in-memory tickets need history. Weak entries are pruned;
+    // each pending ticket keeps its model alive, so its address cannot be reused.
+    thread_local! {
+        static VERSIONS: std::cell::RefCell<std::collections::BTreeMap<usize,
+            std::rc::Weak<std::cell::Cell<u64>>>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+    let key = source.as_any() as *const dyn std::any::Any as *const () as usize;
+    VERSIONS.with(|versions| {
+        let mut versions = versions.borrow_mut();
+        versions.retain(|_, weak| weak.strong_count() != 0);
+        if let Some(version) = versions.get(&key).and_then(std::rc::Weak::upgrade) {
+            return version;
+        }
+        let version = std::rc::Rc::new(std::cell::Cell::new(0));
+        versions.insert(key, std::rc::Rc::downgrade(&version));
+        version
+    })
+}
+pub fn fixture_toggle_request(
+    app: &AppWindow,
+    name: &str,
+    enabled: bool,
+) -> Result<FixtureToggle, String> {
+    let source = app.global::<ModsModel>().get_installed();
+    let matches = source.iter().filter(|r| r.name == name).collect::<Vec<_>>();
+    let [before] = matches.as_slice() else {
+        return Err("Missing or ambiguous fixture JAR".into());
+    };
+    if before.enabled == enabled {
+        return Err("Fixture already has the requested status".into());
+    }
+    let target = if enabled {
+        name.strip_suffix(".disabled")
+            .ok_or("Fixture is already enabled")?
+            .to_owned()
+    } else {
+        if name.ends_with(".disabled") {
+            return Err("Fixture is already disabled".into());
+        }
+        format!("{name}.disabled")
+    };
+    if source.iter().any(|r| r.name == target) {
+        return Err("Fixture destination already exists (no-clobber)".into());
+    }
+    let version = fixture_toggle_version(&source);
+    let revision = version.get();
+    Ok(FixtureToggle {
+        stamp: mods_presentation::FocusStamp::capture(app),
+        lease: mods_presentation::FocusLease::capture(app, name),
+        source,
+        before: before.clone(),
+        target,
+        enabled,
+        version,
+        revision,
+    })
+}
+impl FixtureToggle {
+    pub fn acknowledge(self, app: &AppWindow) -> Result<(), String> {
+        let m = app.global::<ModsModel>();
+        if !self.stamp.matches(app)
+            || m.get_installed() != self.source
+            || self.version.get() != self.revision
+        {
+            return Err("Retired fixture scope/snapshot".into());
+        }
+        let matches = self
+            .source
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.name == self.before.name)
+            .collect::<Vec<_>>();
+        let [(index, row)] = matches.as_slice() else {
+            return Err("Retired fixture JAR".into());
+        };
+        if row != &self.before || self.source.iter().any(|r| r.name == self.target) {
+            return Err("Changed fixture JAR or occupied destination (no-clobber)".into());
+        }
+        let focus = self
+            .lease
+            .and_then(|lease| lease.prepare(app, &self.before.name, &self.target, self.enabled));
+        let mut row = row.clone();
+        row.name = self.target.into();
+        row.enabled = self.enabled;
+        self.version.set(self.revision.wrapping_add(1));
+        self.source.set_row_data(*index, row);
+        mods_presentation::commit_toggle_focus(app, focus);
+        Ok(())
+    }
+}
+pub fn acknowledge_fixture_toggle(
+    app: &AppWindow,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    fixture_toggle_request(app, name, enabled)?.acknowledge(app)
 }
 
 /// Memory-only interaction checkpoint. No production dependencies connected.
@@ -339,6 +459,7 @@ pub fn wire_plugins_demo(app: &AppWindow) -> std::rc::Rc<slint::Timer> {
                 m.set_gallery(list(vec![]));
             }
             let search = page == "search";
+            mods_presentation::invalidate_focus(&app);
             m.set_active_page(page);
             if search && (resume.replace(false) || !m.get_search_completed()) {
                 m.invoke_search(m.get_source());
@@ -390,15 +511,11 @@ pub fn wire_plugins_demo(app: &AppWindow) -> std::rc::Rc<slint::Timer> {
             let m = app.global::<ModsModel>();
             m.set_selecting(!m.get_selecting());
             m.set_selected_count(0);
-            m.set_installed(list(
-                m.get_installed()
-                    .iter()
-                    .map(|mut row| {
-                        row.selected = false;
-                        row
-                    })
-                    .collect(),
-            ));
+            let rows = m.get_installed();
+            for (index, mut row) in rows.iter().enumerate() {
+                row.selected = false;
+                rows.set_row_data(index, row);
+            }
         }
     });
     let weak = app.as_weak();
@@ -449,23 +566,9 @@ pub fn wire_plugins_demo(app: &AppWindow) -> std::rc::Rc<slint::Timer> {
     app.global::<ModsModel>().on_toggle(move |name, enabled| {
         if let Some(app) = weak.upgrade() {
             let m = app.global::<ModsModel>();
-            m.set_installed(list(
-                m.get_installed()
-                    .iter()
-                    .map(|mut r| {
-                        if r.name == name {
-                            r.enabled = enabled;
-                            let base = r.name.strip_suffix(".disabled").unwrap_or(&r.name);
-                            r.name = if enabled {
-                                base.into()
-                            } else {
-                                format!("{base}.disabled").into()
-                            };
-                        }
-                        r
-                    })
-                    .collect(),
-            ));
+            if let Err(e) = acknowledge_fixture_toggle(&app, &name, enabled) {
+                m.set_error(e.into());
+            }
         }
     });
     let weak = app.as_weak();
@@ -2012,6 +2115,11 @@ pub fn show(app: &AppWindow, preset: &str, lang: &str, light: bool) -> Result<()
         return Err("Unknown gallery preset/language".into());
     }
     let preset = fixture_preset(preset);
+    mods_presentation::invalidate_focus(app);
+    let fixture_scope = next_fixture_scope();
+    app.global::<ModsModel>()
+        .set_focus_scope(fixture_scope.clone());
+    app.global::<WorldsModel>().set_focus_scope(fixture_scope);
     // Fixture entry is explicit reset, unlike production workspace navigation
     // which retains these view-only positions.
     app.global::<ServersModel>().set_scroll_y(0.);
@@ -2289,6 +2397,7 @@ pub fn show(app: &AppWindow, preset: &str, lang: &str, light: bool) -> Result<()
     worlds.set_auto_error("".into());
     worlds.set_mr_error("".into());
     worlds.set_mr_searching(false);
+    worlds.set_server_id(app.global::<ServerView>().get_server_id());
     worlds.set_selected_world("community_world".into());
     worlds.set_worlds(list(vec![WorldItem {
         name: "community_world".into(),
@@ -4061,6 +4170,7 @@ pub fn wire_worlds_demo(app: &AppWindow) {
     m.on_select_world(move |name| {
         if let Some(app) = weak.upgrade() {
             let m = app.global::<WorldsModel>();
+            m.set_focus_scope(next_fixture_scope());
             let name = if m.get_selected_world() == name {
                 "".into()
             } else {
@@ -4212,6 +4322,13 @@ pub fn wire_worlds_demo(app: &AppWindow) {
             m.set_busy(true);
             revision.set(revision.get() + 1);
             let ticket = revision.get();
+            let source = m.get_datapacks();
+            let server = m.get_server_id();
+            let view_server = app.global::<ServerView>().get_server_id();
+            let world = m.get_selected_world();
+            let scope = m.get_focus_scope();
+            let view = app.global::<ServerView>().get_view_revision();
+            let screen = app.global::<Nav>().get_screen_revision();
             let revision = revision.clone();
             let weak = app.as_weak();
             slint::Timer::single_shot(Duration::from_secs(6), move || {
@@ -4219,7 +4336,16 @@ pub fn wire_worlds_demo(app: &AppWindow) {
                     return;
                 };
                 let m = app.global::<WorldsModel>();
-                if revision.get() != ticket || m.get_pack_toggle_name() != name {
+                if revision.get() != ticket
+                    || m.get_pack_toggle_name() != name
+                    || m.get_datapacks() != source
+                    || m.get_server_id() != server
+                    || app.global::<ServerView>().get_server_id() != view_server
+                    || m.get_selected_world() != world
+                    || m.get_focus_scope() != scope
+                    || app.global::<ServerView>().get_view_revision() != view
+                    || app.global::<Nav>().get_screen_revision() != screen
+                {
                     return;
                 }
                 let model = m.get_datapacks();

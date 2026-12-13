@@ -1,5 +1,7 @@
 //! Structural/allocation budgets, not FPS. Synthetic 257-entry models only.
 //! OOM restriction: written, NOT RUN. No renderer override or service wiring.
+#[path = "../examples/support/gallery.rs"]
+mod gallery;
 use i_slint_backend_testing::ElementHandle;
 use mc_server_manager_lib::*;
 use slint::{
@@ -68,9 +70,21 @@ fn inside(item: &ElementHandle, viewport: &ElementHandle) {
 }
 fn installed_row(a: &AppWindow, index: usize) -> ElementHandle {
     let name = format!("fixture-{index:03}-Ж.jar");
+    row_named(a, &name)
+}
+fn row_named(a: &AppWindow, name: &str) -> ElementHandle {
     ElementHandle::find_by_element_id(a, "ModsTab::installed-row")
-        .find(|item| item.accessible_label().as_deref() == Some(name.as_str()))
-        .unwrap_or_else(|| panic!("missing live installed row {index}"))
+        .find(|item| item.accessible_label().as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("missing live installed row {name}"))
+}
+fn child(row: &ElementHandle, id: &str) -> ElementHandle {
+    row.query_descendants().match_id(id).find_first().unwrap()
+}
+fn installed_state(model: &ModelRc<InstalledMod>) -> Vec<(String, bool, bool)> {
+    model
+        .iter()
+        .map(|r| (r.name.to_string(), r.enabled, r.selected))
+        .collect()
 }
 fn server_card(a: &AppWindow, index: usize) -> ElementHandle {
     let name = format!("Server-{index:03}-Ж");
@@ -266,6 +280,222 @@ fn installed(a: &AppWindow) {
     assert_eq!(selected.borrow().last().unwrap(), last.name.as_str());
     m.set_selecting(false);
 }
+fn controlled_recycle(a: &AppWindow) {
+    let m = a.global::<ModsModel>();
+    let source = ModelRc::new(VecModel::from(
+        (0..257)
+            .map(|i| InstalledMod {
+                name: format!("fixture-{i:03}-Ж.jar").into(),
+                enabled: true,
+                selected: i % 7 == 0,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    ));
+    m.set_installed(source.clone());
+    m.set_installed_rows(mods_presentation::visible_installed(source.clone()));
+    m.set_installed_scroll_y(0.);
+    let calls = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+    let recorded = calls.clone();
+    // Intentionally withhold acknowledgement, as the async controller does.
+    m.on_toggle(move |name, value| recorded.borrow_mut().push((name.to_string(), value)));
+    let toggle = child(&installed_row(a, 0), "InstalledModRow::toggle");
+    let p = toggle.absolute_position();
+    let s = toggle.size();
+    let position = slint::LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+    a.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    a.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    // Native repeater.rs::ensure_updated reuses a delegate on row_changed.
+    // Its TouchArea is still pressed, but the model now names a different JAR.
+    let mut replacement = source.row_data(0).unwrap();
+    replacement.name = "replacement.jar".into();
+    source.set_row_data(0, replacement.clone());
+    a.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    assert!(
+        calls.borrow().is_empty(),
+        "A→B under a held pointer must not toggle B"
+    );
+    let toggle = child(&row_named(a, "replacement.jar"), "InstalledModRow::toggle");
+    toggle.mock_single_click(PointerEventButton::Left);
+    assert_eq!(*calls.borrow(), vec![("replacement.jar".to_owned(), false)]);
+    assert_eq!(
+        toggle.accessible_checked(),
+        Some(true),
+        "intent alone cannot commit state"
+    );
+    let before = installed_state(&source);
+    assert!(gallery::acknowledge_fixture_toggle(a, "fixture-000-Ж.jar", false).is_err());
+    assert_eq!(
+        installed_state(&source),
+        before,
+        "a retired filename cannot authorize its replacement"
+    );
+    // Reconciliation must also retire logical keyboard focus, not transfer an
+    // old focused switch to the new model identity at the same view index.
+    click(
+        a,
+        &child(&row_named(a, "replacement.jar"), "InstalledModRow::update"),
+    );
+    key(a, Key::Backtab);
+    replacement.name = "replacement-focus.jar".into();
+    source.set_row_data(0, replacement.clone());
+    key(a, " ");
+    assert_eq!(
+        calls.borrow().len(),
+        1,
+        "old keyboard focus must not toggle a new identity"
+    );
+    let toggle = child(
+        &row_named(a, "replacement-focus.jar"),
+        "InstalledModRow::toggle",
+    );
+    let p = toggle.absolute_position();
+    let s = toggle.size();
+    let position = slint::LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+    a.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    a.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    replacement.enabled = false;
+    source.set_row_data(0, replacement);
+    a.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    assert_eq!(
+        calls.borrow().len(),
+        1,
+        "status acknowledgement during a press cancels that stale gesture"
+    );
+    let toggle = child(
+        &row_named(a, "replacement-focus.jar"),
+        "InstalledModRow::toggle",
+    );
+    let p = toggle.absolute_position();
+    let s = toggle.size();
+    let position = slint::LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+    a.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    a.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    m.set_selecting(true);
+    a.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    assert_eq!(
+        calls.borrow().len(),
+        1,
+        "selection-mode admission must cancel a held enable-switch gesture"
+    );
+    m.set_selecting(false);
+    let cap = (metrics(a, "ModsTab::list-metrics")[3] / 48.).ceil() * 3. + 8.;
+    for delta in [-100000., 100000.].into_iter().cycle().take(8) {
+        let before = metrics(a, "ModsTab::list-metrics")[0];
+        e(a, "ModsTab::installed-list").scroll(0., delta);
+        assert!(
+            metrics(a, "ModsTab::list-metrics")[0] - before <= cap,
+            "recycle stays viewport-bounded"
+        );
+    }
+    e(a, "ModsTab::installed-list").scroll(0., -100000.);
+    assert!(
+        ElementHandle::find_by_element_id(a, "ModsTab::installed-row")
+            .all(|r| r.accessible_label().as_deref() != Some("replacement-focus.jar"))
+    );
+    let last_name = "fixture-256-Ж.jar";
+    let row = row_named(a, last_name);
+    inside(&row, &e(a, "ModsTab::installed-list"));
+    let toggle = child(&row, "InstalledModRow::toggle");
+    let before = installed_state(&source);
+    for _ in 0..2 {
+        toggle.mock_single_click(PointerEventButton::Left);
+    }
+    assert_eq!(
+        &calls.borrow()[1..],
+        &[(last_name.to_owned(), false), (last_name.to_owned(), false)]
+    );
+    assert_eq!(
+        installed_state(&source),
+        before,
+        "delayed/failed requests cannot change any local state"
+    );
+    key(a, " ");
+    assert_eq!(
+        calls.borrow().len(),
+        3,
+        "recycled pointer activation cannot leave stale keyboard admission"
+    );
+    e(a, "ModsTab::installed-list").scroll(0., 100000.);
+    gallery::acknowledge_fixture_toggle(a, last_name, false).unwrap(); // Completion while offscreen.
+    let after = installed_state(&source);
+    assert_eq!(
+        &after[..256],
+        &before[..256],
+        "completion changes no neighbour/status/selection"
+    );
+    assert_eq!(
+        after[256],
+        (format!("{last_name}.disabled"), false, before[256].2)
+    );
+    e(a, "ModsTab::installed-list").scroll(0., -100000.);
+    let disabled = format!("{last_name}.disabled");
+    let toggle = child(&row_named(a, &disabled), "InstalledModRow::toggle");
+    assert_eq!(
+        toggle.accessible_checked(),
+        Some(false),
+        "recreated delegate reads acknowledged status"
+    );
+    assert!(toggle
+        .accessible_label()
+        .unwrap()
+        .ends_with(disabled.as_str()));
+    toggle.mock_single_click(PointerEventButton::Left);
+    assert_eq!(calls.borrow().last(), Some(&(disabled.clone(), true)));
+    assert_eq!(toggle.accessible_checked(), Some(false));
+    gallery::acknowledge_fixture_toggle(a, &disabled, true).unwrap();
+    assert_eq!(
+        child(&row_named(a, last_name), "InstalledModRow::toggle").accessible_checked(),
+        Some(true)
+    );
+    // Also cover full source replacement, not only the stable-model fixture
+    // repair. Custom hosts must bind the matching filtered view explicitly.
+    let snapshot = ModelRc::new(VecModel::from(source.iter().collect::<Vec<_>>()));
+    let mut first = snapshot.row_data(0).unwrap();
+    first.name = "new-snapshot.jar.disabled".into();
+    first.enabled = false;
+    snapshot.set_row_data(0, first);
+    m.set_installed(snapshot.clone());
+    m.set_installed_rows(mods_presentation::visible_installed(snapshot.clone()));
+    e(a, "ModsTab::installed-list").scroll(0., 100000.);
+    let toggle = child(
+        &row_named(a, "new-snapshot.jar.disabled"),
+        "InstalledModRow::toggle",
+    );
+    assert_eq!(toggle.accessible_checked(), Some(false));
+    toggle.mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        calls.borrow().last(),
+        Some(&("new-snapshot.jar.disabled".to_owned(), true))
+    );
+    assert_eq!(toggle.accessible_checked(), Some(false));
+    gallery::acknowledge_fixture_toggle(a, "new-snapshot.jar.disabled", true).unwrap();
+    assert_eq!(
+        child(&row_named(a, "new-snapshot.jar"), "InstalledModRow::toggle").accessible_checked(),
+        Some(true)
+    );
+}
 fn servers(a: &AppWindow) {
     a.global::<Nav>().set_current_screen("servers".into());
     let model = ModelRc::new(VecModel::from(
@@ -405,6 +635,7 @@ fn large_lists_bound_delegate_work_and_preserve_order_filter_focus_and_scroll() 
                 .set_size(slint::LogicalSize::new(width, height));
             app.show().unwrap();
             installed(&app);
+            controlled_recycle(&app);
             servers(&app);
             app.hide().unwrap();
         }

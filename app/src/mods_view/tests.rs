@@ -468,6 +468,7 @@ pub(crate) async fn checks() {
         tokio::sync::mpsc::unbounded_channel::<(String, Reply<Vec<u8>>)>();
     let block_images = Arc::new(AtomicBool::new(false));
     let publication: PublicationSlot = Arc::default();
+    let focus_listing_gate: Arc<Mutex<Option<Arc<Gate>>>> = Arc::default();
     let deps = ModsDependencies {
         browser: Arc::new({
             let stub = stub.clone();
@@ -519,7 +520,15 @@ pub(crate) async fn checks() {
                 }
             }
         }),
-        after_list: Arc::new(|| {}),
+        after_list: Arc::new({
+            let gate = focus_listing_gate.clone();
+            move || {
+                let held = gate.lock().unwrap().take();
+                if let Some(held) = held {
+                    held.wait();
+                }
+            }
+        }),
         before_publish: Arc::new({
             let publication = publication.clone();
             move |kind, publish| hold_publication(&publication, kind, publish)
@@ -928,6 +937,67 @@ pub(crate) async fn checks() {
     assert!(!root.join("alpha/mods/local (2).jar").exists());
     // Admission persists inside an already-running blocking transaction even
     // when the UI cancels it and changes the selected server.
+    // First prove ordinary keyboard continuation through the REAL no-clobber
+    // write, reserved readback and accepted listing (no gallery acknowledgement).
+    show_installed(&app);
+    let m = app.global::<ModsModel>();
+    let index = m
+        .get_installed_rows()
+        .iter()
+        .position(|r| r.name == "local.jar")
+        .unwrap();
+    click(&app, "ModsTab::installed-query");
+    key(&app, Key::Tab); // Clear search.
+    key(&app, Key::Tab); // First controlled row switch.
+    for _ in 0..index {
+        for _ in 0..3 {
+            key(&app, Key::Tab);
+        }
+    }
+    assert_eq!(m.get_focused_toggle_name(), "local.jar");
+    key(&app, " ");
+    settled(&app).await;
+    until("verified disabled keyboard handoff", || {
+        m.get_focused_toggle_name() == "local.jar.disabled"
+    })
+    .await;
+    assert!(root.join("alpha/mods/local.jar.disabled").exists());
+    key(&app, Key::Tab);
+    let acknowledged = ElementHandle::find_by_element_id(&app, "ModsTab::installed-row")
+        .find(|r| r.accessible_label().as_deref() == Some("local.jar.disabled"))
+        .unwrap();
+    let update = acknowledged
+        .query_descendants()
+        .match_id("InstalledModRow::update")
+        .find_first()
+        .unwrap();
+    assert_eq!(
+        update
+            .query_descendants()
+            .match_id("FileAction::probe-focus")
+            .find_first()
+            .unwrap()
+            .accessible_label()
+            .as_deref(),
+        Some("focused")
+    );
+    key(&app, Key::Backtab);
+    assert_eq!(m.get_focused_toggle_name(), "local.jar.disabled");
+    key(&app, " ");
+    settled(&app).await;
+    until("verified enabled keyboard handoff", || {
+        m.get_focused_toggle_name() == "local.jar"
+    })
+    .await;
+    assert!(root.join("alpha/mods/local.jar").exists());
+    hidden_toggle_focus_checks(
+        &app,
+        &core,
+        _bridge.mods_view(),
+        &publication,
+        &focus_listing_gate,
+    )
+    .await;
     let barrier = Arc::new(Gate::new());
     *gate.lock().unwrap() = Some(barrier.clone());
     show_installed(&app);
@@ -1021,6 +1091,19 @@ async fn native_drop_checks(
         bridge.details_view().clone(),
         bridge.mods_view().clone(),
     );
+    // Native window retirement is independent of a surviving switch FocusScope.
+    // Seed a queued restore without an item owner, then run the real router.
+    let model = app.global::<ModsModel>();
+    for event in [NativeEvent::Focused(false), NativeEvent::Occluded(true)] {
+        let owner = model.get_focus_owner_revision();
+        let stamp = crate::mods_presentation::FocusStamp::capture(app);
+        model.set_toggle_focus_name("orphaned-after-reconciliation.jar".into());
+        native.event(app, &event);
+        assert_ne!(model.get_focus_owner_revision(), owner);
+        assert!(model.get_toggle_focus_name().is_empty());
+        assert!(!stamp.matches(app));
+        assert!(bridge.mods_view().session().toggle_focus.is_none());
+    }
     let source_root = root.parent().unwrap().join("native-drop-fixtures");
     fs::create_dir(&source_root).unwrap();
     let source = source_root.join("native.jar");
@@ -1891,6 +1974,100 @@ fn replace_equal_metadata(path: &std::path::Path, saved: &std::path::Path) {
     let actual = fs::metadata(path).unwrap();
     assert_eq!(actual.len(), old.len());
     assert_eq!(actual.modified().unwrap(), modified);
+}
+
+// Both real finish_work orderings, with the accepted filesystem snapshot held
+// AFTER its read. Hiding intentionally cancels focus, not durable work/reporting.
+async fn hidden_toggle_focus_checks(
+    app: &AppWindow,
+    core: &CoreState,
+    controller: &ModsController,
+    publication: &PublicationSlot,
+    listing_gate: &Arc<Mutex<Option<Arc<Gate>>>>,
+) {
+    let m = app.global::<ModsModel>();
+    for listing_first in [true, false] {
+        let generation = controller.session().generation;
+        let epoch = core.directory_epoch.load(Ordering::Acquire);
+        let server = m.get_server_id();
+        let workspace = m.get_active_page();
+        let index = m
+            .get_installed_rows()
+            .iter()
+            .position(|r| r.name == "local.jar")
+            .unwrap();
+        click(app, "ModsTab::installed-query");
+        key(app, Key::Tab);
+        key(app, Key::Tab);
+        for _ in 0..index {
+            for _ in 0..3 {
+                key(app, Key::Tab);
+            }
+        }
+        assert_eq!(m.get_focused_toggle_name(), "local.jar");
+        let ticket = m.get_toggle_focus_ticket();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *publication.lock().unwrap() = Some(("work", tx));
+        key(app, " ");
+        let publish = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let held = Arc::new(Gate::new());
+        *listing_gate.lock().unwrap() = Some(held.clone());
+        core.ui_visible.store(false, Ordering::Release);
+        m.invoke_suspend_search(); // Same synchronous fence as desktop::close.
+        publish();
+        until("hidden toggle listing held", || {
+            held.entered.load(Ordering::Acquire)
+        })
+        .await;
+        assert!(controller.session().pending_report.is_some());
+        assert!(controller.session().toggle_focus.is_none());
+        if listing_first {
+            held.release();
+            settled(app).await;
+            assert!(m
+                .get_installed()
+                .iter()
+                .any(|r| r.name == "local.jar.disabled"));
+        }
+        core.ui_visible.store(true, Ordering::Release);
+        click(app, "ModsTab::installed-query"); // User owns focus before report.
+        m.invoke_window_shown();
+        assert!(controller.session().pending_report.is_none());
+        assert!(
+            controller.session().toggle_focus.is_none(),
+            "deferred report is notification-only"
+        );
+        if !listing_first {
+            held.release();
+        }
+        settled(app).await;
+        assert_eq!(controller.session().generation, generation);
+        assert_eq!(core.directory_epoch.load(Ordering::Acquire), epoch);
+        assert_eq!(m.get_server_id(), server);
+        assert_eq!(m.get_active_page(), workspace);
+        m.invoke_refresh(); // No orphan receipt can attach to an unrelated retry.
+        settled(app).await;
+        assert_eq!(
+            m.get_toggle_focus_ticket(),
+            ticket,
+            "hide never promises restoration"
+        );
+        assert!(m.get_focused_toggle_name().is_empty());
+        key(app, "focus stayed here");
+        assert_eq!(m.get_installed_query(), "focus stayed here");
+        m.invoke_installed_query_edited("".into());
+        m.invoke_window_shown(); // Report/continuation cannot replay.
+        assert_eq!(m.get_toggle_focus_ticket(), ticket);
+        m.invoke_toggle("local.jar.disabled".into(), true);
+        settled(app).await;
+        assert!(m
+            .get_installed()
+            .iter()
+            .any(|r| r.name == "local.jar" && r.enabled));
+    }
 }
 
 async fn hidden_work_checks(
