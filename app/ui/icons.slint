@@ -101,6 +101,15 @@ export global IconColors {
 export component IconButton inherits Rectangle {
     private property <int> focus-serial;
     private property <bool> keyboard-armed: true;
+    // Optional nonempty command identity for a button whose action can
+    // change in place. An old press or keyboard lease is not a new command.
+    in property <string> action-key;
+    private property <string> pressed-key;
+    private property <string> focused-key;
+    changed action-key => {
+        if root.pressed-key != root.action-key { root.pressed-key = ""; }
+        if root.focused-key != root.action-key { root.focused-key = ""; }
+    }
     in property <string> label;
     in property <string> context;
     in property <string> display-label;
@@ -114,7 +123,8 @@ export component IconButton inherits Rectangle {
     in property <bool> large: false; // legacy md header button; footer stays sm
     in property <color> primary-color: Theme.brand;
     in property <bool> contrast-on-fill: false;
-    out property <bool> has-focus: root.enabled && focus.has-focus && root.keyboard-armed && root.focus-serial == ButtonInput.pointer-serial;
+    out property <bool> has-focus: root.enabled && focus.has-focus && root.keyboard-armed
+        && root.focus-serial == ButtonInput.pointer-serial && root.focused-key == root.action-key;
     // Logical ownership for a virtual list's boundary traversal, independent
     // of whether pointer activation armed a keyboard focus ring.
     out property <bool> logical-focus: focus.has-focus;
@@ -138,15 +148,44 @@ export component IconButton inherits Rectangle {
     background: root.fill;
     opacity: root.enabled ? 1 : 0.4;
     accessible-role: button; accessible-label: root.label; accessible-description: root.tip; accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.keyboard-armed = true; root.focus-serial = ButtonInput.pointer-serial; root.clicked(); } }
+    accessible-action-default => {
+        if root.enabled {
+            root.focused-key = root.action-key;
+            root.keyboard-armed = true;
+            root.focus-serial = ButtonInput.pointer-serial;
+            root.clicked();
+        }
+    }
     forward-focus: focus;
-    area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { ButtonInput.pointer-activated(); root.keyboard-armed = false; focus.focus(); root.keyboard-armed = false; root.clicked(); root.keyboard-armed = false; } }
+    area := TouchArea { enabled: root.enabled; mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.pressed-key = root.action-key;
+            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                root.pressed-key = "";
+            }
+        }
+        clicked => {
+            if root.pressed-key != root.action-key { return; }
+            ButtonInput.pointer-activated(); root.keyboard-armed = false;
+            focus.focus(); root.keyboard-armed = false;
+            if root.enabled && root.pressed-key == root.action-key { root.clicked(); }
+            root.keyboard-armed = false;
+        }
+    }
     // In pinned1.18.1 a disabled FocusScope ignores FocusOut *before* clearing
     // has-focus. Keep event delivery alive, but exclude disabled controls from
     // traversal/activation. Modal handoff can now retire the actual old owner.
     focus := FocusScope { width: 100%; height: 100%; focus-on-click: false; focus-on-tab-navigation: root.enabled;
         changed has-focus => { if self.has-focus && root.keyboard-armed { root.focus-serial = ButtonInput.pointer-serial; } }
-        focus-changed-event(reason) => { if self.has-focus { ButtonInput.focus-activated(); } if self.has-focus && (reason == FocusReason.tab-navigation || reason == FocusReason.programmatic) { root.keyboard-armed = true; root.focus-serial = ButtonInput.pointer-serial; } }
+        focus-changed-event(reason) => {
+            if self.has-focus { ButtonInput.focus-activated(); }
+            if self.has-focus && (reason == FocusReason.tab-navigation || reason == FocusReason.programmatic) {
+                root.focused-key = root.action-key;
+                root.keyboard-armed = true;
+                root.focus-serial = ButtonInput.pointer-serial;
+            }
+        }
         key-pressed(event) => { if root.has-focus && (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; } reject }
     }
     glyph := UiIcon { x: root.display-label == "" ? (parent.width - self.width)/2 : root.inset; y: (parent.height - self.height)/2; width: root.icon-size; height: root.icon-size; source: root.icon; ink: root.ink; }

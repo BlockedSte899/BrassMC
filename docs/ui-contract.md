@@ -6269,3 +6269,36 @@ jumps and a held press across forced viewport replacement, including return
 to the same point/name. These are source deductions and regression tests,
 **not runtime measurements**. Pending CI and a permitted native checkpoint
 at 940×620 and 1280×820, EN/RU, dark/light.
+
+### CI e9d6f46 — ServerCard handles and Start/Stop identity
+
+`servers_polish_ui.rs:248` read `stop.accessible_label()` through the
+handle obtained at 940px. Being in the first row does **not** preserve
+the instance across the 2→3→4 column breakpoints. `for column in grid.cols`
+is a numeric repeater: Slint 1.18.1 generates a new `ModelRc` for the new
+count (`generator/rust.rs`), compares by pointer (`model.rs`), and resets
+the repeater's instances (`model/repeater.rs::model`). Testing handles are
+weak: the old button can return `None` and a click on it can do nothing.
+In contrast, a `VecModel` row status patch does not change the column count.
+
+The two-card fixture now queries both live cards together after reflow,
+checking index, name, action context, geometry and exact callback IDs.
+Both must fit in row zero without wheel input (`reveal_card` would scroll)
+or any test-set focus. The Start/Stop matrix covers 940×620, 1280×820 and
+1536×820, EN/RU, dark/light/Kanagawa, including an open hint before the
+click, disabled transition, no lingering hint and independent Start on B.
+
+Separate from stale handles, `bridge::apply_event` can change running to
+stopped on spontaneous Exit **in place**. Both commands are enabled. The
+optional internal `IconButton.action-key` defaults to empty; only the card
+Start/Stop binds it to status + server ID. A pointer press or keyboard focus
+for one command cannot activate a different command or server. As a conservative
+restriction, once an `action-key` change clears keyboard activation, returning
+to the original key does not restore it. Keyboard activation requires fresh
+focus (for example, via Tab); logical traversal remains available.
+
+The accessibility default action is a fresh request against the **current**
+state at activation, subject to the enabled check. It cannot guarantee that
+the status previously read aloud by assistive technology is still current
+when the user activates the button. No Rust callback, model or `@testable` changes.
+Source analysis only; runtime confirmation pending CI.

@@ -140,7 +140,18 @@ component ServerCard inherits Rectangle {
         footer-cap := Rectangle { x: 1px; y: 0px; width: parent.width - 2px; height: 12px; background: root.footer-color; }
         footer-divider := Rectangle { x: 1px; y: 0px; width: parent.width - 2px; height: 1px; background: Theme.edge; }
         HorizontalLayout { x: 0px; y: 0px; width: 100%; height: 100%; padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 4px;
-            start-stop := IconButton { label: root.server.status == "stopping" ? @tr("Stopping…") : root.server.status == "starting" ? @tr("Starting…") : root.running ? @tr("Stop") : @tr("Start"); display-label: self.label; context: root.server.name; icon: root.running || root.server.status == "stopping" ? Icons.stop : Icons.play; icon-size: 13px; variant: root.running || root.transition ? "subtle" : "primary"; primary-color: Theme.accent; contrast-on-fill: true; enabled: root.enabled && (root.running || root.server.status == "stopped"); clicked => { if root.running { ServersModel.stop(root.server.id); } else if root.server.status == "stopped" { ServersModel.start(root.server.id); } } }
+            start-stop := IconButton {
+                // A spontaneous exit can replace Stop with enabled Start
+                // while the same physical button is still held.
+                action-key: root.server.status + ":" + root.server.id;
+                label: root.server.status == "stopping" ? @tr("Stopping…") : root.server.status == "starting" ? @tr("Starting…") : root.running ? @tr("Stop") : @tr("Start");
+                display-label: self.label; context: root.server.name;
+                icon: root.running || root.server.status == "stopping" ? Icons.stop : Icons.play;
+                icon-size: 13px; variant: root.running || root.transition ? "subtle" : "primary";
+                primary-color: Theme.accent; contrast-on-fill: true;
+                enabled: root.enabled && (root.running || root.server.status == "stopped");
+                clicked => { if root.running { ServersModel.stop(root.server.id); } else if root.server.status == "stopped" { ServersModel.start(root.server.id); } }
+            }
             if root.running : restart := IconButton { label: @tr("Restart"); context: root.server.name; icon: Icons.restart; icon-size: 14px; enabled: root.enabled; clicked => { root.request-restart(); } }
             Rectangle { horizontal-stretch: 1; }
             edit-name := IconButton { label: @tr("Edit display name"); context: root.server.name; icon: Icons.pencil; enabled: root.enabled; hint-right: true; clicked => { ServersModel.rename(root.server.id); } }
