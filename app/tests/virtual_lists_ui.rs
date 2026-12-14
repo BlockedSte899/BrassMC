@@ -497,6 +497,93 @@ fn controlled_recycle(a: &AppWindow) {
         child(&row_named(a, "new-snapshot.jar"), "InstalledModRow::toggle").accessible_checked(),
         Some(true)
     );
+    filtered_pointer_targets(a);
+}
+
+// Continue with the live 257-row snapshot and its production FilterModel.
+// Source row 0 disappears from the view; view index n now names source n+1.
+fn filtered_pointer_targets(a: &AppWindow) {
+    let m = a.global::<ModsModel>();
+    let source = m.get_installed();
+    let mut first = source.row_data(0).unwrap();
+    first.hidden = true;
+    source.set_row_data(0, first);
+    assert_eq!(m.get_installed_rows().row_count(), 256);
+    let before = installed_state(&source);
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let recorded = calls.clone();
+    m.on_toggle(move |name, enabled| recorded.borrow_mut().push((name.to_string(), enabled)));
+    let list = e(a, "ModsTab::installed-list");
+    let top_switch = |index: usize| {
+        let expected = format!("fixture-{:03}-Ж.jar", index + 1);
+        assert_eq!(source.row_data(index + 1).unwrap().name, expected);
+        assert_eq!(
+            m.get_installed_rows().row_data(index).unwrap().name,
+            expected
+        );
+        let row = row_named(a, &expected);
+        assert_eq!(row.accessible_item_index(), Some(index));
+        inside(&row, &list);
+        let switch = child(&row, "InstalledModRow::toggle");
+        inside(&switch, &row);
+        assert!(switch.accessible_label().unwrap().ends_with(&expected));
+        assert_eq!(switch.accessible_checked(), Some(true));
+        let p = switch.absolute_position();
+        let size = switch.size();
+        slint::LogicalPosition::new(p.x + size.width / 2., p.y + size.height / 2.)
+    };
+    let position = top_switch(0);
+    let down = || {
+        a.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        a.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+    };
+    let up = || {
+        a.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+    };
+    down();
+    up();
+    assert_eq!(
+        *calls.borrow(),
+        vec![("fixture-001-Ж.jar".to_owned(), false)]
+    );
+    list.scroll(0., -32. * 48.);
+    assert_eq!(top_switch(32), position);
+    // Mouse capture can consume wheel events. Force actual delegate destruction
+    // through the bound offset during the grab, and prove who occupies the point
+    // before releasing there. Even a return to the same name is not a new down.
+    for return_to_origin in [false, true] {
+        down();
+        m.set_installed_scroll_y(-64. * 48.);
+        assert_eq!(top_switch(64), position);
+        if return_to_origin {
+            m.set_installed_scroll_y(-32. * 48.);
+            assert_eq!(top_switch(32), position);
+        }
+        up();
+        key(a, " ");
+        assert_eq!(calls.borrow().len(), 1, "recycled press or stale Space");
+        if !return_to_origin {
+            list.scroll(0., 32. * 48.);
+            assert_eq!(top_switch(32), position);
+        }
+    }
+    down();
+    up();
+    assert_eq!(
+        *calls.borrow(),
+        vec![
+            ("fixture-001-Ж.jar".to_owned(), false),
+            ("fixture-033-Ж.jar".to_owned(), false)
+        ]
+    );
+    assert_eq!(installed_state(&source), before, "no optimistic write");
 }
 fn servers(a: &AppWindow) {
     a.global::<Nav>().set_current_screen("servers".into());

@@ -41,6 +41,163 @@ async fn turn() {
     rx.await.unwrap();
 }
 
+fn installed_state(app: &AppWindow) -> Vec<(String, bool, bool)> {
+    app.global::<ModsModel>()
+        .get_installed()
+        .iter()
+        .map(|r| (r.name.to_string(), r.enabled, r.selected))
+        .collect()
+}
+
+// A 48px child alone proves nothing about the pitch ListView actually uses.
+// Check both rows and their physical hitboxes before choosing either switch.
+fn visible_switches(app: &AppWindow, lang: &str, w: f32, h: f32) -> Vec<ElementHandle> {
+    let m = app.global::<ModsModel>();
+    let list = get(app, "ModsTab::installed-list");
+    let origin = list.absolute_position();
+    let rows = ElementHandle::find_by_element_id(app, "ModsTab::installed-row").collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(m.get_installed().row_count(), 2);
+    assert_eq!(m.get_installed_rows().row_count(), 2);
+    assert_eq!(m.get_installed_scroll_y(), 0.);
+    let top = rows[0].absolute_position().y;
+    let mut switches = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let source = m.get_installed().row_data(index).unwrap();
+        let entry = m.get_installed_rows().row_data(index).unwrap();
+        assert!(!entry.hidden && !source.hidden);
+        assert_eq!(entry.name, source.name);
+        assert_eq!(entry.enabled, source.enabled);
+        assert_eq!(row.accessible_item_index(), Some(index));
+        assert_eq!(row.accessible_label().unwrap(), entry.name);
+        let p = row.absolute_position();
+        let size = row.size();
+        assert_eq!(size.height, 48.);
+        assert_eq!(
+            p.y,
+            top + index as f32 * 48.,
+            "overlapping or misplaced {}: first y={top}, row={p:?}",
+            entry.name
+        );
+        assert!(p.x >= origin.x.max(0.) && p.y >= origin.y.max(0.));
+        assert!(p.x + size.width <= (origin.x + list.size().width).min(w));
+        assert!(p.y + size.height <= (origin.y + list.size().height).min(h));
+        let child = |id: &str| row.query_descendants().match_id(id).find_first().unwrap();
+        let toggle = child("InstalledModRow::toggle");
+        let name = child("InstalledModRow::name");
+        let update = child("InstalledModRow::update");
+        let delete = child("InstalledModRow::delete");
+        assert_eq!(name.accessible_label().unwrap(), entry.name);
+        assert!(
+            name.absolute_position().y >= p.y
+                && name.absolute_position().y + name.size().height <= p.y + size.height
+        );
+        let verb = match (lang, entry.enabled) {
+            ("ru", true) => "Отключить",
+            ("ru", false) => "Включить",
+            (_, true) => "Disable",
+            (_, false) => "Enable",
+        };
+        assert_eq!(
+            toggle.accessible_label().unwrap(),
+            format!("{verb} {}", entry.name)
+        );
+        assert_eq!(toggle.accessible_enabled(), Some(true));
+        assert_eq!(toggle.accessible_checked(), Some(entry.enabled));
+        assert_eq!(toggle.size(), LogicalSize::new(44., 34.));
+        let t = toggle.absolute_position();
+        assert_eq!(t.y + 17., p.y + 24., "click center for {}", entry.name);
+        assert!(t.x >= p.x && t.x + toggle.size().width <= p.x + size.width);
+        assert!(t.x + toggle.size().width + 32. <= name.absolute_position().x);
+        assert!(name.absolute_position().x + name.size().width <= update.absolute_position().x);
+        assert!(update.absolute_position().x + update.size().width <= delete.absolute_position().x);
+        switches.push(toggle);
+    }
+    switches
+}
+
+async fn click_installed_pair(app: &AppWindow, lang: &str, w: f32, h: f32) {
+    let source = app.global::<ModsModel>().get_installed();
+    for (index, target, old, acknowledged) in [
+        (
+            0usize,
+            "community-exploration-1.21.1.jar",
+            true,
+            "community-exploration-1.21.1.jar.disabled",
+        ),
+        (
+            1,
+            "optional-community-tools.jar.disabled",
+            false,
+            "optional-community-tools.jar",
+        ),
+    ] {
+        let mut expected = installed_state(app);
+        assert_eq!(expected[index].0, target);
+        assert_eq!(expected[index].1, old);
+        let switches = visible_switches(app, lang, w, h);
+        let toggle = &switches[index];
+        let position = toggle.absolute_position();
+        let intents = Rc::new(RefCell::new(Vec::new()));
+        let recorded = intents.clone();
+        let pressed = toggle.clone();
+        let weak = app.as_weak();
+        app.global::<ModsModel>().on_toggle(move |name, enabled| {
+            let mut calls = recorded.borrow_mut();
+            calls.push((name.to_string(), enabled));
+            assert_eq!(
+                calls.len(),
+                1,
+                "duplicate toggle callback for {name} -> {enabled}"
+            );
+            drop(calls);
+            assert_eq!(
+                (name.as_str(), enabled),
+                (target, !old),
+                "wrong physical target at {position:?}, row {index}"
+            );
+            let app = weak.upgrade().unwrap();
+            assert_eq!(installed_state(&app)[index].1, old, "controlled until ack");
+            assert_eq!(
+                pressed.accessible_checked(),
+                Some(old),
+                "no optimistic switch flip"
+            );
+            gallery::acknowledge_fixture_toggle(&app, &name, enabled)
+                .unwrap_or_else(|error| panic!("fixture toggle {name} -> {enabled}: {error}"));
+        });
+        toggle
+            .single_click(slint::platform::PointerEventButton::Left)
+            .await;
+        assert_eq!(
+            *intents.borrow(),
+            vec![(target.to_string(), !old)],
+            "one physical click must reach the exact displayed JAR once"
+        );
+        expected[index].0 = acknowledged.to_owned();
+        expected[index].1 = !old;
+        assert_eq!(app.global::<ModsModel>().get_installed(), source);
+        assert_eq!(
+            installed_state(app),
+            expected,
+            "ack must preserve every other JAR/status/selection"
+        );
+        let after = visible_switches(app, lang, w, h);
+        assert_eq!(after[index].absolute_position(), position);
+        assert_eq!(after[index].accessible_checked(), Some(!old));
+        key(app, " ");
+        assert_eq!(
+            intents.borrow().len(),
+            1,
+            "pointer activation must not leave Space armed"
+        );
+        assert_eq!(
+            visible_switches(app, lang, w, h)[index].accessible_checked(),
+            Some(!old)
+        );
+    }
+}
+
 fn check_close_bounds(
     app: &AppWindow,
     w: f32,
@@ -91,24 +248,6 @@ fn mods_centered_workspaces_inline_scroll_and_controlled_switches() {
                     app.window().set_size(LogicalSize::new(w, h));
                     gallery::show(&app, "plugins-reference-long", lang, light).unwrap();
                     let _fixture = gallery::wire_plugins_demo(&app);
-                    let intents = Rc::new(RefCell::new(Vec::new()));
-                    let recorded = intents.clone();
-                    let weak = app.as_weak();
-                    app.global::<ModsModel>().on_toggle(move |name, enabled| {
-                        let count = {
-                            let mut calls = recorded.borrow_mut();
-                            calls.push((name.to_string(), enabled));
-                            calls.len()
-                        };
-                        assert_eq!(
-                            count, 1,
-                            "duplicate toggle callback for {name} -> {enabled}"
-                        );
-                        let app = weak.upgrade().unwrap();
-                        gallery::acknowledge_fixture_toggle(&app, &name, enabled).unwrap_or_else(
-                            |error| panic!("fixture toggle {name} -> {enabled}: {error}"),
-                        );
-                    });
                     turn().await;
                     let navigation = get(&app, "ModsTab::navigation");
                     assert!(
@@ -139,99 +278,10 @@ fn mods_centered_workspaces_inline_scroll_and_controlled_switches() {
                             "2 installed"
                         }
                     );
-                    let row = get(&app, "ModsTab::installed-row");
-                    assert_eq!(row.size().height, 48.);
                     assert!(
                         absent(&app, "ModsTab::query") && absent(&app, "ModsTab::restart-note")
                     );
-                    let toggle = get(&app, "InstalledModRow::toggle");
-                    let target = row.accessible_label().unwrap();
-                    assert!(toggle
-                        .accessible_label()
-                        .unwrap()
-                        .ends_with(target.as_str()));
-                    let before = app
-                        .global::<ModsModel>()
-                        .get_installed()
-                        .iter()
-                        .map(|r| (r.name.to_string(), r.enabled, r.selected))
-                        .collect::<Vec<_>>();
-                    let old = toggle.accessible_checked().unwrap();
-                    toggle
-                        .single_click(slint::platform::PointerEventButton::Left)
-                        .await;
-                    assert_eq!(
-                        *intents.borrow(),
-                        vec![(target.to_string(), !old)],
-                        "one physical click must reach the exact displayed JAR once"
-                    );
-                    let base = target.strip_suffix(".disabled").unwrap_or(&target);
-                    let acknowledged = if old {
-                        format!("{base}.disabled")
-                    } else {
-                        base.to_owned()
-                    };
-                    let expected = before
-                        .iter()
-                        .map(|(name, enabled, selected)| {
-                            if name == target.as_str() {
-                                (acknowledged.clone(), !old, *selected)
-                            } else {
-                                (name.clone(), *enabled, *selected)
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(
-                        app.global::<ModsModel>()
-                            .get_installed()
-                            .iter()
-                            .map(|r| (r.name.to_string(), r.enabled, r.selected))
-                            .collect::<Vec<_>>(),
-                        expected,
-                        "controller acknowledgement changes no other JAR/status/selection"
-                    );
-                    assert_eq!(
-                        get(&app, "InstalledModRow::toggle").accessible_checked(),
-                        Some(!old)
-                    );
-                    let acknowledged_row =
-                        ElementHandle::find_by_element_id(&app, "ModsTab::installed-row")
-                            .find(|r| {
-                                r.accessible_label().as_deref() == Some(acknowledged.as_str())
-                            })
-                            .unwrap();
-                    assert_eq!(
-                        acknowledged_row
-                            .query_descendants()
-                            .match_id("InstalledModRow::toggle")
-                            .find_first()
-                            .unwrap()
-                            .accessible_checked(),
-                        Some(!old)
-                    );
-                    key(&app, " ");
-                    assert_eq!(
-                        intents.borrow().len(),
-                        1,
-                        "pointer activation must not leave Space armed"
-                    );
-                    let toggle = get(&app, "InstalledModRow::toggle");
-                    assert_eq!(toggle.accessible_checked(), Some(!old));
-                    let name = get(&app, "InstalledModRow::name");
-                    let update = get(&app, "InstalledModRow::update");
-                    let delete = get(&app, "InstalledModRow::delete");
-                    assert!(
-                        toggle.absolute_position().x + toggle.size().width + 32.
-                            <= name.absolute_position().x
-                    );
-                    assert!(
-                        name.absolute_position().x + name.size().width
-                            <= update.absolute_position().x
-                    );
-                    assert!(
-                        update.absolute_position().x + update.size().width
-                            <= delete.absolute_position().x
-                    );
+                    click_installed_pair(&app, lang, w, h).await;
                     get(&app, "ModsTab::search-tab").invoke_accessible_default_action();
                     turn().await;
                     assert!(absent(&app, "ModsTab::installed-panel"));
@@ -472,6 +522,7 @@ async fn fixture_toggle_receipt_regressions(app: &AppWindow) {
         let source = receipt_scene(app).await;
         let mut row = source.row_data(0).unwrap();
         let name = row.name.clone();
+        let first_position = get(app, "ModsTab::installed-row").absolute_position();
         let pending = gallery::fixture_toggle_request(app, &name, false).unwrap();
         match presentation {
             "selection" => {
@@ -496,6 +547,22 @@ async fn fixture_toggle_receipt_regressions(app: &AppWindow) {
         }
         source.set_row_data(0, row.clone());
         turn().await;
+        if presentation == "filter" {
+            // This gallery uses the unfiltered fallback: a hidden first slot
+            // must occupy no space and expose no switch over its neighbour.
+            let mut rows = ElementHandle::find_by_element_id(app, "ModsTab::installed-row");
+            let remaining = rows.next().unwrap();
+            assert!(rows.next().is_none());
+            assert_eq!(remaining.absolute_position(), first_position);
+            assert_eq!(
+                remaining.accessible_label().unwrap(),
+                source.row_data(1).unwrap().name
+            );
+            assert_eq!(
+                ElementHandle::find_by_element_id(app, "InstalledModRow::toggle").count(),
+                1
+            );
+        }
         pending.acknowledge(app).unwrap();
         let after = source.row_data(0).unwrap();
         assert_eq!(after.name, format!("{name}.disabled"));

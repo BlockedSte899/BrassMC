@@ -378,24 +378,31 @@ export component ModsTab inherits Rectangle {
                         horizontal-scrollbar-policy: always-off;
                         accessible-item-count: ModsModel.installed-rows.length;
                         content-y <=> ModsModel.installed-scroll-y;
-                        for entry[index] in ModsModel.installed-rows : installed-row := InstalledModRow {
+                        // Slint 1.18.1 lowers `visible` on a repeated root to a
+                        // zero-height Clip. ListView would advance by 0 for
+                        // every row, stacking their hitboxes. Keep the measured
+                        // slot unconditional; only legacy unfiltered hosts need
+                        // the inner visibility guard and zero-height slots.
+                        for jar[index] in ModsModel.installed-rows : Rectangle {
                             width: installed-list.visible-width - 14px;
-                            // The production projection contains no hidden rows.
-                            // Keep legacy unfiltered synthetic hosts honest too.
-                            visible: !entry.hidden; height: entry.hidden ? 0px : 48px;
-                            entry: entry; enabled: root.available && !entry.hidden;
-                            accessible-role: list-item; accessible-label: entry.name;
-                            accessible-item-index: index; accessible-item-count: ModsModel.installed-rows.length;
-                            row-index: index; row-count: ModsModel.installed-rows.length;
-                            page-rows: max(1,floor(installed-list.visible-height / 48px) - 1);
-                            focus-index: installed-list.focus-index; focus-ticket: installed-list.focus-ticket; focus-last: installed-list.focus-last;
-                            focus-name: installed-list.focus-name; focus-context: installed-list.focus-context;
-                            focus-scope: installed-list.focus-scope;
-                            focus-owner: installed-list.focus-owner; focus-pointer: installed-list.focus-pointer;
-                            focus-observer: installed-list.focus-observer; filter-focused: installed-query.has-focus;
-                            navigate(index,last) => { installed-list.focus-row(index,last); }
-                            focus-complete => { installed-list.focus-index = -1; }
-                            constructed => { root.row-creations += 1; }
+                            height: jar.hidden ? 0px : 48px;
+                            installed-row := InstalledModRow {
+                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                visible: !jar.hidden;
+                                entry: jar; enabled: root.available && !jar.hidden;
+                                accessible-role: list-item; accessible-label: jar.name;
+                                accessible-item-index: index; accessible-item-count: ModsModel.installed-rows.length;
+                                row-index: index; row-count: ModsModel.installed-rows.length;
+                                page-rows: max(1,floor(installed-list.visible-height / 48px) - 1);
+                                focus-index: installed-list.focus-index; focus-ticket: installed-list.focus-ticket; focus-last: installed-list.focus-last;
+                                focus-name: installed-list.focus-name; focus-context: installed-list.focus-context;
+                                focus-scope: installed-list.focus-scope;
+                                focus-owner: installed-list.focus-owner; focus-pointer: installed-list.focus-pointer;
+                                focus-observer: installed-list.focus-observer; filter-focused: installed-query.has-focus;
+                                navigate(index,last) => { installed-list.focus-row(index,last); }
+                                focus-complete => { installed-list.focus-index = -1; }
+                                constructed => { root.row-creations += 1; }
+                            }
                         }
                     }
                 }

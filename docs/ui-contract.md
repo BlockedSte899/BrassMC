@@ -5775,8 +5775,9 @@ state INSIDE the respective ListView. Their own `self.content-y`,
 Only descendants call these functions through their visible ancestor ID.
 Unconditional outer screen functions no longer reach into either conditional
 workspace; pending requests retire with that workspace, while the existing
-two-way global scroll offsets retain their prior lifetime. The direct native
-ListView repeaters, filtered model and constructor budgets are unchanged.
+two-way global scroll offsets retain their prior lifetime. At this stage, the
+direct native ListView repeaters, filtered model and constructor budgets were
+unchanged; the later delegate-root correction is described below.
 
 The same audit found outer `InstalledModRow` accesses to conditional `select`
 and `delete`, not just the analogous Installed ListView access. Conditional
@@ -6233,3 +6234,38 @@ first/reopen/selected/hover/Escape/Tab, scrollbar drag and screen edges. Record
 frame timing/delegate counts/software-renderer conditions before claiming
 performance. Functional NOT RUN; structural SOURCE REVIEW ONLY; capture NOT RUN;
 visual NOT VERIFIED. The old-build user approval cannot be extended to this delta.
+
+### CI 37d67de — Installed ListView hit targets
+
+The direct `ListView` delegate must own its **measured height**. In Slint
+1.18.1 do not bind `visible` on that repeated root, even when every row
+is visible. The compiler's `passes/visible.rs:83–93` injects a `Clip` as
+the new root with zero (`dummy`) geometry width/height. The child still
+reports 48px. `llr/lower_to_item_tree.rs:1037–1053` takes the **root**
+geometry; `generator/rust.rs:2825–2839` advances the ListView offset by
+that height. With zero pitch the repeater can also instantiate the entire
+model trying to fill the viewport (`model/repeater.rs:380–398`).
+
+This explains the wrong filename **before** any acknowledgement. For the two
+gallery rows at scroll zero the derived switch intervals relative to the
+viewport were both `[7,41)`, center 24. The testing search visits back-to-front
+(`item_tree.rs:1009–1013`), while pointer dispatch visits front-to-back
+(`input.rs:1877–1881`, `model/repeater.rs:821–829`). Search found row 0;
+row 1 received the down and correctly guarded **its own** identity on release.
+The gallery uses the unfiltered fallback. Production's `!hidden` projection
+changes indices, not this compiler lowering. A valid but unintended target
+could pass exact-name and no-clobber checks.
+
+The direct delegate is now a plain slot. The existing `ModsTab::installed-row`
+and its visibility guard live **inside** it at (0,0). Production slots are
+48px; legacy hidden slots take zero space and expose no controls. Expected
+intervals are `[7,41)` and `[55,89)`, centers 24 and 72. Callback, focus
+leases, file identity, `.disabled` collision rules and `@testable` unchanged.
+
+`mods_workspaces_ui` checks both rows' model indices, labels, bounds and
+physical clicks, controlled state before ack, exact rename, neighbours and
+Space. `virtual_lists_ui` also tests different source/view indices, wheel
+jumps and a held press across forced viewport replacement, including return
+to the same point/name. These are source deductions and regression tests,
+**not runtime measurements**. Pending CI and a permitted native checkpoint
+at 940×620 and 1280×820, EN/RU, dark/light.
