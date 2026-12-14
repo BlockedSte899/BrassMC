@@ -1,4 +1,4 @@
-import { ScrollView, ListView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Motion } from "motion.slint";
 import { ConfirmDialog, ServerItem, ServersModel, TestProbe, Nav } from "widgets.slint";
@@ -213,18 +213,48 @@ export component ServersScreen inherits Rectangle {
         }
         if root.server-count == 0 : Rectangle { vertical-stretch: 1; }
         if root.server-count > 0 : Rectangle { vertical-stretch: 1; min-height: 50px;
-        grid := ListView {
-            // This ListView lives inside an `if` component. Keep all viewport
-            // access/request state here; an outer function cannot name `grid`.
+        grid := ScrollView {
+            // Keep scroll physics and clipping native, but own the exact pixel
+            // extent. Slint 1.18.1 ListView's long seek discards the in-row
+            // remainder, and its mean pitch changes at the short final row.
+            private property <length> card-height: 150px;
+            private property <length> gap: 16px;
+            private property <length> pitch: self.card-height + self.gap;
+            private property <int> rows: ceil(root.server-count / self.cols);
+            content-height: max(0px, self.rows * self.pitch - self.gap);
+            content-width: self.visible-width;
+            content-y <=> ServersModel.scroll-y;
+            accessible-role: list;
+            accessible-orientation: Orientation.vertical;
+            accessible-item-count: root.server-count;
+
+            // Snapshot only the integral row. Scrolling within it moves the
+            // native content without rebuilding the cards on every pixel.
+            private property <int> first-row: max(0, floor(-self.content-y / self.pitch));
+            private property <int> anchor;
+            function sync-window() {
+                let lower = min(0px, self.visible-height - self.content-height);
+                if self.content-y < lower { self.content-y = lower; }
+                self.anchor = self.first-row;
+            }
+            init => { self.sync-window(); }
+            changed first-row => { self.sync-window(); }
+            changed visible-height => { self.sync-window(); }
+            changed content-height => { self.sync-window(); }
+            scrolled => { self.sync-window(); }
+
+            // This viewport lives inside an `if` component. Keep request
+            // state here; an outer function cannot name `grid`.
             private property <int> focus-index: -1;
             private property <int> focus-ticket;
             private property <bool> focus-last;
             function focus-card(index: int,last: bool) {
                 if index >= 0 && index < root.server-count {
                     self.focus-index = index; self.focus-last = last;
-                    let top = floor(index / self.cols) * 166px;
+                    let top = floor(index / self.cols) * self.pitch;
                     if top + self.content-y < 0px { self.content-y = -top; }
-                    else if top + 150px + self.content-y > self.visible-height { self.content-y = self.visible-height - top - 150px; }
+                    else if top + self.card-height + self.content-y > self.visible-height { self.content-y = self.visible-height - top - self.card-height; }
+                    self.sync-window();
                     self.focus-ticket += 1;
                 }
             }
@@ -236,32 +266,38 @@ export component ServersScreen inherits Rectangle {
             // heuristic: xl1280 must actually produce3 columns.
             private property <int> cols: root.width >= 1536px ? 4 : root.width >= 1280px ? 3 : 2;
             private property <length> usable-width: self.visible-width - 10px;
-            private property <length> tile-w: (self.usable-width - (self.cols - 1)*16px) / self.cols;
-            content-width: self.visible-width;
-            content-y <=> ServersModel.scroll-y;
-            private property <int> rows: ceil(root.server-count / self.cols);
-            accessible-item-count: root.server-count;
-            for row in grid.rows : grid-row := Rectangle {
-              width: grid.usable-width;
-              height: row == grid.rows - 1 ? 150px : 166px;
-              for column in grid.cols : slot := Rectangle {
-               x: column * (grid.tile-w + 16px); y: 0px; width: grid.tile-w; height: 150px;
-               private property <int> i: row * grid.cols + column;
-               if slot.i < root.server-count : card := ServerCard {
-                private property <ServerItem> s: ServersModel.items[slot.i];
-                x: 0px; y: 0px;
-                width: grid.tile-w; height: 150px; server: s; enabled: root.available;
-                accessible-item-index: slot.i; accessible-item-count: root.server-count;
-                list-index: slot.i; list-count: root.server-count; list-columns: grid.cols;
-                page-step: grid.cols * max(1,floor(grid.visible-height / 166px) - 1);
-                focus-index: grid.focus-index; focus-ticket: grid.focus-ticket; focus-last: grid.focus-last;
-                navigate(index,last) => { grid.focus-card(index,last); }
-                focus-complete => { grid.focus-index = -1; }
-                constructed => { root.card-creations += 1; }
-                request-delete => { if root.available { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("delete"); } }
-                request-restart => { if root.available && s.status == "running" { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("restart"); } }
-             }
-             }
+            private property <length> tile-w: (self.usable-width - (self.cols - 1)*self.gap) / self.cols;
+
+            // A new anchor replaces the window, never repurposes a pressed
+            // or focused control for a different row. Include both partial
+            // edge rows: the first-row remainder is strictly less than one
+            // pitch, so ceil(viewport / pitch) + 1 covers any viewport height.
+            private property <int> capacity: ceil(self.visible-height / self.pitch) + 1;
+            for first in [grid.anchor] : Rectangle {
+                x: 0px; y: first * grid.pitch; width: grid.usable-width;
+                height: max(0px, grid.content-height - self.y);
+                for local in max(0, min(grid.rows - first, grid.capacity)) : grid-row := Rectangle {
+                    x: 0px; y: local * grid.pitch; width: grid.usable-width; height: grid.card-height;
+                    for column in grid.cols : slot := Rectangle {
+                        x: column * (grid.tile-w + grid.gap); y: 0px;
+                        width: grid.tile-w; height: grid.card-height;
+                        private property <int> i: (first + local) * grid.cols + column;
+                        if slot.i < root.server-count : card := ServerCard {
+                            private property <ServerItem> s: ServersModel.items[slot.i];
+                            x: 0px; y: 0px;
+                            width: grid.tile-w; height: grid.card-height; server: s; enabled: root.available;
+                            accessible-item-index: slot.i; accessible-item-count: root.server-count;
+                            list-index: slot.i; list-count: root.server-count; list-columns: grid.cols;
+                            page-step: grid.cols * max(1,floor(grid.visible-height / grid.pitch) - 1);
+                            focus-index: grid.focus-index; focus-ticket: grid.focus-ticket; focus-last: grid.focus-last;
+                            navigate(index,last) => { grid.focus-card(index,last); }
+                            focus-complete => { grid.focus-index = -1; }
+                            constructed => { root.card-creations += 1; }
+                            request-delete => { if root.available { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("delete"); } }
+                            request-restart => { if root.available && s.status == "running" { root.pending-id = s.id; root.pending-name = s.name; ServersModel.begin-list-confirmation("restart"); } }
+                        }
+                    }
+                }
             }
         }
         grid-metrics := TestProbe { x: 1px; y: 1px; value: "\{root.card-creations};\{grid.cols};\{grid.content-y / 1px};\{grid.visible-height / 1px}"; }

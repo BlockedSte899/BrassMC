@@ -143,6 +143,7 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
                 let mut live=cards(&app);
                 let model_name=app.global::<ServersModel>().get_items().row_data(index).unwrap().name;
                 let row=live.remove(live.iter().position(|r|child(&r.root,"ServerCard::name").accessible_label().as_deref()==Some(model_name.as_str())).unwrap());
+                assert_eq!(row.root.accessible_item_index(), Some(index));
                 let model=app.global::<ServersModel>().get_items().row_data(index).unwrap();
                 let meta=(if model.is_proxy {"velocity".to_string()} else {format!("mc {}",model.mc_version)})+&if model.loader_version.is_empty(){String::new()}else{format!(" · {}",model.loader_version)};
                 assert_eq!(child(&row.root,"ServerCard::metadata").accessible_label().unwrap(),meta);
@@ -167,10 +168,10 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
                 if index<19 {steps+=1+row.actions.iter().chain(&row.restart).chain(std::iter::once(&row.pencil)).filter(|e|e.accessible_enabled()==Some(true)).count();}
             }
             element(&app,"ServersScreen::grid").scroll(0.,100000.);
-            let rows=cards(&app);
             for id in ["ServersScreen::settings","ServersScreen::new-server"] {let e=element(&app,id);assert!(e.absolute_position().x>=20. && e.absolute_position().x+e.size().width<=w-20.+0.1);assert_eq!(e.size().height,if id.ends_with("new-server") {38.}else{34.});}
             for id in ["ServersScreen::import","ServersScreen::new-proxy"] {assert!(ElementHandle::find_by_element_id(&app,id).next().is_none());}
             let grid=element(&app,"ServersScreen::grid");grid.scroll(0.,10000.);
+            let rows=cards(&app);
             let reference_width=(w-40.-16.*(columns-1) as f32)/columns as f32;
             assert!((rows[0].root.size().width-reference_width).abs()<0.1,"card width must match legacy page20px/gap16px, not sacrifice another gutter: {:?} vs {reference_width}",rows[0].root.size());
             assert!((rows[columns].root.absolute_position().y-rows[0].root.absolute_position().y-166.).abs()<0.1);
@@ -188,7 +189,12 @@ fn servers_web_cards_geometry_metrics_icons_tooltips_and_safe_dispatch() {
             model.set_row_data(1,original);
             // Actual embedded icon render items have useful, not zero, bounds.
             for icon in ElementHandle::find_by_element_type_name(&app,"UiIcon") {assert!((13. ..=16.).contains(&icon.size().width));}
-            grid.scroll(0.,-100000.);inside(&server_cards::find_card(&app,19),&grid);
+            grid.scroll(0.,-100000.);
+            for i in [18,19] {
+                let tail=server_cards::find_card(&app,i);
+                inside(&tail,&grid);
+                assert_eq!(tail.absolute_position().y+tail.size().height,grid.absolute_position().y+grid.size().height);
+            }
             grid.scroll(0.,100000.);let rows=cards(&app);inside(&rows[0].root,&grid);
             let open=Rc::new(RefCell::new(String::new()));let record=open.clone();app.global::<ServersModel>().on_open_server(move|id|*record.borrow_mut()=id.to_string());
             let p=rows[0].body.absolute_position();pointer(&app,p.x+60.,p.y+20.);assert_eq!(&*open.borrow(),"gallery-0");

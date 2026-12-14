@@ -5,7 +5,11 @@ mod gallery;
 mod server_cards;
 use i_slint_backend_testing::ElementHandle;
 use mc_server_manager_lib::{AppWindow, Nav, ServersModel};
-use slint::{ComponentHandle, Model};
+use slint::{
+    platform::{PointerEventButton, WindowEvent},
+    ComponentHandle, Model,
+};
+use std::{cell::RefCell, rc::Rc};
 
 fn element(app: &AppWindow, id: &str) -> ElementHandle {
     ElementHandle::find_by_element_id(app, id)
@@ -25,6 +29,104 @@ fn near(failures: &mut Vec<String>, label: &str, actual: f32, expected: f32) {
     }
 }
 
+fn click_at(app: &AppWindow, x: f32, y: f32) {
+    let position = slint::LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    app.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    app.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    app.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+// The gallery has 20 entries, not 19. Also exercise the exact prefix ending
+// at the long name: a single card in the last row for both 2 and 3 columns.
+fn tail_hits(app: &AppWindow, columns: usize) {
+    let servers = app.global::<ServersModel>();
+    let full = servers.get_items();
+    assert_eq!(full.row_count(), 20);
+    assert_eq!(
+        full.row_data(18).unwrap().name,
+        "Сервер с очень длинным названием — community research 日本語"
+    );
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let calls = log.clone();
+    servers.on_open_server(move |id| calls.borrow_mut().push(format!("open:{id}")));
+    let calls = log.clone();
+    servers.on_start(move |id| calls.borrow_mut().push(format!("start:{id}")));
+    for count in [20usize, 19] {
+        if count == 19 {
+            servers.set_items(gallery::list(full.iter().take(19).collect()));
+        }
+        let grid = element(app, "ServersScreen::grid");
+        assert_eq!(servers.get_items().row_count(), count);
+        let bottom = grid.absolute_position().y + grid.size().height;
+        let extent = count.div_ceil(columns) as f32 * 166. - 16.;
+        let limit = grid.size().height - extent;
+        let width =
+            (app.window().size().width as f32 - 40. - 16. * (columns - 1) as f32) / columns as f32;
+        grid.scroll(0., 100000.);
+        for i in 0..count {
+            let item = servers.get_items().row_data(i).unwrap();
+            assert_eq!(item.id, format!("gallery-{i}"));
+            if i != 0 && i.is_multiple_of(columns) {
+                grid.scroll(0., -166.);
+            }
+            let card = server_cards::find_card(app, i);
+            let top = (i / columns) as f32 * 166.;
+            assert_eq!(servers.get_scroll_y(), (-top).max(limit));
+            let x = 20. + (i % columns) as f32 * (width + 16.);
+            assert!((card.absolute_position().x - x).abs() < 0.1);
+            assert!((card.size().width - width).abs() < 0.1);
+            assert_eq!(
+                card.absolute_position().y,
+                grid.absolute_position().y + top + servers.get_scroll_y()
+            );
+        }
+        // Independent single jump, not a follow-up nudge to finish a seek.
+        grid.scroll(0., 100000.);
+        assert_eq!(servers.get_scroll_y(), 0.);
+        grid.scroll(0., -100000.);
+        assert_eq!(servers.get_scroll_y(), limit);
+        for i in 18..count {
+            let card = server_cards::find_card(app, i);
+            let p = card.absolute_position();
+            assert_eq!(p.y + card.size().height, bottom);
+            let action = child(&card, "ServerCard::start-stop");
+            assert_eq!(action.accessible_enabled(), Some(true));
+            assert_eq!(
+                action.absolute_position().y + action.size().height,
+                bottom - 8.
+            );
+            // Reference coordinates, not a call to the accessible action.
+            click_at(app, p.x + 60., bottom - 100.);
+            click_at(app, p.x + 22., bottom - 18.);
+            assert_eq!(
+                *log.borrow(),
+                [format!("open:gallery-{i}"), format!("start:gallery-{i}")]
+            );
+            log.borrow_mut().clear();
+            assert_eq!(servers.get_scroll_y(), limit);
+        }
+    }
+    if columns == 2 {
+        // Reflow at the bottom without re-entering the scene or scrolling.
+        // All three sizes shrink the legal range, including a height-only change.
+        for (w, h, limit) in [
+            (1280., 820., -442.),
+            (1280., 975., -287.),
+            (1536., 820., -110.),
+        ] {
+            app.window().set_size(slint::LogicalSize::new(w, h));
+            slint::platform::update_timers_and_animations();
+            let last = server_cards::find_card(app, 18);
+            assert_eq!(servers.get_scroll_y(), limit);
+            assert_eq!(last.absolute_position().y + last.size().height, h - 24.);
+        }
+    }
+}
+
 #[test]
 fn servers_child_origins_metrics_divider_and_outer_edges_match_reference() {
     i_slint_backend_testing::init_integration_test_with_system_time();
@@ -34,6 +136,8 @@ fn servers_child_origins_metrics_divider_and_outer_edges_match_reference() {
             app.global::<Nav>().set_current_screen("import".into());element(&app,"ImportScreen::back").size();
             gallery::show(&app,preset,lang,theme=="light").unwrap();gallery::palette_named(&app,theme);
             app.window().set_size(slint::LogicalSize::new(w,h));
+            assert_eq!(app.window().size(),slint::PhysicalSize::new(w as u32,h as u32));
+            eprintln!("{preset} {lang} {theme} {w}x{h}: {columns} columns");
             assert_eq!(app.global::<ServersModel>().get_items().row_count(),20);
             if preset.ends_with("-stopped") {let rows=app.global::<ServersModel>().get_items();assert_eq!(rows.row_data(0).unwrap().mc_version,"1.20.4");assert_eq!(rows.row_data(1).unwrap().mc_version,"26.2");assert_eq!(rows.row_data(2).unwrap().loader_version,"0.20.1");assert_eq!(rows.row_data(12).unwrap().name,"server");}
             let parts=|row: &ElementHandle| {
@@ -69,6 +173,8 @@ fn servers_child_origins_metrics_divider_and_outer_edges_match_reference() {
                 let live=server_cards::reveal_card(&app,index,columns);
                 let row=&live;
                 let model=app.global::<ServersModel>().get_items().row_data(index).unwrap();
+                let prefix=if preset.ends_with("-stopped") {"comparison"} else {"gallery"};
+                assert_eq!(model.id,format!("{prefix}-{index}"));
                 let expected=(if model.is_proxy {"velocity".to_string()} else {format!("mc {}",model.mc_version)})+&if model.loader_version.is_empty(){String::new()}else{format!(" · {}",model.loader_version)};
                 assert_eq!(row.accessible_description().unwrap(),expected);
                 if preset.ends_with("-stopped") {assert_eq!(model.status,"stopped");assert_eq!(child(row,"ServerCard::cpu").accessible_value().unwrap(),"—");assert_eq!(child(row,"ServerCard::memory").accessible_value().unwrap(),"—");}
@@ -109,6 +215,7 @@ fn servers_child_origins_metrics_divider_and_outer_edges_match_reference() {
             }
             eprintln!("{preset} {lang} {theme} {w}x{h}: all20 live cards checked at supported size; header {:?}",header.size());
             assert!(failures.is_empty(),"{} coordinate violations:\n{}",failures.len(),failures.join("\n"));
+            if preset=="servers-reference" {tail_hits(&app,columns);}
         }}}}
         app.hide().unwrap();slint::quit_event_loop().unwrap();
     }).unwrap();

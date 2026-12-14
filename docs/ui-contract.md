@@ -5734,7 +5734,7 @@ Additive UI contract:
 |---|---|
 | `ModsModel.installed-rows` / `installed_rows` | filtered view model; production binds the adapter above, not a duplicate snapshot |
 | `ModsModel.installed-scroll-y` / `installed_scroll_y` | view-only logical offset, two-way with ListView, retained across workspace changes, cleared on controller close |
-| `ServersModel.scroll-y` / `scroll_y` | view-only grid offset, retained across route changes; never persisted |
+| `ServersModel.scroll-y` / `scroll_y` | view-only pixel offset, two-way with the Servers ScrollView; retained across route changes, clamped to the current extent; never persisted |
 | `ConfigSwitch.has-focus`, `ThemedCheckBox.has-focus` | raw logical focus, for virtual-list boundary traversal only |
 | `IconButton.logical-focus` | raw focus; existing guarded `has-focus`/keyboard-ring semantics unchanged |
 | `ThemedCheckBox.focus-from-keyboard()` | enabled-only focus/keyboard admission for a recycled selection control; never toggles its value |
@@ -6302,3 +6302,45 @@ state at activation, subject to the enabled check. It cannot guarantee that
 the status previously read aloud by assistive technology is still current
 when the user activates the button. No Rust callback, model or `@testable` changes.
 Source analysis only; runtime confirmation pending CI.
+
+### CI 9be3923 — exact Servers scroll extent and virtual row window
+
+This supersedes the Servers ListView implementation above, not Installed.
+Both original presets have **20** entries. The long mixed-script name is
+`gallery-18` (19th); `gallery-19` is a separate Velocity card. The helper
+already queried fresh cards after real wheel input. A partial card fails
+this lookup by design; there is no timeout loop in the helper.
+
+Source diagnosis for 940×620: y=92, bottom padding 24, viewport 504,
+10 rows, expected height `9×166+150=1644`, bottom offset −1140. A top
+viewport includes 4 rows at 166px. Slint 1.18.1 `model/repeater.rs`
+(`update_visible_instances`, lines 323–335, 416–426) estimates height
+as `10×166=1660`, so the wheel jump is clamped to −1156. Its distant seek
+chooses row `floor(1156/166)=6` with **zero** in-row remainder. The final
+card then spans `[498,648)` relative to the viewport: just 6px visible.
+Including the short row in the new mean changes the estimate to 162px
+and the reported offset to −972; it does not move the card to the bottom.
+Explicit ListView `content-height` alone disables the forward seek shortcut,
+so a large jump can construct intervening rows. Neither repeated wheel
+corrections in tests nor a trailing spacer fixes both problems.
+
+`ServersScreen::grid` now uses native ScrollView input/clipping and a bounded
+row repeater. `R=ceil(count/columns)`, extent `max(0,166R−16)`, row top
+`166r`, height 150, horizontal pitch `tile-w+16`. No horizontal scroll.
+Only `ceil(visible-height/166)+1` rows at most are built, starting at
+`floor(−content-y/166)`; the native viewport retains the pixel remainder.
+That remainder is less than one pitch, so the extra row covers both partial
+edges for any viewport height, including heights divisible by the pitch.
+The one-element anchor model remounts a window when crossing a row boundary
+instead of retargeting held controls. Re-query handles after a jump or reflow.
+Keyboard navigation requests focus on the actual target; ordinary wheel
+window replacement does not promise to retain focus on an overlapping card.
+No new model fields, callbacks, probes or `@testable` properties.
+
+The parity tests retain both full presets and add a separate 19-item prefix.
+Checks cover single large and row-by-row wheel moves, full labels and indices,
+body/footer pointer IDs at the bottom, and in-place resize without scrolling.
+Expected bottom offsets for either count: −1140 at 940×620, −442 at 1280×820,
+−287 at 1280×975 and −110 at 1536×820. `virtual_lists_ui` also checks 257
+items, construction budgets, sub-row motion, restoration, keyboard and shrink.
+These are source calculations and pending CI tests, not captured frames.

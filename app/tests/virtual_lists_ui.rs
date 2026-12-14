@@ -90,14 +90,32 @@ fn installed_state(model: &ModelRc<InstalledMod>) -> Vec<(String, bool, bool)> {
 }
 fn server_card(a: &AppWindow, index: usize) -> ElementHandle {
     let name = format!("Server-{index:03}-Ж");
-    ElementHandle::find_by_element_id(a, "ServersScreen::card")
+    let card = ElementHandle::find_by_element_id(a, "ServersScreen::card")
         .find(|item| {
             item.query_descendants()
                 .match_id("ServerCard::name")
                 .find_first()
                 .is_some_and(|n| n.accessible_label().as_deref() == Some(name.as_str()))
         })
-        .unwrap_or_else(|| panic!("missing live server card {index}"))
+        .unwrap_or_else(|| panic!("missing live server card {index}"));
+    assert_eq!(card.accessible_item_index(), Some(index));
+    card
+}
+fn last_server(a: &AppWindow, columns: usize) {
+    let grid = e(a, "ServersScreen::grid");
+    let tail = server_card(a, 256);
+    inside(&tail, &grid);
+    let last_top = (256 / columns) as f32 * 166.;
+    assert_eq!(
+        a.global::<ServersModel>().get_scroll_y(),
+        grid.size().height - last_top - 150.
+    );
+    assert_eq!(
+        tail.absolute_position().y + 150.,
+        grid.absolute_position().y + grid.size().height
+    );
+    let x = grid.absolute_position().x + (256 % columns) as f32 * (tail.size().width + 16.);
+    assert!((tail.absolute_position().x - x).abs() < 0.1);
 }
 fn installed(a: &AppWindow) {
     let m = a.global::<ModsModel>();
@@ -600,16 +618,34 @@ fn servers(a: &AppWindow) {
     a.global::<ServersModel>().set_items(model.clone());
     let grid = e(a, "ServersScreen::grid");
     let initial = metrics(a, "ServersScreen::grid-metrics");
+    let columns = initial[1] as usize;
     let cap = ((initial[3] / 150.).ceil() + 3.) * initial[1] * 2.;
     assert!(
         initial[0] > 0. && initial[0] <= cap && cap < 100.,
         "{initial:?}"
+    );
+    grid.scroll(0., -37.);
+    assert_eq!(a.global::<ServersModel>().get_scroll_y(), -37.);
+    assert_eq!(
+        metrics(a, "ServersScreen::grid-metrics")[0],
+        initial[0],
+        "a sub-row wheel step must not rebuild the whole window"
+    );
+    assert_eq!(
+        server_card(a, columns).absolute_position().y,
+        grid.absolute_position().y + 166. - 37.
     );
     for delta in [-100000., 100000.].into_iter().cycle().take(40) {
         let before = metrics(a, "ServersScreen::grid-metrics")[0];
         grid.scroll(0., delta);
         let after = metrics(a, "ServersScreen::grid-metrics");
         assert!(after[0] - before <= cap, "{before} -> {after:?}");
+        if delta < 0. {
+            last_server(a, columns);
+        } else {
+            assert_eq!(a.global::<ServersModel>().get_scroll_y(), 0.);
+            inside(&server_card(a, 0), &grid);
+        }
     }
     grid.scroll(0., 100000.);
     let mut seen = BTreeSet::new();
@@ -624,6 +660,7 @@ fn servers(a: &AppWindow) {
             .map(|r| r.name.to_string())
             .collect::<BTreeSet<_>>()
     );
+    last_server(a, columns);
     let offset = a.global::<ServersModel>().get_scroll_y();
     let mut last = model.row_data(256).unwrap();
     last.status = "starting".into();
@@ -635,10 +672,13 @@ fn servers(a: &AppWindow) {
     a.global::<Nav>().set_current_screen("servers".into());
     e(a, "ServersScreen::card");
     assert!((offset - a.global::<ServersModel>().get_scroll_y()).abs() < 0.1);
+    last_server(a, columns);
     let opened = Rc::new(RefCell::new(Vec::new()));
     let recorded = opened.clone();
     a.global::<ServersModel>()
         .on_open_server(move |id| recorded.borrow_mut().push(id.to_string()));
+    click(a, &child(&server_card(a, 256), "ServerCard::area"));
+    assert_eq!(*opened.borrow(), ["server-256"]);
     e(a, "ServersScreen::grid").scroll(0., 100000.);
     click(a, &e(a, "ServerCard::area"));
     key(a, Key::End);
@@ -667,7 +707,7 @@ fn servers(a: &AppWindow) {
         key(a, Key::End);
         key(a, Key::Return);
         assert_eq!(opened.borrow().last().unwrap(), "server-256");
-        inside(&server_card(a, 256), &e(a, "ServersScreen::grid"));
+        last_server(a, columns);
         key(a, Key::UpArrow);
         key(a, Key::Return);
         assert_eq!(
@@ -692,11 +732,13 @@ fn servers(a: &AppWindow) {
     a.window().set_size(original);
     click(a, &e(a, "ServerCard::area"));
     key(a, Key::End);
-    // Nonempty→empty destroys the conditional ListView. Its local request
+    // Nonempty→empty destroys the conditional viewport. Its local request
     // state must retire with it, without retaining stale delegate handles.
     let snapshot = model.iter().collect::<Vec<_>>();
     a.global::<ServersModel>()
         .set_items(ModelRc::new(VecModel::from(vec![snapshot[0].clone()])));
+    // Deliver ScrollView's content-height change, without any input or offset setter.
+    slint::platform::update_timers_and_animations();
     inside(&server_card(a, 0), &e(a, "ServersScreen::grid"));
     assert!(a.global::<ServersModel>().get_scroll_y().abs() < 0.1);
     a.global::<ServersModel>().set_items(ModelRc::default());
