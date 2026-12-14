@@ -117,7 +117,7 @@ fn last_server(a: &AppWindow, columns: usize) {
     let x = grid.absolute_position().x + (256 % columns) as f32 * (tail.size().width + 16.);
     assert!((tail.absolute_position().x - x).abs() < 0.1);
 }
-fn installed(a: &AppWindow) {
+fn installed(a: &AppWindow, expected_update: &str) {
     let m = a.global::<ModsModel>();
     m.set_ready(true);
     m.set_installed_snapshot(true);
@@ -143,6 +143,12 @@ fn installed(a: &AppWindow) {
     assert!(
         initial[0] > 0. && initial[0] <= cap && cap < 100.,
         "{initial:?}"
+    );
+    assert_eq!(
+        child(&installed_row(a, 0), "InstalledModRow::update")
+            .accessible_label()
+            .as_deref(),
+        Some(expected_update)
     );
     // Large forward/back jumps may only construct a viewport-sized batch,
     // not 257 heavyweight delegates. Count init calls, not just visible search.
@@ -218,12 +224,8 @@ fn installed(a: &AppWindow) {
     let calls = Rc::new(RefCell::new(Vec::new()));
     let recorded = calls.clone();
     m.on_toggle(move |name, value| recorded.borrow_mut().push((name.to_string(), value)));
-    let update = ElementHandle::find_by_element_id(a, "InstalledModRow::update")
-        .find(|item| {
-            item.accessible_label()
-                .is_some_and(|v| v.contains("fixture-000"))
-        })
-        .unwrap();
+    let update = child(&installed_row(a, 0), "InstalledModRow::update");
+    assert_eq!(update.accessible_label().as_deref(), Some(expected_update));
     click(a, &update);
     key(a, Key::Tab); // first Delete
     key(a, Key::Tab); // next row's Toggle
@@ -603,7 +605,7 @@ fn filtered_pointer_targets(a: &AppWindow) {
     );
     assert_eq!(installed_state(&source), before, "no optimistic write");
 }
-fn servers(a: &AppWindow) {
+fn servers(a: &AppWindow, expected_open: &str) {
     a.global::<Nav>().set_current_screen("servers".into());
     let model = ModelRc::new(VecModel::from(
         (0..257)
@@ -623,6 +625,10 @@ fn servers(a: &AppWindow) {
     assert!(
         initial[0] > 0. && initial[0] <= cap && cap < 100.,
         "{initial:?}"
+    );
+    assert_eq!(
+        server_card(a, 0).accessible_label().as_deref(),
+        Some(expected_open)
     );
     grid.scroll(0., -37.);
     assert_eq!(a.global::<ServersModel>().get_scroll_y(), -37.);
@@ -758,16 +764,24 @@ fn servers(a: &AppWindow) {
 #[test]
 fn large_lists_bound_delegate_work_and_preserve_order_filter_focus_and_scroll() {
     i_slint_backend_testing::init_integration_test_with_mock_time();
-    for language in ["en", "ru"] {
-        slint::select_bundled_translation(language).unwrap();
+    for (language, update, open) in [
+        ("en", "Update fixture-000-Ж.jar", "Open server Server-000-Ж"),
+        (
+            "ru",
+            "Обновить fixture-000-Ж.jar",
+            "Открыть сервер Server-000-Ж",
+        ),
+    ] {
         for (width, height) in [(940., 620.), (1280., 820.)] {
             let app = AppWindow::new().unwrap();
+            // The generated constructor registers the bundle, not backend init.
+            slint::select_bundled_translation(language).unwrap();
             app.window()
                 .set_size(slint::LogicalSize::new(width, height));
             app.show().unwrap();
-            installed(&app);
+            installed(&app, update);
             controlled_recycle(&app);
-            servers(&app);
+            servers(&app, open);
             app.hide().unwrap();
         }
     }
