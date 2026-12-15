@@ -350,7 +350,7 @@ export component ModsTab inherits Rectangle {
                         // quadratic ease-out keeps every frame in this file: a new
                         // detent or an instant write re-anchors `glide-from` at the
                         // CURRENT pixel, so nothing old can survive an interruption.
-                        // Elapsed time comes from the documented `animation-tick()`
+                        // Elapsed time comes from the Slint language builtin `animation-tick()`
                         // builtin, not from counting timer fires: a stalled
                         // scheduler yields one larger step, never a longer glide.
                         private property <float> glide-span: 180.;
@@ -360,7 +360,7 @@ export component ModsTab inherits Rectangle {
                         private property <float> glide-from;
                         private property <float> glide-to;
                         private property <bool> glide-running;
-                        Timer { interval: 16ms; running: self.glide-running; triggered => { self.advance-glide(); } }
+                        Timer { interval: 16ms; running: installed-list.glide-running; triggered => { installed-list.advance-glide(); } }
                         pure function bottom-limit() -> length { return min(0px,max(0px,self.visible-height) - self.count * self.pitch); }
                         pure function eased(ms: float) -> float { let t = min(1.,ms / self.glide-span); return 1. - (1. - t) * (1. - t); }
                         function stop-glide() {
