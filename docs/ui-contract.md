@@ -5709,9 +5709,9 @@ is not virtualization. Filtering/reconciliation also visits the full Rust model,
 but those callbacks are not driven by wheel events. Existing catalog paging and
 Files thumbnail-range admission are separate and are not rewritten here.
 
-Installed now uses the pinned standard ListView's native repeater virtualization
-at48px pitch, not a hand-written for-every-row visibility predicate. The main
-Servers ListView virtualizes grid ROWS: each row contains only2/3/4 current
+Installed now uses a bounded window of projection indices in a native ScrollView
+at 48px pitch, not a hand-written for-every-row visibility predicate. The main
+Servers ScrollView virtualizes grid ROWS: each row contains only2/3/4 current
 columns, with the same150px cards,166px pitch,16px gaps and old breakpoints.
 Only the final grid row drops its trailing16px, preserving the original extent.
 This is intended to bound expensive delegate creation/layout to the viewport.
@@ -5733,7 +5733,8 @@ Additive UI contract:
 | Property/API | Meaning |
 |---|---|
 | `ModsModel.installed-rows` / `installed_rows` | filtered view model; production binds the adapter above, not a duplicate snapshot |
-| `ModsModel.installed-scroll-y` / `installed_scroll_y` | view-only logical offset, two-way with ListView, retained across workspace changes, cleared on controller close |
+| `ModsModel.installed-scroll-y` / `installed_scroll_y` | view-only logical pixel offset; the mounted ScrollView publishes samples and consumes external changes (not a shared animation binding). Retain the in-row remainder across workspace changes, clamp to the current extent, clear on controller close |
+| `ModsModel.installed-range(int,int) -> [int]` / `on_installed_range` | view-only half-open `[first,end)` projection indices, not file identities. `mods_presentation::bind_installed_viewport` wires one notifying `VecModel<i32>` per window before mount. Unconnected Slint default `[-1]` selects a single bounded layout for legacy hosts |
 | `ServersModel.scroll-y` / `scroll_y` | view-only pixel offset, two-way with the Servers ScrollView; retained across route changes, clamped to the current extent; never persisted |
 | `ConfigSwitch.has-focus`, `ThemedCheckBox.has-focus` | raw logical focus, for virtual-list boundary traversal only |
 | `IconButton.logical-focus` | raw focus; existing guarded `has-focus`/keyboard-ring semantics unchanged |
@@ -6344,3 +6345,103 @@ Expected bottom offsets for either count: −1140 at 940×620, −442 at 1280×8
 −287 at 1280×975 and −110 at 1536×820. `virtual_lists_ui` also checks 257
 items, construction budgets, sub-row motion, restoration, keyboard and shrink.
 These are source calculations and pending CI tests, not captured frames.
+
+### CI d60f409 — Installed pixel restoration
+
+Run 49263273310 failed the offset comparison after Installed → Search →
+Installed, not the preceding status-update check. `ModsController::select_page`
+invalidates focus but does not reset the offset. The conditional workspace
+destroys the native repeater, not the source or its `FilterModel`. Unlike the
+preceding 48px wheel steps, the first layout of the new repeater must seek
+from scratch.
+
+In pinned `i-slint-core` 1.18.1 `model/repeater.rs:323–334,425–440`, a distant
+seek takes `floor(-y / pitch)` and **zero** local displacement. The resulting
+row-aligned offset is written back through `content-y`. At 257 × 48px and
+viewport heights 323/523px the calculated bottom offsets are −12013/−11813,
+but the first seek would give −12000/−11808. These are source predictions,
+not values logged by that CI run.
+
+This supersedes the earlier Installed ListView implementation. The native
+ScrollView owns scrolling and clipping, **not** row measurement. For filtered
+count N, viewport H and offset y, extent is `48N`, lower bound `min(0,H−48N)`,
+and the live range is `[floor(−y/48), min(N, ceil((H−y)/48)))`. Each slot is
+positioned at `48i`. The bound uses N directly even in `init`; there is no
+intermediate zero content measurement or dependency on delegate layout.
+Overlapping indices keep their delegates; disjoint ranges reset the index
+model. Row bindings read the live filtered projection. Update, Delete and
+Select capture their filename, reject a mismatch immediately, and remount
+on a name change; the switch retains its separate identity/receipt guards.
+Neither filenames nor action state are cached in the index model. No new persisted fields,
+probes or `@testable` properties.
+
+Wheel input is owned by the viewport, not by the Flickable. Slint 1.18.1
+delivers every wheel phase to the first `TouchArea` under the cursor
+(`i-slint-core` `items/input_items.rs:185–207`); returning `accept` from
+`scroll-event` stops the dispatch, so `Flickable` never runs its
+mouse-wheel branch. Because it never sees the stream, no physics binding
+and no private `FlickableDataInner::running_animation` accumulator is ever
+created — that accumulator is what made a seek unresumable, since no
+public API clears it.
+
+The overlay is the first child of the content; the repeated rows come after
+it, so a press on a toggle/update/delete still hits that row's own control
+and a wheel over it scrolls the list instead of activating it. `shift` is
+rejected: there is no horizontal axis in this viewport and the event used to
+be a no-op, so nothing silently changes. The vertical scrollbar is a separate
+`ScrollBar`: its own `TouchArea.moved` writes `value` (two-way with the
+Flickable's `content-y`) and calls `scrolled`; its `scroll-event` also writes
+`value`. Neither goes through this viewport's glide, so a scrollbar step stays
+instant, and `scrolled` samples and retires focus. The Flickable's pan is
+disabled and its wheel branch is unreachable; `scrolled` here is driven by the
+scrollbar, not by native flicking.
+
+Scrolling is a wheel glide fully owned by this file: a 16ms `Timer` polls while
+the glide is running, but the frame position comes from the Slint language builtin
+`animation-tick()` (`BuiltinFunction::AnimationTick` in
+`lookup.rs`, generated as `sp::animation_tick()` in `generator/rust.rs`, type
+`Duration`; the standard widgets use it too). Elapsed milliseconds are
+`animation-tick()/1ms - glide-start-ms`, capped at 180ms, with a quadratic
+ease-out (`1-(1-t)^2`, `t=min(1,ms/180)`). A scheduler stall therefore produces
+one correctly placed larger frame, **not** a stretched 180ms. The first frame
+is applied while the wheel event is dispatched and the clock is anchored one
+step back so later frames use the real animation clock. Wheel deltas follow
+native semantics: `content-y + event.delta-y` (`items/flickable.rs` uses
+`current_pos + delta`), so a negative delta scrolls down. `glide-from` is
+re-anchored at the CURRENT pixel on every detent, on any instant write, on a
+scrollbar event and on a projection/viewport change. `position(.., true)`
+always stops a glide in flight and wins. No animation binding is used, so
+there is no hidden outgoing velocity to carry and no property whose animation
+an instant write cannot override.
+
+The offset is never linked two-way: the mounted ScrollView publishes each
+clamped sample after recording `published-y`, so an echo of its own write is
+not a new seek. External changes are applied on change delivery; writing the
+same value is not a cancellation signal. On remount the viewport starts from
+the last published sample.
+
+`virtual_lists_ui` keeps the two wheel input paths separate but identical on
+the scroll side. It sends the pinned internal `BackendMouseEvent::Wheel`
+with `Moved` (no `Started`) and advances mock time, plus the
+`ElementHandle::scroll` `Cancelled` path. Per detent `glide_to` checks every
+frame against its clock-derived eased position (virtual 16ms for the first,
+then 16ms real steps to 180ms), monotone deceleration, an exact final pixel,
+and a constructor budget bounded by the rows the gesture actually passes
+over. A separate clock test sends one delayed 64ms tick and requires the
+80ms eased position (a stretching implementation would land at 32ms), then
+two detents in the same event turn and requires their exact combined eased
+pixel, plus a positive delta moving up and a negative one moving down.
+The rest checks a distant clamped jump, far-end clamps, remount mid-gesture
+and at rest, an external seek in the middle of the 180ms window followed by
+a detent that equals exactly the new delta, a second seek during the same
+detent, `Home` cancelling a live glide with no orphan motion, resize clamps,
+projection shrink/grow with no stale direction, a wheel positioned over the
+toggle/update/delete (which must scroll and must not activate or change the
+control) in both phases, a physical click on a row control after a glide,
+exact live row geometry, 257-row order, the original incremental
+bottom/status/remount sequence, and pointer grabs across external seeks with
+a zero-time change-delivery turn before checking each physical target. The
+257-row traversal settles each detent with one late clock turn (frame coverage
+lives in `wheel_installed`), keeping the reachability budget without paying
+~12 backend turns per row. Remount uses no corrective input, focus or offset
+setter. EN/RU, 940×620 and 1280×820; runtime verification pending CI.

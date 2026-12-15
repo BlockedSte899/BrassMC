@@ -3,8 +3,8 @@
 //! non-hidden fixed-height rows, so hidden runs cannot defeat virtualization.
 use crate::InstalledMod;
 use crate::{AppWindow, ModsModel, Nav, ServerView};
-use slint::{ComponentHandle, Model};
-use slint::{FilterModel, ModelRc};
+use slint::{ComponentHandle, FilterModel, Model, ModelRc, VecModel};
+use std::rc::Rc;
 
 /// UI-only scope stamp, not authority to mutate a file. A rename handoff must
 /// additionally be backed by a successful no-clobber operation/readback.
@@ -185,10 +185,73 @@ fn visible(row: &InstalledMod) -> bool {
     !row.hidden
 }
 
+/// The viewport owns only indices into `installed_rows`, never copies of JARs.
+/// Keep overlapping delegates (notably the focused one on resize). Remove
+/// departed indices rather than retargeting their pressed controls.
+pub fn bind_installed_viewport(app: &AppWindow) {
+    let indices = Rc::new(VecModel::<i32>::default());
+    app.global::<ModsModel>()
+        .on_installed_range(move |first, end| {
+            update_range(&indices, first, end);
+            indices.clone().into()
+        });
+}
+
+fn update_range(indices: &VecModel<i32>, first: i32, end: i32) {
+    if first < 0 || end <= first {
+        if indices.row_count() != 0 {
+            indices.set_vec(Vec::new());
+        }
+        return;
+    }
+    let Some(start) = indices.row_data(0) else {
+        indices.extend(first..end);
+        return;
+    };
+    let stop = start + indices.row_count() as i32;
+    if first >= stop || end <= start {
+        indices.set_vec((first..end).collect::<Vec<_>>());
+        return;
+    }
+    for _ in end..stop {
+        indices.remove(indices.row_count() - 1);
+    }
+    for _ in start..first {
+        indices.remove(0);
+    }
+    for i in (first..start).rev() {
+        indices.insert(0, i);
+    }
+    if end > stop {
+        indices.extend(stop..end);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::{Model, VecModel};
+
+    #[test]
+    fn viewport_indices_cover_only_the_requested_half_open_range() {
+        let indices = VecModel::default();
+        for (first, end) in [
+            (0, 7),
+            (0, 11),
+            (1, 12),
+            (3, 9),
+            (1, 11),
+            (1, 11),
+            (250, 257),
+            (246, 257),
+            (0, 1),
+            (0, 0),
+            (113, 121),
+            (0, 7),
+        ] {
+            update_range(&indices, first, end);
+            assert!(indices.iter().eq(first..end));
+        }
+    }
 
     #[test]
     fn projection_preserves_order_and_observes_filter_status_selection_and_removal() {

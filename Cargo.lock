@@ -3178,6 +3178,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "i-slint-backend-testing",
+ "i-slint-core",
  "image",
  "java-properties",
  "ksni 0.2.2",

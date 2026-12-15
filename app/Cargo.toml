@@ -69,3 +69,5 @@ winreg = "0.52"
 # Must be pinned exactly to the slint version in use (this crate does not
 # follow semver): "=1.18.1" is the version the `slint` dependency resolves to.
 i-slint-backend-testing = "=1.18.1"
+# Only the pinned internal event can express winit's wheel phase.
+i-slint-core = { version = "=1.18.1", default-features = false }

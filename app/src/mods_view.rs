@@ -2939,6 +2939,7 @@ pub(crate) fn connect(
     deps: ModsDependencies,
 ) -> (ModsController, slint::Timer) {
     let c = ModsController::new(app.as_weak(), core, deps);
+    crate::mods_presentation::bind_installed_viewport(app);
     let m = app.global::<ModsModel>();
     macro_rules! noarg {
         ($bind:ident,$method:ident) => {{

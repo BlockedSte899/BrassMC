@@ -39,6 +39,10 @@ export global ModsModel {
     // filtered view in production; unfiltered synthetic hosts retain fallback.
     in-out property <[InstalledMod]> installed-rows: self.installed;
     in-out property <length> installed-scroll-y;
+    // Return a stable, notifying window of projection indices, not JARs.
+    callback installed-range(int, int) -> [int];
+    // Without a controller, use one bounded layout for the legacy model.
+    installed-range(first,end) => { return [-1]; }
     // Ephemeral, controller-verified keyboard continuation; never file identity.
     in-out property <string> focus-scope;
     in-out property <int> focus-workspace-revision;

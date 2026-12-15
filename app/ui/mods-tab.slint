@@ -1,4 +1,4 @@
-import { ScrollView, ListView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { ActionButton, TestProbe, ServerView, Nav } from "widgets.slint";
 import { ButtonInput } from "button-input.slint";
@@ -40,6 +40,12 @@ component InstalledModRow inherits Rectangle {
     };
     private property <bool> delete-focused;
     private property <bool> select-focused;
+    // Filtering can put another JAR at a retained projection index. Keep
+    // non-switch controls keyed by name so a grab cannot follow that change.
+    // ConfigSwitch has its own identity/receipt and focus handoff protocol.
+    private property <string> action-name: root.entry.name;
+    private property <[string]> action-owners;
+    changed action-name => { root.action-owners = [root.action-name]; }
     callback navigate(int,bool);
     callback focus-complete();
     callback constructed();
@@ -62,7 +68,7 @@ component InstalledModRow inherits Rectangle {
         }
     }
     changed focus-ticket => { root.receive-focus(); }
-    init => { root.constructed(); root.receive-focus(); }
+    init => { root.action-owners = [root.action-name]; root.constructed(); root.receive-focus(); }
     height: 48px; vertical-stretch: 0; border-radius: 6px; background: root.entry.selected && ModsModel.selecting ? Theme.accent.mix(Theme.surface2,0.14) : Theme.surface1;
     row-keys := FocusScope {
       x: 0px; y: 0px; width: 100%; height: 100%;
@@ -102,34 +108,38 @@ component InstalledModRow inherits Rectangle {
         name := Text { text: root.entry.display-name == "" ? root.entry.name : root.entry.display-name; accessible-label: root.entry.name; color: root.entry.enabled ? Theme.fg : Theme.fg-dim; overflow: elide; min-width: 0px; horizontal-stretch: 1; vertical-alignment: center;
             Tooltip { IconHint { text: root.entry.name; } }
         }
+        for owner in root.action-owners : HorizontalLayout { spacing: 8px; horizontal-stretch: 0;
         if ModsModel.selecting : select := ThemedCheckBox {
             private property <int> requested-ticket: root.focus-ticket;
             function receive-focus() {
-                if root.accepts-focus() && ModsModel.selecting {
+                if owner == root.entry.name && root.accepts-focus() && ModsModel.selecting {
                     self.focus-from-keyboard();
                     root.focus-complete();
                 }
             }
-            init => { root.select-focused = self.has-focus; self.receive-focus(); }
+            // A freshly materialized End target can take focus during init,
+            // before the changed handler starts observing has-focus.
+            init => { self.receive-focus(); root.select-focused = self.has-focus; }
             changed requested-ticket => { self.receive-focus(); }
             changed has-focus => { root.select-focused = self.has-focus; }
-            text: @tr("Select {0}",root.entry.name); compact: true; checked: root.entry.selected; enabled: root.enabled;
-            toggled => { ModsModel.select-row(root.entry.name); }
+            text: @tr("Select {0}",root.entry.name); compact: true; checked: root.entry.selected; enabled: root.enabled && owner == root.entry.name;
+            toggled => { if owner == root.entry.name { ModsModel.select-row(owner); } }
         }
-        if !ModsModel.selecting : update := FileAction { label: @tr("Update {0}",root.entry.name); icon: Icons.refresh; icon-only: true; control-height: 34px; enabled: root.enabled; clicked => { ModsModel.update(root.entry.name); } }
+        if !ModsModel.selecting : update := FileAction { label: @tr("Update {0}",root.entry.name); icon: Icons.refresh; icon-only: true; control-height: 34px; enabled: root.enabled && owner == root.entry.name; clicked => { if owner == root.entry.name { ModsModel.update(owner); } } }
         if !ModsModel.selecting : delete := FileAction {
             private property <int> requested-ticket: root.focus-ticket;
             function receive-focus() {
-                if root.accepts-focus() && !ModsModel.selecting && root.focus-last {
+                if owner == root.entry.name && root.accepts-focus() && !ModsModel.selecting && root.focus-last {
                     self.focus();
                     root.focus-complete();
                 }
             }
             init => { root.delete-focused = false; self.receive-focus(); }
             changed requested-ticket => { self.receive-focus(); }
-            label: @tr("Delete {0}",root.entry.name); icon: Icons.trash; icon-only: true; control-height: 34px; danger: true; enabled: root.enabled;
+            label: @tr("Delete {0}",root.entry.name); icon: Icons.trash; icon-only: true; control-height: 34px; danger: true; enabled: root.enabled && owner == root.entry.name;
             focus-state-changed(focused) => { root.delete-focused = focused; }
-            clicked => { ModsModel.request-delete(root.entry.name); }
+            clicked => { if owner == root.entry.name { ModsModel.request-delete(owner); } }
+        }
         }
     }
     }
@@ -317,7 +327,95 @@ export component ModsTab inherits Rectangle {
                     if ModsModel.installed-snapshot && ModsModel.ready && ModsModel.installed.length == 0 : Text { text: ModsModel.is-plugins ? @tr("No plugins installed yet.") : @tr("No mods installed yet."); color: Theme.fg-dim; height: 40px; vertical-alignment: center; }
                     if ModsModel.installed-query != "" && ModsModel.installed.length > 0 && ModsModel.visible-count == 0 : no-installed-matches := Text { text: @tr("No installed files match your search."); color: Theme.fg-dim; height: 40px; vertical-alignment: center; }
                     }
-                    installed-list := ListView {
+                    installed-list := ScrollView {
+                        private property <length> pitch: 48px;
+                        private property <int> count: ModsModel.installed-rows.length;
+                        // Never derive scroll bounds from delegates or an as-yet
+                        // unmeasured ListView. The projection has fixed pitch.
+                        content-height: self.count * self.pitch;
+                        accessible-role: list;
+                        accessible-orientation: Orientation.vertical;
+                        accessible-item-count: self.count;
+                        private property <length> saved-y: ModsModel.installed-scroll-y;
+                        private property <length> published-y;
+                        // Force publication even on an empty remount: the shared
+                        // indices can still describe the previous workspace.
+                        private property <int> first: -1;
+                        private property <int> end;
+                        private property <[int]> indices;
+                        // Own wheel glide. The native Flickable would run a private
+                        // physics simulation (`FlickableDataInner::running_animation`)
+                        // that no seek can clear, which left a previous gesture's
+                        // remainder in the next wheel event. This timer-driven
+                        // quadratic ease-out keeps every frame in this file: a new
+                        // detent or an instant write re-anchors `glide-from` at the
+                        // CURRENT pixel, so nothing old can survive an interruption.
+                        // Elapsed time comes from the documented `animation-tick()`
+                        // builtin, not from counting timer fires: a stalled
+                        // scheduler yields one larger step, never a longer glide.
+                        private property <float> glide-span: 180.;
+                        private property <float> glide-step: 16.;
+                        private property <float> glide-start-ms;
+                        private property <float> glide-elapsed-ms: 180.;
+                        private property <float> glide-from;
+                        private property <float> glide-to;
+                        private property <bool> glide-running;
+                        Timer { interval: 16ms; running: self.glide-running; triggered => { self.advance-glide(); } }
+                        pure function bottom-limit() -> length { return min(0px,max(0px,self.visible-height) - self.count * self.pitch); }
+                        pure function eased(ms: float) -> float { let t = min(1.,ms / self.glide-span); return 1. - (1. - t) * (1. - t); }
+                        function stop-glide() {
+                            self.glide-running = false; self.glide-elapsed-ms = self.glide-span;
+                            self.glide-from = self.content-y / 1px; self.glide-to = self.glide-from;
+                        }
+                        function advance-glide() {
+                            self.glide-elapsed-ms = min(self.glide-span,animation-tick() / 1ms - self.glide-start-ms);
+                            self.position((self.glide-from + (self.glide-to - self.glide-from) * self.eased(self.glide-elapsed-ms)) * 1px,self.glide-elapsed-ms >= self.glide-span);
+                            self.glide-running = self.glide-elapsed-ms < self.glide-span;
+                        }
+                        function start-glide(target: length) {
+                            let y = clamp(target,self.bottom-limit(),0px);
+                            self.glide-from = self.content-y / 1px;
+                            self.glide-to = y / 1px;
+                            // Apply the first frame while the event is dispatched.
+                            // Anchor the clock one step back so every later frame
+                            // is placed by the real animation clock.
+                            self.glide-start-ms = animation-tick() / 1ms - self.glide-step;
+                            if self.glide-from != self.glide-to { self.advance-glide(); } else { self.stop-glide(); }
+                        }
+                        function position(target: length, seek: bool) {
+                            let viewport = max(0px,self.visible-height);
+                            let y = clamp(target,self.bottom-limit(),0px);
+                            if seek || self.content-y != y { self.content-y = y; }
+                            // An instant write always wins over a glide in flight.
+                            if seek { self.stop-glide(); }
+                            // Record the echo before publishing, so the model
+                            // writeback is not mistaken for an external seek.
+                            self.published-y = y;
+                            if self.saved-y != y { ModsModel.installed-scroll-y = y; }
+                            let first = floor(-y / self.pitch);
+                            let end = min(self.count,ceil((viewport - y) / self.pitch));
+                            if self.first != first || self.end != end {
+                                self.first = first;
+                                self.end = end;
+                                self.indices = ModsModel.installed-range(self.first,self.end);
+                            }
+                        }
+                        function sync-viewport() {
+                            if self.saved-y != self.published-y {
+                                self.position(self.saved-y,true);
+                            } else {
+                                self.position(self.content-y,false);
+                            }
+                        }
+                        init => { self.position(self.saved-y,true); }
+                        changed saved-y => { self.sync-viewport(); }
+                        changed content-y => { self.sync-viewport(); }
+                        changed visible-height => { self.sync-viewport(); }
+                        changed count => {
+                            // A new projection must not inherit an in-flight
+                            // delta, even if its current pixel is still legal.
+                            self.position(self.saved-y,true);
+                        }
                         private property <int> restore-ticket: ModsModel.toggle-focus-ticket;
                         changed restore-ticket => {
                             let index = ModsModel.toggle-focus-index;
@@ -342,8 +440,20 @@ export component ModsTab inherits Rectangle {
                             // One attempt only; remounting a workspace cannot replay it.
                             ModsModel.toggle-focus-name = "";
                         }
-                        scrolled => { self.focus-index = -1; ModsModel.focused-toggle-name = ""; }
-                        // The Installed branch owns both the viewport and its
+                        // The vertical scrollbar writes its own value (two-way with content-y) and
+                        // emits `scrolled`; it never reaches the Flickable's pan branch.
+                        // Mouse-drag panning is disabled in this ScrollView and the wheel
+                        // is consumed above, so the native physics path is unreachable.
+                        scrolled => {
+                            self.sync-viewport();
+                            self.retire-scroll-focus();
+                            self.stop-glide();
+                        }
+                        function retire-scroll-focus() {
+                            self.focus-index = -1;
+                            ModsModel.focused-toggle-name = "";
+                        }
+                                                // The Installed branch owns both the viewport and its
                         // pending focus request, never an outer conditional ID.
                         private property <int> focus-index: -1;
                         private property <int> focus-ticket;
@@ -368,40 +478,67 @@ export component ModsTab inherits Rectangle {
                                     size-bytes: ModsModel.installed-rows[index].size-bytes,
                                     modified: ModsModel.installed-rows[index].modified,
                                 };
-                                let top = index * 48px;
-                                if top + self.content-y < 0px { self.content-y = -top; }
-                                else if top + 48px + self.content-y > self.visible-height { self.content-y = self.visible-height - top - 48px; }
+                                let top = index * self.pitch;
+                                self.position(clamp(self.content-y,-top,self.visible-height - top - self.pitch),true);
                                 self.focus-ticket += 1;
                             }
                         }
                         vertical-stretch: 1; content-width: self.visible-width;
                         horizontal-scrollbar-policy: always-off;
-                        accessible-item-count: ModsModel.installed-rows.length;
-                        content-y <=> ModsModel.installed-scroll-y;
-                        // Slint 1.18.1 lowers `visible` on a repeated root to a
-                        // zero-height Clip. ListView would advance by 0 for
-                        // every row, stacking their hitboxes. Keep the measured
-                        // slot unconditional; only legacy unfiltered hosts need
-                        // the inner visibility guard and zero-height slots.
-                        for jar[index] in ModsModel.installed-rows : Rectangle {
+                        // Wheel input owned here, not by the Flickable. Slint 1.18.1 dispatches
+// every wheel phase to TouchArea before the Flickable
+// (`i-slint-core` items/input_items.rs:185-207): winit's standalone Moved and
+// the testing backend's PointerScrolled/Cancelled therefore take the SAME
+// path. The Flickable never sees the stream, so no physics binding and no
+// private `running_animation` accumulator is ever created. Rows reject
+// scroll-event, so a wheel over a toggle/update/delete still scrolls and a
+// press still activates that row's own control.
+                        wheel-input := TouchArea {
+                            x: 0px; y: 0px; width: installed-list.visible-width; height: installed-list.count * installed-list.pitch;
+                            scroll-event(event) => {
+                                // No horizontal axis exists in this viewport; shift+wheel used to
+                                // be a no-op, so keep rejecting instead of inventing one.
+                                if event.modifiers.shift { return reject; }
+                                installed-list.retire-scroll-focus();
+                                installed-list.start-glide(installed-list.content-y + event.delta-y);
+                                return accept;
+                            }
+                        }
+                        // The Rust range retains overlapping slots on scroll and
+                        // resize. An unwired host has one bounded vertical group
+                        // instead, including the legacy zero-height hidden slots.
+                        for slot in installed-list.indices : VerticalLayout {
+                            x: 0px; y: (slot < 0 ? installed-list.first : slot) * installed-list.pitch;
                             width: installed-list.visible-width - 14px;
-                            height: jar.hidden ? 0px : 48px;
-                            installed-row := InstalledModRow {
-                                x: 0px; y: 0px; width: parent.width; height: parent.height;
-                                visible: !jar.hidden;
-                                entry: jar; enabled: root.available && !jar.hidden;
-                                accessible-role: list-item; accessible-label: jar.name;
-                                accessible-item-index: index; accessible-item-count: ModsModel.installed-rows.length;
-                                row-index: index; row-count: ModsModel.installed-rows.length;
-                                page-rows: max(1,floor(installed-list.visible-height / 48px) - 1);
-                                focus-index: installed-list.focus-index; focus-ticket: installed-list.focus-ticket; focus-last: installed-list.focus-last;
-                                focus-name: installed-list.focus-name; focus-context: installed-list.focus-context;
-                                focus-scope: installed-list.focus-scope;
-                                focus-owner: installed-list.focus-owner; focus-pointer: installed-list.focus-pointer;
-                                focus-observer: installed-list.focus-observer; filter-focused: installed-query.has-focus;
-                                navigate(index,last) => { installed-list.focus-row(index,last); }
-                                focus-complete => { installed-list.focus-index = -1; }
-                                constructed => { root.row-creations += 1; }
+                            height: (slot < 0 ? max(0,installed-list.end - installed-list.first) : 1) * installed-list.pitch;
+                            spacing: 0px; alignment: start;
+                            for local in (slot < 0 ? max(0,installed-list.end - installed-list.first) : 1) : cell := Rectangle {
+                                private property <int> idx: slot < 0 ? installed-list.first + local : slot;
+                                private property <bool> valid: self.idx >= 0 && self.idx < installed-list.count;
+                                private property <InstalledMod> empty-entry;
+                                private property <InstalledMod> jar: self.valid ? ModsModel.installed-rows[self.idx] : self.empty-entry;
+                                height: self.valid && !self.jar.hidden ? installed-list.pitch : 0px;
+                                installed-row := InstalledModRow {
+                                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                    visible: cell.valid && !cell.jar.hidden;
+                                    entry: cell.jar;
+                                    // No activation of stale geometry between a
+                                    // Rust seek and delivery of changed saved-y.
+                                    enabled: root.available && cell.valid && !cell.jar.hidden
+                                        && installed-list.saved-y == installed-list.published-y;
+                                    accessible-role: list-item; accessible-label: cell.jar.name;
+                                    accessible-item-index: cell.idx; accessible-item-count: installed-list.count;
+                                    row-index: cell.idx; row-count: installed-list.count;
+                                    page-rows: max(1,floor(installed-list.visible-height / installed-list.pitch) - 1);
+                                    focus-index: installed-list.focus-index; focus-ticket: installed-list.focus-ticket; focus-last: installed-list.focus-last;
+                                    focus-name: installed-list.focus-name; focus-context: installed-list.focus-context;
+                                    focus-scope: installed-list.focus-scope;
+                                    focus-owner: installed-list.focus-owner; focus-pointer: installed-list.focus-pointer;
+                                    focus-observer: installed-list.focus-observer; filter-focused: installed-query.has-focus;
+                                    navigate(index,last) => { installed-list.focus-row(index,last); }
+                                    focus-complete => { installed-list.focus-index = -1; }
+                                    constructed => { root.row-creations += 1; }
+                                }
                             }
                         }
                     }

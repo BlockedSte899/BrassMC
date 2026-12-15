@@ -485,6 +485,7 @@ fn worlds(app: &AppWindow, lang: &str) {
 fn verified_toggle_continuation_and_scoped_recycle_are_distinct() {
     i_slint_backend_testing::init_integration_test_with_mock_time();
     let app = AppWindow::new().unwrap();
+    mods_presentation::bind_installed_viewport(&app);
     gallery::wire_view_only(&app);
     app.show().unwrap();
     for lang in ["en", "ru"] {
