@@ -580,17 +580,101 @@ fn glide_to(a: &AppWindow, dispatch: impl FnOnce(), target: f32, cap: f64) {
 }
 fn server_card(a: &AppWindow, index: usize) -> ElementHandle {
     let name = format!("Server-{index:03}-Ж");
-    let card = ElementHandle::find_by_element_id(a, "ServersScreen::card")
-        .find(|item| {
-            item.query_descendants()
-                .match_id("ServerCard::name")
-                .find_first()
-                .is_some_and(|n| n.accessible_label().as_deref() == Some(name.as_str()))
-        })
-        .unwrap_or_else(|| panic!("missing live server card {index}"));
+    let mut matches = ElementHandle::find_by_element_id(a, "ServersScreen::card")
+        .filter(|item| item.accessible_item_index() == Some(index));
+    let card = matches.next().unwrap_or_else(|| {
+        panic!(
+            "missing live server card {index} at {:?}, grid={:?}, live={:?}",
+            a.window().size(),
+            metrics(a, "ServersScreen::grid-metrics"),
+            names(a, "ServerCard::name")
+        )
+    });
+    assert!(matches.next().is_none(), "duplicate card {index}");
     assert_eq!(card.accessible_item_index(), Some(index));
+    assert_eq!(
+        child(&card, "ServerCard::name")
+            .accessible_label()
+            .as_deref(),
+        Some(name.as_str())
+    );
     card
 }
+
+fn server_body(a: &AppWindow, index: usize) -> ElementHandle {
+    let grid = e(a, "ServersScreen::grid");
+    let card = server_card(a, index);
+    inside(&card, &grid);
+    let area = child(&card, "ServerCard::area");
+    let focus = child(&card, "ServerCard::focus");
+    let size = a.window().size();
+    let columns = match size.width {
+        940 => 2,
+        1280 => 3,
+        1536 => 4,
+        _ => panic!("unexpected grid fixture {size:?}"),
+    };
+    let width = (size.width as f32 - 40. - (columns - 1) as f32 * 16.) / columns as f32;
+    let x = 20. + (index % columns) as f32 * (width + 16.);
+    let y = 92. + (index / columns) as f32 * 166. + a.global::<ServersModel>().get_scroll_y();
+    for (item, height) in [(&card, 150.), (&focus, 150.), (&area, 100.)] {
+        let p = item.absolute_position();
+        let s = item.size();
+        assert!(
+            (p.x - x).abs() < 0.1
+                && (p.y - y).abs() < 0.1
+                && (s.width - width).abs() < 0.1
+                && s.height == height,
+            "card {index} at {size:?}: {p:?}+{s:?}, expected ({x},{y}) {width}×{height}"
+        );
+    }
+    area
+}
+
+fn check_server_open(
+    a: &AppWindow,
+    opened: &RefCell<Vec<String>>,
+    before: usize,
+    index: usize,
+    focus: &str,
+) {
+    // last() conflates a missed Return with opening the previous card again.
+    // Keep the actual callback slice, independently of focus and accessibility.
+    assert_eq!(
+        &opened.borrow()[before..],
+        [format!("server-{index:03}")],
+        "{focus} activation at {:?}, grid={:?}, names={:?}, focus={:?}",
+        a.window().size(),
+        metrics(a, "ServersScreen::grid-metrics"),
+        names(a, "ServerCard::name"),
+        names(a, "ServerCard::probe-focus")
+    );
+    let card = server_card(a, index);
+    inside(&card, &e(a, "ServersScreen::grid"));
+    assert_eq!(
+        child(&card, "ServerCard::probe-focus")
+            .accessible_label()
+            .as_deref(),
+        Some(focus),
+        "focus on {index} at {:?}",
+        a.window().size()
+    );
+}
+
+fn click_server(a: &AppWindow, opened: &RefCell<Vec<String>>, index: usize) {
+    let before = opened.borrow().len();
+    click(a, &server_body(a, index));
+    check_server_open(a, opened, before, index, "logical");
+}
+
+fn navigate_server(a: &AppWindow, opened: &RefCell<Vec<String>>, movement: Key, index: usize) {
+    let before = opened.borrow().len();
+    key(a, movement);
+    assert_eq!(opened.borrow().len(), before, "navigation cannot activate");
+    key(a, Key::Return);
+    check_server_open(a, opened, before, index, "keyboard");
+}
+
 fn last_server(a: &AppWindow, columns: usize) {
     let grid = e(a, "ServersScreen::grid");
     let tail = server_card(a, 256);
@@ -1287,24 +1371,15 @@ fn servers(a: &AppWindow, expected_open: &str) {
     let recorded = opened.clone();
     a.global::<ServersModel>()
         .on_open_server(move |id| recorded.borrow_mut().push(id.to_string()));
-    click(a, &child(&server_card(a, 256), "ServerCard::area"));
+    click_server(a, &opened, 256);
     assert_eq!(*opened.borrow(), ["server-256"]);
     e(a, "ServersScreen::grid").scroll(0., 100000.);
-    click(a, &e(a, "ServerCard::area"));
-    key(a, Key::End);
-    key(a, Key::Return);
-    assert_eq!(opened.borrow().last().unwrap(), "server-256");
-    inside(&server_card(a, 256), &e(a, "ServersScreen::grid"));
-    key(a, Key::Home);
-    key(a, Key::Return);
-    assert_eq!(opened.borrow().last().unwrap(), "server-000");
-    inside(&server_card(a, 0), &e(a, "ServersScreen::grid"));
-    key(a, Key::RightArrow);
-    key(a, Key::Return);
-    assert_eq!(opened.borrow().last().unwrap(), "server-001");
-    key(a, Key::LeftArrow);
-    key(a, Key::Return);
-    assert_eq!(opened.borrow().last().unwrap(), "server-000");
+    click_server(a, &opened, 0);
+    navigate_server(a, &opened, Key::End, 256);
+    last_server(a, columns);
+    navigate_server(a, &opened, Key::Home, 0);
+    navigate_server(a, &opened, Key::RightArrow, 1);
+    navigate_server(a, &opened, Key::LeftArrow, 0);
     let original = a.window().size();
     for (width, height, columns) in [(1536., 820., 4), (940., 620., 2), (1280., 820., 3)] {
         // Reflow can recycle grid-row delegates. Enter the fresh first card
@@ -1313,35 +1388,30 @@ fn servers(a: &AppWindow, expected_open: &str) {
         a.window().set_size(slint::LogicalSize::new(width, height));
         let geometry = metrics(a, "ServersScreen::grid-metrics");
         assert_eq!(geometry[1], columns as f64);
-        click(a, &e(a, "ServerCard::area"));
-        key(a, Key::End);
-        key(a, Key::Return);
-        assert_eq!(opened.borrow().last().unwrap(), "server-256");
+        assert_eq!(geometry[2], 0.);
+        assert_eq!(geometry[3], f64::from(height) - 116.);
+        click_server(a, &opened, 0);
+        navigate_server(a, &opened, Key::End, 256);
         last_server(a, columns);
-        key(a, Key::UpArrow);
-        key(a, Key::Return);
-        assert_eq!(
-            opened.borrow().last().unwrap(),
-            &format!("server-{:03}", 256 - columns)
-        );
-        inside(&server_card(a, 256 - columns), &e(a, "ServersScreen::grid"));
+        navigate_server(a, &opened, Key::UpArrow, 256 - columns);
         key(a, Key::Home);
-        key(a, Key::PageDown);
         let step = columns
             * ((geometry[3] / 166.).floor() as usize)
                 .saturating_sub(1)
                 .max(1);
-        key(a, Key::Return);
-        assert_eq!(
-            opened.borrow().last().unwrap(),
-            &format!("server-{step:03}")
-        );
-        inside(&server_card(a, step), &e(a, "ServersScreen::grid"));
+        navigate_server(a, &opened, Key::PageDown, step);
+        key(a, Key::Home);
+        // Independent hit at the last row after the keyboard-only sequence.
+        // No wheel or offset setter to repair an incomplete reveal.
+        key(a, Key::End);
+        last_server(a, columns);
+        click_server(a, &opened, 256);
         key(a, Key::Home);
     }
     a.window().set_size(original);
-    click(a, &e(a, "ServerCard::area"));
+    click_server(a, &opened, 0);
     key(a, Key::End);
+    last_server(a, columns);
     // Nonempty→empty destroys the conditional viewport. Its local request
     // state must retire with it, without retaining stale delegate handles.
     let snapshot = model.iter().collect::<Vec<_>>();
@@ -1359,12 +1429,61 @@ fn servers(a: &AppWindow, expected_open: &str) {
     );
     a.global::<ServersModel>()
         .set_items(ModelRc::new(VecModel::from(snapshot)));
-    click(a, &e(a, "ServerCard::area"));
-    key(a, Key::End);
-    key(a, Key::Return);
-    assert_eq!(opened.borrow().last().unwrap(), "server-256");
-    inside(&server_card(a, 256), &e(a, "ServersScreen::grid"));
+    click_server(a, &opened, 0);
+    navigate_server(a, &opened, Key::End, 256);
+    last_server(a, columns);
+    navigate_server(a, &opened, Key::Home, 0);
+    server_identity_changes(a, &opened);
 }
+
+fn server_identity_changes(a: &AppWindow, opened: &RefCell<Vec<String>>) {
+    let servers = a.global::<ServersModel>();
+    let items = servers.get_items();
+    let original = items.row_data(0).unwrap();
+    let mut replacement = original.clone();
+    // Same label, status and slot; only the authoritative ID changes.
+    replacement.id = "replacement".into();
+    let before = opened.borrow().len();
+    items.set_row_data(0, replacement.clone());
+    key(a, Key::Return);
+    items.set_row_data(0, original.clone());
+    key(a, " ");
+    assert_eq!(opened.borrow().len(), before, "no inherited keyboard lease");
+
+    let managed = Rc::new(RefCell::new(Vec::new()));
+    let calls = managed.clone();
+    servers.on_open_server_settings(move |id| calls.borrow_mut().push(id.to_string()));
+    for id in ["ServerCard::area", "ServerCard::manage"] {
+        for return_to_origin in [false, true] {
+            let target = child(&server_card(a, 0), id);
+            let p = target.absolute_position();
+            let size = target.size();
+            let position =
+                slint::LogicalPosition::new(p.x + size.width / 2., p.y + size.height / 2.);
+            let button = PointerEventButton::Left;
+            a.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            a.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            items.set_row_data(0, replacement.clone());
+            if return_to_origin {
+                mock_elapsed_time(Duration::ZERO);
+                items.set_row_data(0, original.clone());
+            }
+            a.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            assert_eq!(opened.borrow().len(), before, "retargeted press: {id}");
+            assert!(managed.borrow().is_empty(), "retargeted press: {id}");
+            items.set_row_data(0, original.clone());
+            mock_elapsed_time(Duration::ZERO);
+        }
+    }
+    click(a, &child(&server_card(a, 0), "ServerCard::manage"));
+    assert_eq!(*managed.borrow(), ["server-000"]);
+    assert_eq!(opened.borrow().len(), before, "footer opened the body");
+    click_server(a, opened, 0);
+}
+
 #[test]
 fn large_lists_bound_delegate_work_and_preserve_order_filter_focus_and_scroll() {
     i_slint_backend_testing::init_integration_test_with_mock_time();

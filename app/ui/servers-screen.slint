@@ -26,7 +26,17 @@ component Metric inherits Rectangle {
 component ServerCard inherits Rectangle {
     private property <int> focus-serial;
     private property <bool> keyboard-armed: true;
-    private property <bool> keyboard-focus: focus.has-focus && root.keyboard-armed && root.focus-serial == ButtonInput.pointer-serial;
+    private property <string> server-id: root.server.id;
+    private property <string> pressed-id;
+    private property <string> focused-id;
+    private property <bool> keyboard-focus: focus.has-focus && root.keyboard-armed
+        && root.focus-serial == ButtonInput.pointer-serial && root.focused-id == root.server-id;
+    // Inventory refresh can replace a server without changing the grid shape.
+    // Do not transfer a held press or keyboard admission to the replacement.
+    changed server-id => {
+        if root.pressed-id != root.server-id { root.pressed-id = ""; }
+        if root.focused-id != root.server-id { root.keyboard-armed = false; }
+    }
     in property <ServerItem> server;
     in property <bool> enabled: true;
     in property <int> list-index;
@@ -42,15 +52,17 @@ component ServerCard inherits Rectangle {
     function receive-focus() {
         if root.enabled && root.focus-index == root.list-index {
             if root.focus-last { delete.focus(); } else {
+                root.focused-id = root.server-id;
                 root.keyboard-armed = true;
                 root.focus-serial = ButtonInput.pointer-serial;
                 focus.focus();
             }
-            root.focus-complete();
+            if (root.focus-last ? delete.logical-focus : root.keyboard-focus) { root.focus-complete(); }
         }
     }
     changed focus-ticket => { root.receive-focus(); }
-    init => { root.constructed(); root.receive-focus(); }
+    // Only a new delivery can transfer focus. A later remount cannot replay it.
+    init => { root.constructed(); }
     callback request-delete(); callback request-restart();
     private property <bool> editing-name: ServersModel.rename-open && ServersModel.rename-id == root.server.id;
     changed editing-name => { if !root.editing-name && root.enabled && Nav.current-screen == "servers" { edit-name.focus(); } }
@@ -104,10 +116,35 @@ component ServerCard inherits Rectangle {
     }
     hover := TouchArea { x: 0px; y: 0px; width: 100%; height: 100%; enabled: root.enabled;
     body := Rectangle { x: 0px; y: 0px; height: 100px; width: 100%;
-        area := TouchArea { x: 0px; y: 0px; width: 100%; height: 100%; enabled: root.enabled; mouse-cursor: pointer; clicked => { ButtonInput.pointer-activated(); root.keyboard-armed = false; focus.focus(); ServersModel.open-server(root.server.id); root.keyboard-armed = false; } }
+        area := TouchArea { x: 0px; y: 0px; width: 100%; height: 100%; enabled: root.enabled; mouse-cursor: pointer;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.pressed-id = root.server-id;
+                } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                    root.pressed-id = "";
+                }
+            }
+            clicked => {
+                let id = root.pressed-id;
+                root.pressed-id = "";
+                if !root.enabled || id == "" || id != root.server-id { return; }
+                ButtonInput.pointer-activated();
+                root.keyboard-armed = false;
+                focus.focus();
+                if root.enabled && id == root.server-id { ServersModel.open-server(id); }
+                root.keyboard-armed = false;
+            }
+        }
         focus := FocusScope { x: 0px; y: 0px; width: 100%; height: root.height; focus-on-click: false; focus-on-tab-navigation: root.enabled;
             changed has-focus => { if self.has-focus && root.keyboard-armed { root.focus-serial = ButtonInput.pointer-serial; } }
-            focus-changed-event(reason) => { if self.has-focus && reason == FocusReason.tab-navigation { root.keyboard-armed = true; root.focus-serial = ButtonInput.pointer-serial; } }
+            focus-changed-event(reason) => {
+                if self.has-focus { ButtonInput.focus-activated(); }
+                if self.has-focus && reason == FocusReason.tab-navigation {
+                    root.focused-id = root.server-id;
+                    root.keyboard-armed = true;
+                    root.focus-serial = ButtonInput.pointer-serial;
+                }
+            }
             key-pressed(event) => { if root.enabled && root.keyboard-focus && (event.text == Key.Return || event.text == " ") { ServersModel.open-server(root.server.id); return accept; } reject }
         }
         identity := HorizontalLayout { x: 16px; y: 16px; width: parent.width - 32px; height: 36px; spacing: 12px;
@@ -152,11 +189,11 @@ component ServerCard inherits Rectangle {
                 enabled: root.enabled && (root.running || root.server.status == "stopped");
                 clicked => { if root.running { ServersModel.stop(root.server.id); } else if root.server.status == "stopped" { ServersModel.start(root.server.id); } }
             }
-            if root.running : restart := IconButton { label: @tr("Restart"); context: root.server.name; icon: Icons.restart; icon-size: 14px; enabled: root.enabled; clicked => { root.request-restart(); } }
+            if root.running : restart := IconButton { action-key: root.server-id; label: @tr("Restart"); context: root.server.name; icon: Icons.restart; icon-size: 14px; enabled: root.enabled; clicked => { root.request-restart(); } }
             Rectangle { horizontal-stretch: 1; }
-            edit-name := IconButton { label: @tr("Edit display name"); context: root.server.name; icon: Icons.pencil; enabled: root.enabled; hint-right: true; clicked => { ServersModel.rename(root.server.id); } }
-            manage := IconButton { label: root.server.is-proxy ? @tr("Velocity settings") : @tr("Server configuration"); context: root.server.name; icon: Icons.settings; enabled: root.enabled; hint-right: true; clicked => { ServersModel.open-server-settings(root.server.id); } }
-            delete := IconButton { label: @tr("Delete"); context: root.server.name; icon: Icons.trash; icon-size: 14px; danger: true; enabled: root.enabled; hint-right: true; clicked => { root.request-delete(); } }
+            edit-name := IconButton { action-key: root.server-id; label: @tr("Edit display name"); context: root.server.name; icon: Icons.pencil; enabled: root.enabled; hint-right: true; clicked => { ServersModel.rename(root.server.id); } }
+            manage := IconButton { action-key: root.server-id; label: root.server.is-proxy ? @tr("Velocity settings") : @tr("Server configuration"); context: root.server.name; icon: Icons.settings; enabled: root.enabled; hint-right: true; clicked => { ServersModel.open-server-settings(root.server.id); } }
+            delete := IconButton { action-key: root.server-id; label: @tr("Delete"); context: root.server.name; icon: Icons.trash; icon-size: 14px; danger: true; enabled: root.enabled; hint-right: true; clicked => { root.request-delete(); } }
         }
     }
     }
@@ -164,6 +201,7 @@ component ServerCard inherits Rectangle {
     // Read-only structural probes use the actual animated/style bindings, not
     // duplicated test math or production setters. No geometry/input impact.
     probe-outline := TestProbe { value: "\{root.border-color.red},\{root.border-color.green},\{root.border-color.blue}"; }
+    probe-focus := TestProbe { x: 0px; y: 0px; value: root.keyboard-focus ? "keyboard" : focus.has-focus ? "logical" : "none"; }
     probe-paints := TestProbe { value: "\{start-stop.fill.red},\{start-stop.fill.green},\{start-stop.fill.blue};\{start-stop.content-ink.red},\{start-stop.content-ink.green},\{start-stop.content-ink.blue};\{root.avatar-fill.red},\{root.avatar-fill.green},\{root.avatar-fill.blue};\{root.avatar-ink.red},\{root.avatar-ink.green},\{root.avatar-ink.blue}"; }
 }
 
@@ -241,21 +279,41 @@ export component ServersScreen inherits Rectangle {
             changed first-row => { self.sync-window(); }
             changed visible-height => { self.sync-window(); }
             changed content-height => { self.sync-window(); }
-            scrolled => { self.sync-window(); }
+            scrolled => { self.focus-index = -1; self.sync-window(); }
 
             // This viewport lives inside an `if` component. Keep request
             // state here; an outer function cannot name `grid`.
             private property <int> focus-index: -1;
+            private property <string> focus-id;
+            private property <int> focus-pointer;
+            private property <int> focus-observer;
+            private property <int> request-ticket;
             private property <int> focus-ticket;
             private property <bool> focus-last;
+            // Do not let an in-progress repeater init consume a navigation
+            // request. First reveal and materialize, then notify the live card
+            // in the change-handler pass of the same input turn.
+            changed request-ticket => {
+                if root.available && self.focus-index >= 0 && self.focus-index < root.server-count
+                    && self.focus-id == ServersModel.items[self.focus-index].id
+                    && self.focus-pointer == ButtonInput.pointer-serial
+                    && self.focus-observer == ButtonInput.focus-serial {
+                    self.focus-ticket = self.request-ticket;
+                } else {
+                    self.focus-index = -1;
+                }
+            }
             function focus-card(index: int,last: bool) {
-                if index >= 0 && index < root.server-count {
-                    self.focus-index = index; self.focus-last = last;
+                if root.available && index >= 0 && index < root.server-count {
                     let top = floor(index / self.cols) * self.pitch;
                     if top + self.content-y < 0px { self.content-y = -top; }
                     else if top + self.card-height + self.content-y > self.visible-height { self.content-y = self.visible-height - top - self.card-height; }
                     self.sync-window();
-                    self.focus-ticket += 1;
+                    self.request-ticket += 1;
+                    self.focus-index = index; self.focus-last = last;
+                    self.focus-id = ServersModel.items[index].id;
+                    self.focus-pointer = ButtonInput.pointer-serial;
+                    self.focus-observer = ButtonInput.focus-serial;
                 }
             }
             // Put the scrollbar in the existing20px page margin, like the web
@@ -289,7 +347,10 @@ export component ServersScreen inherits Rectangle {
                             accessible-item-index: slot.i; accessible-item-count: root.server-count;
                             list-index: slot.i; list-count: root.server-count; list-columns: grid.cols;
                             page-step: grid.cols * max(1,floor(grid.visible-height / grid.pitch) - 1);
-                            focus-index: grid.focus-index; focus-ticket: grid.focus-ticket; focus-last: grid.focus-last;
+                            focus-index: first == grid.anchor && grid.focus-ticket == grid.request-ticket
+                                && grid.focus-id == s.id && grid.focus-pointer == ButtonInput.pointer-serial
+                                && grid.focus-observer == ButtonInput.focus-serial ? grid.focus-index : -1;
+                            focus-ticket: grid.focus-ticket; focus-last: grid.focus-last;
                             navigate(index,last) => { grid.focus-card(index,last); }
                             focus-complete => { grid.focus-index = -1; }
                             constructed => { root.card-creations += 1; }

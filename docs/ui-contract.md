@@ -6346,6 +6346,62 @@ Expected bottom offsets for either count: −1140 at 940×620, −442 at 1280×8
 items, construction budgets, sub-row motion, restoration, keyboard and shrink.
 These are source calculations and pending CI tests, not captured frames.
 
+### CI 3bf1f92 — Servers focus after reflow and action identity
+
+Run 49762887424 reached the resize loop in `virtual_lists_ui`. Line 1319
+read the **last** open callback after clicking the first body, End and
+Return. `server-000` is also the expected pointer result. The log alone
+does not distinguish a missing keyboard callback from a wrong one, nor
+identify the inner breakpoint from the outer `en 940×620` fixture label.
+The earlier physical bottom-card assertion had already passed.
+
+The grid still uses the same native clip, pitch and bounded window. A
+breakpoint can replace the numeric column repeater; a distant End replaces
+the anchor window. Previously a card could consume a focus request during
+construction and acknowledge it unconditionally. In pinned 1.18.1,
+`window.rs::process_key_input` calls `ensure_tree_instantiated` after an
+accepted key; that loop materializes delegates before each change-handler
+pass. The grid now reveals the row and records a request, then publishes a
+separate focus ticket on change delivery. Only a matching current anchor,
+index and server ID with unchanged pointer/focus ownership may receive it.
+The real body or Delete control must acquire focus to acknowledge. Card
+construction alone never transfers focus. Wheel input retires the request.
+This is a source-based repair, not a runtime trace of the CI failure.
+
+The `ButtonInput.focus-serial` check deliberately favors a newer focus
+owner over completing grid navigation. It observes focus **acquisition**
+by participating controls, not focus loss when a delegate is destroyed,
+and does not distinguish user intent from programmatic focus. If another
+such control gains focus before delivery, the grid does not reclaim it or
+retry on remount. The row may already have scrolled into view without
+receiving keyboard focus. This conservative cancellation also applies to
+programmatic restoration of the Edit button after rename. While the rename
+overlay is open, `available` independently blocks grid navigation and card
+activation; the native name editor need not increment the serial. The
+serial is not a global observer of every native focus change. Interleaving
+these events within a single key dispatch has not been verified at runtime.
+
+An inventory update can also change an ID at a retained index. The body
+checks the pressed ID and keyboard identity separately. Footer buttons use
+the existing `IconButton.action-key` guard with the server ID; Start/Stop
+still includes status. Already-open confirmations retain their captured
+targets. No Rust API, model, persisted setting or `@testable` changes.
+`ServerCard::probe-focus` follows the existing `TestProbe` convention used
+by `probe-outline` and `probe-paints`: a read-only 1×1 transparent element
+with text role and an accessible label for introspection. It reports only
+`none`, `logical` (not keyboard-armed), or `keyboard`, not a server name or
+ID. It adds no tab stop or action. Opacity does not guarantee exclusion
+from the accessibility tree; screen-reader announcements are unverified.
+
+The test reacquires the live card by unique index and checks its name,
+150px card/focus bounds, 100px pointer area and full viewport containment.
+Each physical click and each Return must add exactly one expected ID;
+navigation alone must add none. End at 257 entries must reveal index 256
+at offsets −10070 (1536×820), −20894 (940×620), −13556 (1280×820).
+The tests also cover Up, PageDown, shrink/empty/remount and ID replacement
+under keyboard focus or a held body/Manage press, including a delivered
+A→B→A sequence. No corrective focus/scroll write. Runtime checks pending CI.
+
 ### CI d60f409 — Installed pixel restoration
 
 Run 49263273310 failed the offset comparison after Installed → Search →
