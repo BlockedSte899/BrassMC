@@ -241,10 +241,10 @@ fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
 
 fn wheel_over_row_controls(a: &AppWindow) {
     let m = a.global::<ModsModel>();
-    let mut calls = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+    let calls = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
     let recorded = calls.clone();
     m.on_toggle(move |name, enabled| recorded.borrow_mut().push((name.to_string(), enabled)));
-    let mut deletes = Rc::new(RefCell::new(Vec::new()));
+    let deletes = Rc::new(RefCell::new(Vec::new()));
     let removed = deletes.clone();
     m.on_request_delete(move |name| removed.borrow_mut().push(name.to_string()));
     e(a, "ModsTab::installed-list").scroll(0., 100000.);
@@ -380,7 +380,7 @@ fn wheel_installed(a: &AppWindow, cap: f64, bottom: f32) {
     glide_to(
         a,
         || wheel(a, -100000.),
-        { e(a, "ModsTab::installed-list").size().height - 257. * 48. },
+        e(a, "ModsTab::installed-list").size().height - 257. * 48.,
         cap,
     );
     let small = offset(a);
