@@ -346,41 +346,62 @@ export component ModsTab inherits Rectangle {
                         // Own wheel glide. The native Flickable would run a private
                         // physics simulation (`FlickableDataInner::running_animation`)
                         // that no seek can clear, which left a previous gesture's
-                        // remainder in the next wheel event. This timer-driven
-                        // quadratic ease-out keeps every frame in this file: a new
-                        // detent or an instant write re-anchors `glide-from` at the
-                        // CURRENT pixel, so nothing old can survive an interruption.
-                        // Elapsed time comes from the Slint language builtin `animation-tick()`
-                        // builtin, not from counting timer fires: a stalled
-                        // scheduler yields one larger step, never a longer glide.
+                        // remainder in the next wheel event. Keep the destination
+                        // separate from the pixel currently published to the model.
                         private property <float> glide-span: 180.;
                         private property <float> glide-step: 16.;
                         private property <float> glide-start-ms;
-                        private property <float> glide-elapsed-ms: 180.;
-                        private property <float> glide-from;
-                        private property <float> glide-to;
+                        private property <length> glide-first;
+                        private property <length> glide-to;
+                        private property <length> glide-height;
+                        private property <int> glide-count;
                         private property <bool> glide-running;
                         Timer { interval: 16ms; running: installed-list.glide-running; triggered => { installed-list.advance-glide(); } }
                         pure function bottom-limit() -> length { return min(0px,max(0px,self.visible-height) - self.count * self.pitch); }
-                        pure function eased(ms: float) -> float { let t = min(1.,ms / self.glide-span); return 1. - (1. - t) * (1. - t); }
+                        pure function eased(t: float) -> float { return 1. - (1. - t) * (1. - t); }
+                        pure function interrupted() -> bool {
+                            return self.saved-y != self.published-y || self.content-y != self.published-y
+                                || (self.glide-running && (self.glide-height != self.visible-height || self.glide-count != self.count));
+                        }
                         function stop-glide() {
-                            self.glide-running = false; self.glide-elapsed-ms = self.glide-span;
-                            self.glide-from = self.content-y / 1px; self.glide-to = self.glide-from;
+                            self.glide-running = false;
+                            self.glide-first = self.content-y;
+                            self.glide-to = self.content-y;
                         }
                         function advance-glide() {
-                            self.glide-elapsed-ms = min(self.glide-span,animation-tick() / 1ms - self.glide-start-ms);
-                            self.position((self.glide-from + (self.glide-to - self.glide-from) * self.eased(self.glide-elapsed-ms)) * 1px,self.glide-elapsed-ms >= self.glide-span);
-                            self.glide-running = self.glide-elapsed-ms < self.glide-span;
+                            // A due timer can run before changed handlers (including
+                            // the one that disarms it). Never overwrite a pending seek.
+                            if !self.glide-running { return; }
+                            if self.interrupted() { self.sync-viewport(); return; }
+                            let elapsed = animation-tick() / 1ms - self.glide-start-ms;
+                            let tail = self.glide-span - self.glide-step;
+                            if elapsed >= tail {
+                                self.position(self.glide-to,true);
+                            } else {
+                                // The remaining squared distance after the first
+                                // sample is itself a quadratic over the last 164ms.
+                                self.position(self.glide-first + (self.glide-to - self.glide-first) * self.eased(elapsed / tail),false);
+                            }
                         }
-                        function start-glide(target: length) {
-                            let y = clamp(target,self.bottom-limit(),0px);
-                            self.glide-from = self.content-y / 1px;
-                            self.glide-to = y / 1px;
-                            // Apply the first frame while the event is dispatched.
-                            // Anchor the clock one step back so every later frame
-                            // is placed by the real animation clock.
-                            self.glide-start-ms = animation-tick() / 1ms - self.glide-step;
-                            if self.glide-from != self.glide-to { self.advance-glide(); } else { self.stop-glide(); }
+                        function start-glide(delta: length) {
+                            if self.interrupted() { self.sync-viewport(); }
+                            if delta == 0px { return; }
+                            // Extend only in the same direction. A reversal starts
+                            // at the visible pixel without paying off the old tail.
+                            let continuing = self.glide-running && ((delta < 0px && self.glide-to < self.content-y)
+                                || (delta > 0px && self.glide-to > self.content-y));
+                            let base = continuing ? self.glide-to : self.content-y;
+                            let target = clamp(base + delta,self.bottom-limit(),0px);
+                            if target == base { return; }
+                            // Ease only the newly accepted distance during dispatch.
+                            // Two simultaneous inputs then sample exactly one curve.
+                            self.glide-first = self.content-y + (target - base) * self.eased(self.glide-step / self.glide-span);
+                            self.glide-to = target;
+                            self.glide-height = self.visible-height;
+                            self.glide-count = self.count;
+                            self.glide-start-ms = animation-tick() / 1ms;
+                            self.glide-running = true;
+                            self.position(self.glide-first,false);
                         }
                         function position(target: length, seek: bool) {
                             let viewport = max(0px,self.visible-height);
@@ -401,21 +422,16 @@ export component ModsTab inherits Rectangle {
                             }
                         }
                         function sync-viewport() {
-                            if self.saved-y != self.published-y {
-                                self.position(self.saved-y,true);
-                            } else {
-                                self.position(self.content-y,false);
-                            }
+                            // Own echoes only refresh the range. Native scrollbar
+                            // steps can change content-y without emitting scrolled.
+                            let y = self.saved-y != self.published-y ? self.saved-y : self.content-y;
+                            self.position(y,self.interrupted());
                         }
                         init => { self.position(self.saved-y,true); }
                         changed saved-y => { self.sync-viewport(); }
                         changed content-y => { self.sync-viewport(); }
                         changed visible-height => { self.sync-viewport(); }
-                        changed count => {
-                            // A new projection must not inherit an in-flight
-                            // delta, even if its current pixel is still legal.
-                            self.position(self.saved-y,true);
-                        }
+                        changed count => { self.sync-viewport(); }
                         private property <int> restore-ticket: ModsModel.toggle-focus-ticket;
                         changed restore-ticket => {
                             let index = ModsModel.toggle-focus-index;
@@ -500,7 +516,7 @@ export component ModsTab inherits Rectangle {
                                 // be a no-op, so keep rejecting instead of inventing one.
                                 if event.modifiers.shift { return reject; }
                                 installed-list.retire-scroll-focus();
-                                installed-list.start-glide(installed-list.content-y + event.delta-y);
+                                installed-list.start-glide(event.delta-y);
                                 return accept;
                             }
                         }

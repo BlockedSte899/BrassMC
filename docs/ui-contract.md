@@ -6391,8 +6391,9 @@ rejected: there is no horizontal axis in this viewport and the event used to
 be a no-op, so nothing silently changes. The vertical scrollbar is a separate
 `ScrollBar`: its own `TouchArea.moved` writes `value` (two-way with the
 Flickable's `content-y`) and calls `scrolled`; its `scroll-event` also writes
-`value`. Neither goes through this viewport's glide, so a scrollbar step stays
-instant, and `scrolled` samples and retires focus. The Flickable's pan is
+`value` without emitting `scrolled` in Fluent. Neither goes through this
+viewport's glide. An unowned `content-y` change interrupts motion even without
+the callback; `scrolled` also samples and retires focus. The Flickable's pan is
 disabled and its wheel branch is unreachable; `scrolled` here is driven by the
 scrollbar, not by native flicking.
 
@@ -6400,25 +6401,30 @@ Scrolling is a wheel glide fully owned by this file: a 16ms `Timer` polls while
 the glide is running, but the frame position comes from the Slint language builtin
 `animation-tick()` (`BuiltinFunction::AnimationTick` in
 `lookup.rs`, generated as `sp::animation_tick()` in `generator/rust.rs`, type
-`Duration`; the standard widgets use it too). Elapsed milliseconds are
-`animation-tick()/1ms - glide-start-ms`, capped at 180ms, with a quadratic
-ease-out (`1-(1-t)^2`, `t=min(1,ms/180)`). A scheduler stall therefore produces
-one correctly placed larger frame, **not** a stretched 180ms. The first frame
-is applied while the wheel event is dispatched and the clock is anchored one
-step back so later frames use the real animation clock. Wheel deltas follow
-native semantics: `content-y + event.delta-y` (`items/flickable.rs` uses
-`current_pos + delta`), so a negative delta scrolls down. `glide-from` is
-re-anchored at the CURRENT pixel on every detent, on any instant write, on a
-scrollbar event and on a projection/viewport change. `position(.., true)`
-always stops a glide in flight and wins. No animation binding is used, so
-there is no hidden outgoing velocity to carry and no property whose animation
-an instant write cannot override.
+`Duration`; the standard widgets use it too). Negative deltas scroll down.
+For an idle viewport or a reversal, add the delta to the visible pixel. For
+another detent in the same direction, add it to the pending **destination**.
+Clamp before sampling; further outward input at a clamped target neither
+restarts the clock nor builds overscroll debt. Zero deltas do not stop a glide.
+
+With `E(t) = 1-(1-t)^2`, dispatch advances the visible pixel by just the
+newly accepted distance times `E(16/180)`. From that sample to the destination
+the remaining curve is `E(min(1, elapsed/164))`, where elapsed milliseconds
+are `animation-tick()/1ms - glide-start-ms`. For simultaneous inputs this
+is the same 180ms quadratic as a single combined detent, including its first
+frame. A late timer samples by clock, not by frame count, and the final write
+uses the exact target. `position(.., true)` always stops a glide. There is
+no native animation binding or second accumulator.
 
 The offset is never linked two-way: the mounted ScrollView publishes each
 clamped sample after recording `published-y`, so an echo of its own write is
-not a new seek. External changes are applied on change delivery; writing the
-same value is not a cancellation signal. On remount the viewport starts from
-the last published sample.
+not a new seek. The guards do not assume a production event-loop order.
+If a change handler runs first, `sync-viewport()` cancels interrupted motion
+and a queued timer ignores a stopped glide. If a timer or wheel event runs
+first, `interrupted()` checks for an external offset, native movement or a
+change in projection count or viewport height before reusing the old target.
+Writing the same value is not a cancellation signal. Remount restores the
+last published sample, never the unfinished destination.
 
 `virtual_lists_ui` keeps the two wheel input paths separate but identical on
 the scroll side. It sends the pinned internal `BackendMouseEvent::Wheel`
@@ -6431,6 +6437,12 @@ over. A separate clock test sends one delayed 64ms tick and requires the
 80ms eased position (a stretching implementation would land at 32ms), then
 two detents in the same event turn and requires their exact combined eased
 pixel, plus a positive delta moving up and a negative one moving down.
+Burst checks also cover mixed phases across change delivery, mid-flight
+extension, a smaller reversal, clamped repeats, a seek or scrollbar **wheel**
+event coincident with a due frame, and remount with a live accumulated target.
+The scrollbar case uses `ElementHandle::scroll` on `ScrollView::vertical-bar`,
+not a thumb drag. The drag path above is based on source inspection only;
+its runtime behavior remains unverified.
 The rest checks a distant clamped jump, far-end clamps, remount mid-gesture
 and at rest, an external seek in the middle of the 180ms window followed by
 a detent that equals exactly the new delta, a second seek during the same

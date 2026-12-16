@@ -176,14 +176,7 @@ fn remount_installed(a: &AppWindow, before: f32, cap: f64) {
     check_installed_view(a, "after Search → Installed", before);
 }
 
-// Same internal wheel event as winit after conversion to logical pixels.
-// No Started phase: Flickable's *mouse* branch animates over 180ms.
-// ElementHandle::scroll uses PointerScrolled → Cancelled, which is synchronous.
-// A wheel whose pointer sits over a row's own control must scroll the list,
-// not activate that control, and must not change its pressed state. Both the
-// testing backend's Cancelled event and winit's Moved phase are checked.
-// Native wheel sign and real-clock timing. ElementHandle::scroll passes a
-// negative delta to move DOWN, exactly like Flickable's `current_pos + delta`.
+// Native wheel sign and clock timing. Negative deltas move DOWN.
 fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
     let m = a.global::<ModsModel>();
     m.set_installed_scroll_y(0.);
@@ -209,8 +202,7 @@ fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
     settle();
     check_installed_view(a, "delayed tick settled", -60.);
 
-    // Two detents without a clock turn: the second re-anchors at the first
-    // frame's pixel and adds its own negative delta.
+    // Two detents without a clock turn share both the curve and the destination.
     m.set_installed_scroll_y(0.);
     mock_elapsed_time(Duration::ZERO);
     wheel(a, -60.);
@@ -237,6 +229,100 @@ fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
     glide_to(a, || wheel(a, -100000.), bottom, cap);
     glide_to(a, || wheel(a, 100000.), 0., cap);
     assert_eq!(m.get_installed_scroll_y(), 0.);
+}
+
+fn wheel_bursts_and_interruptions(a: &AppWindow, cap: f64, bottom: f32) {
+    let m = a.global::<ModsModel>();
+    let list = e(a, "ModsTab::installed-list");
+    // Mixed Moved/Cancelled events, including delivery of the first sample's
+    // change handlers at the same tick. Check every frame, not just the sum.
+    glide_to(
+        a,
+        || {
+            wheel(a, -60.);
+            mock_elapsed_time(Duration::ZERO);
+            list.scroll(0., -36.);
+        },
+        -96.,
+        cap,
+    );
+
+    // After a real tick the next input adds to the destination, but only
+    // its own first eased step is visible immediately.
+    wheel(a, -60.);
+    mock_elapsed_time(Duration::ZERO);
+    mock_elapsed_time(Duration::from_millis(64));
+    let mid = -96. - 60. * ease_out(80.);
+    check_installed_view(a, "in flight before extension", mid);
+    wheel(a, -30.);
+    check_installed_view(a, "extension first frame", mid - 30. * ease_out(16.));
+    settle();
+    check_installed_view(a, "extension kept both deltas", -186.);
+
+    // A smaller reverse detent must immediately move up, not merely reduce
+    // the outstanding downward distance. No old tail may resume afterwards.
+    wheel(a, -60.);
+    wheel(a, -60.);
+    let reversed = offset(a) + 12.;
+    glide_to(a, || wheel(a, 12.), reversed, cap);
+    mock_elapsed_time(Duration::from_millis(400));
+    check_installed_view(a, "reversal retired old target", reversed);
+
+    // Clamp the combined destination before sampling, even with further
+    // outward events. The first inward step has no overscroll debt.
+    glide_to(
+        a,
+        || {
+            wheel(a, -60.);
+            wheel(a, -100000.);
+            wheel(a, -60.);
+        },
+        bottom,
+        cap,
+    );
+    glide_to(a, || wheel(a, 60.), bottom + 60., cap);
+
+    // An armed timer runs before changed handlers in this backend. Deliberately
+    // do not deliver the seek with a zero-time turn before the due frame.
+    wheel(a, 60.);
+    wheel(a, 60.);
+    mock_elapsed_time(Duration::ZERO);
+    m.set_installed_scroll_y(-480.);
+    mock_elapsed_time(Duration::from_millis(16));
+    check_installed_view(a, "pending seek beats due timer", -480.);
+    settle();
+    check_installed_view(a, "seek retired accumulated target", -480.);
+
+    // A new wheel may also arrive before the seek's changed handler. Its
+    // origin must be the new offset, and a zero phase must not cancel it.
+    wheel(a, 60.);
+    m.set_installed_scroll_y(-720.);
+    wheel(a, 60.);
+    wheel(a, 36.);
+    wheel(a, 0.);
+    check_installed_view(a, "upward burst after seek", -720. + 96. * ease_out(16.));
+    settle();
+    check_installed_view(a, "only post-seek deltas survive", -624.);
+
+    // The scrollbar's wheel path writes content-y directly, unlike a drag.
+    let bar = child(&list, "ScrollView::vertical-bar");
+    wheel(a, -60.);
+    mock_elapsed_time(Duration::ZERO);
+    let native = offset(a) - 36.;
+    bar.scroll(0., -36.);
+    mock_elapsed_time(Duration::from_millis(16));
+    check_installed_view(a, "scrollbar beats due timer", native);
+    settle();
+    check_installed_view(a, "no orphan after scrollbar", native);
+
+    wheel(a, -60.);
+    wheel(a, -60.);
+    mock_elapsed_time(Duration::ZERO);
+    let sample = offset(a);
+    remount_installed(a, sample, cap);
+    settle();
+    check_installed_view(a, "remount retained sample only", sample);
+    glide_to(a, || wheel(a, 100000.), 0., cap);
 }
 
 fn wheel_over_row_controls(a: &AppWindow) {
@@ -580,6 +666,7 @@ fn installed(a: &AppWindow, expected_update: &str) {
     check_installed_view(a, "return to first row", 0.);
     wheel_installed(a, cap, bottom);
     wheel_clock_and_direction(a, cap, bottom);
+    wheel_bursts_and_interruptions(a, cap, bottom);
     wheel_over_row_controls(a);
     // A physical click still reaches the row's own control after a glide.
     e(a, "ModsTab::installed-list").scroll(0., 100000.);
