@@ -206,7 +206,7 @@ fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
         "delayed tick must not stretch the glide: {}",
         offset(a)
     );
-    settle(a);
+    settle();
     check_installed_view(a, "delayed tick settled", -60.);
 
     // Two detents without a clock turn: the second re-anchors at the first
@@ -221,7 +221,7 @@ fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
         "two fast detents: {} != {expected}",
         offset(a)
     );
-    settle(a);
+    settle();
     check_installed_view(a, "fast detents settled", -120.);
 
     // A positive detent scrolls up.
@@ -231,7 +231,7 @@ fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
         "upward first frame: {}",
         offset(a)
     );
-    settle(a);
+    settle();
     check_installed_view(a, "upward detent", -60.);
 
     glide_to(a, || wheel(a, -100000.), bottom, cap);
@@ -239,9 +239,8 @@ fn wheel_clock_and_direction(a: &AppWindow, cap: f64, bottom: f32) {
     assert_eq!(m.get_installed_scroll_y(), 0.);
 }
 
-fn wheel_over_row_controls(a: &AppWindow, cap: f64) {
+fn wheel_over_row_controls(a: &AppWindow) {
     let m = a.global::<ModsModel>();
-    let source = m.get_installed();
     let mut calls = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
     let recorded = calls.clone();
     m.on_toggle(move |name, enabled| recorded.borrow_mut().push((name.to_string(), enabled)));
@@ -249,7 +248,7 @@ fn wheel_over_row_controls(a: &AppWindow, cap: f64) {
     let removed = deletes.clone();
     m.on_request_delete(move |name| removed.borrow_mut().push(name.to_string()));
     e(a, "ModsTab::installed-list").scroll(0., 100000.);
-    settle(a);
+    settle();
     assert_eq!(offset(a), 0.);
     for id in [
         "InstalledModRow::toggle",
@@ -260,15 +259,18 @@ fn wheel_over_row_controls(a: &AppWindow, cap: f64) {
         let control = child(&row, id);
         let target = control.absolute_position();
         let size = control.size();
-        let position =
-            slint::LogicalPosition::new(target.x + size.width / 2., target.y + size.height / 2.);
+        let x = target.x + size.width / 2.;
+        let y = target.y + size.height / 2.;
+        let position = slint::LogicalPosition::new(x, y);
+        // i-slint-core's internal event uses its own lengths::LogicalPoint.
+        let wheel_position = LogicalPoint::new(x, y);
         let checked_before = control.accessible_checked();
         for phase in [TouchPhase::Cancelled, TouchPhase::Moved] {
             a.window()
                 .dispatch_event(WindowEvent::PointerMoved { position });
             a.window()
                 .dispatch_event(WindowEvent::internal(BackendMouseEvent::Wheel {
-                    position,
+                    position: wheel_position,
                     delta_x: 0.,
                     delta_y: -60.,
                     phase,
@@ -287,7 +289,7 @@ fn wheel_over_row_controls(a: &AppWindow, cap: f64) {
             calls.borrow(),
             deletes.borrow()
         );
-        let same = row_named(&format!("fixture-{:03}-Ж.jar", 3));
+        let same = installed_row(a, 3);
         assert_eq!(
             child(&same, id).accessible_checked(),
             checked_before,
@@ -295,7 +297,7 @@ fn wheel_over_row_controls(a: &AppWindow, cap: f64) {
         );
         // Return to the top for the next control.
         e(a, "ModsTab::installed-list").scroll(0., 100000.);
-        settle(a);
+        settle();
         assert_eq!(offset(a), 0.);
     }
     assert!(calls.borrow().is_empty() && deletes.borrow().is_empty());
@@ -447,7 +449,7 @@ fn glide_frames(a: &AppWindow) -> Vec<f32> {
     seen
 }
 // Completion for geometry-only checks: one armed frame well past 180ms.
-fn settle(a: &AppWindow) {
+fn settle() {
     mock_elapsed_time(Duration::ZERO);
     mock_elapsed_time(Duration::from_millis(200));
 }
@@ -482,7 +484,7 @@ fn glide_to(a: &AppWindow, dispatch: impl FnOnce(), target: f32, cap: f64) {
         );
         previous_step = step;
     }
-    let rows = ((target - from).abs() / 48.).ceil();
+    let rows = ((target - from).abs() / 48.).ceil() as f64;
     let built = metrics(a, "ModsTab::list-metrics")[0] - before;
     assert!(
         built <= rows + 2.,
@@ -559,7 +561,7 @@ fn installed(a: &AppWindow, expected_update: &str) {
     for delta in [-100000., 100000.].into_iter().cycle().take(40) {
         let before = metrics(a, "ModsTab::list-metrics")[0];
         list.scroll(0., delta);
-        settle(a);
+        settle();
         let target = if delta < 0. { bottom } else { 0. };
         check_installed_view(a, "single wheel jump", target);
         assert!(metrics(a, "ModsTab::list-metrics")[0] - before <= 257. + 2.);
@@ -578,10 +580,10 @@ fn installed(a: &AppWindow, expected_update: &str) {
     check_installed_view(a, "return to first row", 0.);
     wheel_installed(a, cap, bottom);
     wheel_clock_and_direction(a, cap, bottom);
-    wheel_over_row_controls(a, cap);
+    wheel_over_row_controls(a);
     // A physical click still reaches the row's own control after a glide.
     e(a, "ModsTab::installed-list").scroll(0., 100000.);
-    settle(a);
+    settle();
     check_installed_view(a, "before post-glide click", 0.);
     let clicks = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
     let recorded = clicks.clone();
@@ -601,7 +603,7 @@ fn installed(a: &AppWindow, expected_update: &str) {
         let expected = (offset(a) - 48.).max(bottom);
         let before = metrics(a, "ModsTab::list-metrics")[0];
         list.scroll(0., -48.);
-        settle(a);
+        settle();
         assert!(
             (offset(a) - expected).abs() < 0.1,
             "row step must land on its target: {} != {expected}",
@@ -892,20 +894,19 @@ fn controlled_recycle(a: &AppWindow) {
         "selection-mode admission must cancel a held enable-switch gesture"
     );
     m.set_selecting(false);
-    let cap = (metrics(a, "ModsTab::list-metrics")[3] / 48.).ceil() * 3. + 8.;
     let bottom = e(a, "ModsTab::installed-list").size().height - 257. * 48.;
     // One gesture is an eased sweep, so its constructor budget is the number of
-    // rows it actually passes through, which `glide_to` asserts itself.
+    // rows it actually passes through, asserted per gesture below.
     for delta in [-100000., 100000.].into_iter().cycle().take(8) {
         let before = metrics(a, "ModsTab::list-metrics")[0];
         e(a, "ModsTab::installed-list").scroll(0., delta);
-        settle(a);
+        settle();
         let target = if delta < 0. { bottom } else { 0. };
         assert!((offset(a) - target).abs() < 0.1);
         assert!(metrics(a, "ModsTab::list-metrics")[0] - before <= 257. + 2.);
     }
     e(a, "ModsTab::installed-list").scroll(0., -100000.);
-    settle(a);
+    settle();
     assert!(
         ElementHandle::find_by_element_id(a, "ModsTab::installed-row")
             .all(|r| r.accessible_label().as_deref() != Some("replacement-focus.jar"))
@@ -934,7 +935,7 @@ fn controlled_recycle(a: &AppWindow) {
         "recycled pointer activation cannot leave stale keyboard admission"
     );
     e(a, "ModsTab::installed-list").scroll(0., 100000.);
-    settle(a);
+    settle();
     gallery::acknowledge_fixture_toggle(a, last_name, false).unwrap(); // Completion while offscreen.
     let after = installed_state(&source);
     assert_eq!(
@@ -947,7 +948,7 @@ fn controlled_recycle(a: &AppWindow) {
         (format!("{last_name}.disabled"), false, before[256].2)
     );
     e(a, "ModsTab::installed-list").scroll(0., -100000.);
-    settle(a);
+    settle();
     let disabled = format!("{last_name}.disabled");
     let toggle = child(&row_named(a, &disabled), "InstalledModRow::toggle");
     assert_eq!(
@@ -977,7 +978,7 @@ fn controlled_recycle(a: &AppWindow) {
     m.set_installed(snapshot.clone());
     m.set_installed_rows(mods_presentation::visible_installed(snapshot.clone()));
     e(a, "ModsTab::installed-list").scroll(0., 100000.);
-    settle(a);
+    settle();
     let toggle = child(
         &row_named(a, "new-snapshot.jar.disabled"),
         "InstalledModRow::toggle",
@@ -1075,7 +1076,7 @@ fn filtered_pointer_targets(a: &AppWindow) {
         vec![("fixture-001-Ж.jar".to_owned(), false)]
     );
     list.scroll(0., -32. * 48.);
-    settle(a);
+    settle();
     assert_eq!(top_switch(32), position);
     // A release in the same turn as a seek must not activate the old slot.
     down();
@@ -1085,7 +1086,7 @@ fn filtered_pointer_targets(a: &AppWindow) {
     mock_elapsed_time(Duration::ZERO);
     assert_eq!(top_switch(64), position);
     list.scroll(0., 32. * 48.);
-    settle(a);
+    settle();
     assert_eq!(top_switch(32), position);
     // Mouse capture can consume wheel events. Force actual delegate destruction
     // through the external offset during the grab. Deliver each property change
@@ -1106,7 +1107,7 @@ fn filtered_pointer_targets(a: &AppWindow) {
         assert_eq!(calls.borrow().len(), 1, "recycled press or stale Space");
         if !return_to_origin {
             list.scroll(0., 32. * 48.);
-            settle(a);
+            settle();
             assert_eq!(top_switch(32), position);
         }
     }
