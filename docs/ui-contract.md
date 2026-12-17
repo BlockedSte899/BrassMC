@@ -1006,6 +1006,15 @@ SVG проверяется до pixmap allocation/render: parsed Path.fill/strok
 отвергаются рекурсивно, включая Node.subroots/flattened text/referenced subtrees;
 маленький canvas не разрешает огромную pattern tile. RGBA→Slint Image создаётся на UI thread,
 не dataURL и не deferred unchecked path decode. Size=`"width × height"`.
+The full raster belongs to the **open** viewer, not a warm cache. The global
+model outlives the conditional dialog: closing it (button/Escape), accepted
+navigation away or Files session teardown now releases `image` and clears
+`loading`. The existing small name/size/error fields are reset on the next open
+as before. Navigation retires the image document even when the Files listing is
+reused on a same-ID tab return. Delivery requires a current snapshot, document
+generation and open viewer. A duplicate viewer close cannot retire an editor
+document. Hiding an **open** viewer in the tray is not a document close.
+Reopening a closed image already reads the file anew; no restore IO is added.
 §23's input/gutter/selection/toolbar use Theme; native scroll chrome retains the
 existing standard ScrollView. Labels use bundled @tr EN/RU.
 
@@ -3011,8 +3020,9 @@ This is a deliberately partial, reconstructable-UI-only optimization:
 - Passive Files thumbnails cancel pending/queued worker generations, clear
   their LRU and row images, and reject hidden viewport requests. Restore requests
   the retained range with the worker's fresh serial and current Files snapshot.
-  Entries, selection, clipboard, paths, editor drafts, and the explicit full-image
-  viewer are NOT discarded. A retained Files session on another tab refills on
+  Entries, selection, clipboard, paths, editor drafts, and an **open** full-image
+  viewer are NOT discarded. A closed viewer no longer owns full-resolution
+  pixels (see `ImageViewerModel`). A retained Files session on another tab refills on
   its normal same-ID reopen. Installed-file transactions are not cancelled.
 - Ordered console events and bounded `ConsoleState` continue to collect live
   lines, sequence identities, EOF/stopped markers and pending tail results.
@@ -3083,7 +3093,7 @@ invalidation remains separate. Tray-unavailable/disabled/reconfigured recovery
 uses the same successful Show path, rebuilding UI; failure to Show keeps its
 previous hidden state and the existing registration/retry behavior.
 
-Not all UI memory is disposable: renderer/font/internal GPU caches, explicit
+Not all UI memory is disposable: renderer/font/internal GPU caches, an open
 image viewer, draft models, historical selections, console data and other screen
 caches are retained. No allocator/RSS return, numeric CPU/RAM saving or native
 visual PASS is asserted from source changes.
@@ -4018,6 +4028,11 @@ patterns/isolation, complexity cap). Then existing image crate downsizes to fit
 GIF uses the existing first-frame decoder. No file:// or direct Slint path decode.
 Inherited non-adversarial external-rename/TOCTOU limitation remains unchanged.
 Test seam FilesDependencies.before-thumbnail is no-op production, on worker only.
+The synthetic full-viewer lifecycle checks are separate from thumbnail eviction:
+they cover retention while open across Hide/Show, release on close/navigation/
+session teardown, a post-decode barrier across same-server tab ABA with and
+without a replacement image, and a redundant close during an editor draft.
+These check model ownership, not allocator or renderer reclamation.
 
 ### Compact editor and real history
 

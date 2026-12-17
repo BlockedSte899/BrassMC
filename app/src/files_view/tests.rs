@@ -491,8 +491,13 @@ pub(crate) async fn checks() {
     assert_eq!(app.get_image_size(), "2 × 3");
     assert!(app.get_image_error().is_empty());
     click(&app, "ImageViewerDialog::close-image");
+    assert_eq!(app.global::<ImageViewerModel>().get_image().size().width, 0);
     open_entry(&app, "a.txt").await;
     edit(&app, "EditorDialog::content", "edited text\nsecond");
+    assert!(app.get_editor_dirty());
+    let document = bridge.files_view().session().document;
+    app.global::<ImageViewerModel>().invoke_close();
+    assert_eq!(bridge.files_view().session().document, document);
     assert!(app.get_editor_dirty());
     turn().await;
     until("edited line analysis", || {

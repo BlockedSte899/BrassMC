@@ -13,6 +13,72 @@ fn row(app: &AppWindow, name: &str) -> crate::FileItem {
         .find(|r| r.name == name)
         .unwrap()
 }
+
+async fn viewer_lifetime(app: &AppWindow, controller: &FilesController) {
+    let files = app.global::<FilesModel>();
+    let viewer = app.global::<ImageViewerModel>();
+    let desktop = app.global::<crate::DesktopModel>();
+    let server = app.global::<ServerView>();
+    files.invoke_open_entry("sample.png".into());
+    until("full viewer separate decode", || !viewer.get_loading()).await;
+    assert_eq!(app.get_image_size(), "320 × 160");
+    assert_eq!(viewer.get_image().size().width, 320);
+    let document = controller.session().document;
+    desktop.invoke_request_close();
+    assert!(!app.get_desktop_window_visible());
+    assert!(viewer.get_open());
+    assert_eq!(viewer.get_image().size().width, 320);
+    desktop.invoke_show();
+    assert!(app.get_desktop_window_visible());
+    assert_eq!(controller.session().document, document);
+    assert_eq!(viewer.get_image().size().width, 320);
+    viewer.invoke_close();
+    assert!(!viewer.get_open());
+    assert_eq!(viewer.get_image().size().width, 0);
+    assert!(row(app, "sample.png").selected);
+
+    // Hold a completed decode across accepted navigation, then reuse the same
+    // Files snapshot. Test both a closed viewer and a newer live document.
+    for reopen in [false, true] {
+        let (ready, release) = controller.session().image_delivery.arm();
+        files.invoke_open_entry("sample.png".into());
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(viewer.get_loading());
+        let pending = controller.session().document;
+        server.invoke_select_tab("console".into());
+        assert_eq!(server.get_active_tab(), "console");
+        assert_ne!(controller.session().document, pending);
+        assert!(!viewer.get_open());
+        assert!(!viewer.get_loading());
+        server.invoke_select_tab("files".into());
+        assert_eq!(server.get_active_tab(), "files");
+        if reopen {
+            files.invoke_open_entry("stamp.bmp".into());
+            until("replacement image", || !viewer.get_loading()).await;
+            assert_eq!(viewer.get_image().size().width, 16);
+        }
+        let received = controller.session().image_replies;
+        release.send(()).unwrap();
+        until("retired viewer reply reached UI", || {
+            controller.session().image_replies > received
+        })
+        .await;
+        assert_eq!(viewer.get_open(), reopen);
+        assert!(viewer.get_error().is_empty());
+        assert_eq!(viewer.get_image().size().width, if reopen { 16 } else { 0 });
+        if reopen {
+            assert_eq!(app.get_image_size(), "16 × 8");
+            server.invoke_select_tab("console".into());
+            assert_eq!(viewer.get_image().size().width, 0);
+            server.invoke_select_tab("files".into());
+        }
+        assert!(row(app, "sample.png").selected);
+    }
+}
+
 pub(super) async fn checks() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
@@ -176,11 +242,7 @@ pub(super) async fn checks() {
     assert!((127..=128).contains(&alpha));
     assert!(!row(&app, "bad.png").has_thumbnail);
     assert!(app.get_files_error().is_empty());
-    app.global::<FilesModel>()
-        .invoke_open_entry("sample.png".into());
-    until("full viewer separate decode", || !app.get_image_loading()).await;
-    assert_eq!(app.get_image_size(), "320 × 160");
-    app.global::<ImageViewerModel>().invoke_close();
+    viewer_lifetime(&app, bridge.files_view()).await;
     // Explicit refresh invalidates even identical size/modified metadata.
     until("stamp initially cached", || {
         row(&app, "stamp.bmp").has_thumbnail
@@ -293,7 +355,13 @@ pub(super) async fn checks() {
     until("new root preview", || row(&app, "sample.png").has_thumbnail).await;
     assert_eq!(pixel(&row(&app, "sample.png")), [0, 255, 0, 255]);
     // Closing clears image ownership, and canonical-root symlink admission stays strict.
+    m.invoke_open_entry("sample.png".into());
+    until("new root full image", || !app.get_image_loading()).await;
+    let viewer = app.global::<ImageViewerModel>();
+    assert_eq!(viewer.get_image().size().width, 320);
     m.invoke_close();
+    assert!(!viewer.get_open());
+    assert_eq!(viewer.get_image().size().width, 0);
     assert_eq!(m.get_entries().row_count(), 0);
     #[cfg(unix)]
     {

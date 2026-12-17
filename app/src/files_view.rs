@@ -59,6 +59,10 @@ struct Session {
     generation: u64,
     request: u64,
     document: u64,
+    #[cfg(test)]
+    image_delivery: Arc<crate::app_core::TestDelivery>,
+    #[cfg(test)]
+    image_replies: usize,
     revision: u64,
     snapshot: Option<Snapshot>,
     entries: Vec<files::FileEntry>,
@@ -125,7 +129,7 @@ impl FilesController {
         m.set_dragging(false);
         m.set_error("".into());
         reset_editor(app);
-        app.global::<ImageViewerModel>().set_open(false);
+        release_viewer(app);
     }
     fn open(&self, app: &AppWindow, id: &str) {
         if app.global::<FilesModel>().get_server_id() == id
@@ -742,13 +746,25 @@ impl FilesController {
                     }
                 })
                 .await;
+            #[cfg(test)]
+            if image {
+                let delivery = this.session().image_delivery.clone();
+                delivery.wait().await;
+            }
             let weak = this.weak.clone();
             let _ = weak.upgrade_in_event_loop(move |app| {
+                #[cfg(test)]
+                if image {
+                    this.session().image_replies += 1;
+                }
                 if !this.accept(&app, &snapshot) || this.session().document != document {
                     return;
                 }
                 if image {
                     let m = app.global::<ImageViewerModel>();
+                    if !m.get_open() {
+                        return;
+                    }
                     m.set_loading(false);
                     match result {
                         Ok(Document::Image(i)) => {
@@ -914,6 +930,14 @@ impl FilesController {
 fn line_count(text: &str) -> i32 {
     (text.bytes().filter(|b| *b == b'\n').count() + 1).min(i32::MAX as usize) as i32
 }
+/// The global outlives the conditional dialog. Drop its full-resolution
+/// pixels on document/session close, not on a tray visibility transition.
+fn release_viewer(app: &AppWindow) {
+    let viewer = app.global::<ImageViewerModel>();
+    viewer.set_open(false);
+    viewer.set_loading(false);
+    viewer.set_image(slint::Image::default());
+}
 fn reset_editor(app: &AppWindow) {
     let m = app.global::<EditorModel>();
     m.set_open(false);
@@ -960,7 +984,12 @@ pub(crate) fn request_navigation(app: &AppWindow, kind: &str, target: &str) -> b
         return false;
     }
     m.set_open(false);
-    app.global::<ImageViewerModel>().set_open(false);
+    // Same-ID tab returns reuse the Files snapshot. Retire the document too,
+    // or a delayed image could repopulate a closed or reopened viewer.
+    let viewer = app.global::<ImageViewerModel>();
+    if viewer.get_open() {
+        viewer.invoke_close();
+    }
     true
 }
 pub(crate) fn connect(
@@ -1298,9 +1327,12 @@ pub(crate) fn connect(
         ImageViewerModel,
         on_close,
         |c: &FilesController, a: &AppWindow| {
+            // A redundant viewer close must not retire a later text document.
+            if !a.global::<ImageViewerModel>().get_open() {
+                return;
+            }
             c.session().document += 1;
-            a.global::<ImageViewerModel>().set_open(false);
-            a.global::<ImageViewerModel>().set_loading(false);
+            release_viewer(a);
         }
     );
     c
