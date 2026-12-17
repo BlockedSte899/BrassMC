@@ -158,6 +158,16 @@ impl TestDelivery {
         }
         self.1.fetch_add(1, Ordering::AcqRel);
     }
+    /// Dedicated projection thread only; never block the UI or Tokio executor.
+    #[cfg(unix)]
+    pub(crate) fn wait_blocking(&self) {
+        let gate = self.0.lock().unwrap().take();
+        if let Some((arrived, wait)) = gate {
+            let _ = arrived.send(());
+            let _ = wait.blocking_recv();
+        }
+        self.1.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// Validated transaction, shared by all frontends. No core mutation until

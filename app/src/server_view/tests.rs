@@ -556,6 +556,10 @@ async fn checks() -> (AppWindow, crate::desktop::Desktop, Arc<CoreState>) {
     app.global::<crate::DesktopModel>().invoke_request_close();
     assert!(!app.get_desktop_window_visible());
     assert!(!poll_allowed(&app, &core));
+    assert_eq!(
+        app.global::<LogsModel>().get_source_lines().row_count(),
+        600
+    );
     assert_eq!(console.get_pages(), retained_console_pages);
     assert!(
         console.get_selection_held(),
@@ -1072,5 +1076,183 @@ async fn hidden_stopped_console_stats_checks() {
             "preserved unsaved editor"
         );
     }
+    hidden_console_rows_checks(&app, &bridge).await;
     app.hide().unwrap();
+}
+
+/// Continue on the synthetic window, with a new empty tail and no process.
+/// Hold a real projection across an ABA, then hold its successor so a transient
+/// stale publication cannot be masked by the restored view.
+async fn hidden_console_rows_checks(app: &AppWindow, bridge: &crate::bridge::Bridge) {
+    let view = bridge.server_view();
+    let console = app.global::<ConsoleModel>();
+    let desktop = app.global::<crate::DesktopModel>();
+    app.global::<ServersModel>()
+        .invoke_open_server("rows".into());
+    until("synthetic empty tail", || {
+        app.get_selected_server() == "rows" && app.get_console_booted()
+    })
+    .await;
+    let append = |line: &str| {
+        view.event(
+            app,
+            &SinkEvent::ConsoleRecord {
+                id: "rows".into(),
+                sequence: crate::services::utils::ringbuffer::next_sequence(),
+                line: line.into(),
+            },
+        );
+        view.flush(app);
+    };
+    append("keep Ω");
+    append("unfiltered only");
+    element(app, "Console::search").set_accessible_value("KEEP");
+    until("filtered page published before hide", || {
+        console.get_display_text() == "keep Ω" && console.get_query() == "KEEP"
+    })
+    .await;
+    let first_id = console.get_source_row_ids().row_data(0).unwrap();
+    let generation = {
+        let mut data = view.data.lock().unwrap();
+        data.histories
+            .entry("rows".into())
+            .or_default()
+            .record("list".into());
+        data.console.generation
+    };
+    console.set_command("unsent".into());
+    let editor = app.global::<crate::EditorModel>();
+    editor.set_content("unsaved".into());
+    let copied = std::rc::Rc::new(std::cell::RefCell::new(String::from("sentinel")));
+    app.on_copy_text({
+        let copied = copied.clone();
+        move |text| *copied.borrow_mut() = text.to_string()
+    });
+    let (old_ready, old_release) = bridge.console_delivery().arm();
+    console.invoke_present();
+    tokio::time::timeout(Duration::from_secs(5), old_ready)
+        .await
+        .unwrap()
+        .unwrap();
+
+    desktop.invoke_request_close();
+    assert!(!app.get_desktop_window_visible());
+    let reset = console.get_display_revision();
+    assert_eq!(console.get_pages().row_count(), 0);
+    assert_eq!(console.get_frozen_source().row_count(), 0);
+    assert_eq!(app.get_console_total(), 2);
+    assert_eq!(app.get_console_visible(), 0);
+    assert_eq!(console.get_source_lines().row_count(), 0);
+    assert_eq!(console.get_source_row_ids().row_count(), 0);
+    console.invoke_copy_all();
+    assert_eq!(copied.borrow().as_str(), "sentinel");
+    append("keep Ω");
+    {
+        let data = view.data.lock().unwrap();
+        assert_eq!(data.console.lines.len(), 3);
+        assert_eq!(data.console.row_ids.len(), 3);
+        assert_eq!(data.console.query, "KEEP");
+        assert!(data.dirty);
+    }
+    assert_eq!(app.get_console_visible(), 0);
+    assert_eq!(console.get_source_lines().row_count(), 0);
+    let (fresh_ready, fresh_release) = bridge.console_delivery().arm();
+    desktop.invoke_show(); // No event-loop turn since Hide.
+    assert_eq!(app.get_console_total(), 3);
+    assert_eq!(lines(app), ["keep Ω", "keep Ω"]);
+    assert_eq!(console.get_source_row_ids().row_count(), 2);
+    assert_eq!(console.get_source_row_ids().row_data(0).unwrap(), first_id);
+    let second_id = console.get_source_row_ids().row_data(1).unwrap();
+    assert_ne!(second_id, first_id);
+    assert_eq!(console.get_query(), "KEEP");
+    assert_eq!(console.get_command(), "unsent");
+    assert_eq!(editor.get_content(), "unsaved");
+    assert_eq!(view.data.lock().unwrap().console.generation, generation);
+    console.invoke_copy_all();
+    assert_eq!(copied.borrow().as_str(), "keep Ω\nunfiltered only\nkeep Ω");
+
+    old_release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), fresh_ready)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(console.get_display_revision(), reset);
+    assert_eq!(console.get_display_count(), 0);
+    fresh_release.send(()).unwrap();
+    until("rebuilt filtered projection", || {
+        console.get_display_text() == "keep Ω\nkeep Ω"
+    })
+    .await;
+    assert_eq!(console.get_display_row_ids().row_data(0).unwrap(), first_id);
+
+    // A standalone suspend retires the projection, never its source. With a
+    // mismatched source, Hide must still retire output but cannot evict inputs.
+    let filtered = console.get_lines();
+    let source = console.get_source_lines();
+    let ids = console.get_source_row_ids();
+    console.invoke_suspend_output();
+    assert_eq!(console.get_display_count(), 0);
+    assert_eq!(console.get_lines(), filtered);
+    assert_eq!(console.get_source_lines(), source);
+    assert_eq!(console.get_source_row_ids(), ids);
+    until("standalone suspend reprojects", || {
+        console.get_display_text() == "keep Ω\nkeep Ω"
+    })
+    .await;
+    console.set_source_server("retired".into());
+    *copied.borrow_mut() = "mismatch sentinel".into();
+    console.invoke_copy_all();
+    assert_eq!(copied.borrow().as_str(), "mismatch sentinel");
+    desktop.invoke_request_close();
+    assert!(!app.get_desktop_window_visible());
+    assert_eq!(console.get_source_server(), "retired");
+    assert_eq!(console.get_display_count(), 0);
+    assert_eq!(console.get_pages().row_count(), 0);
+    assert_eq!(console.get_frozen_source().row_count(), 0);
+    assert_eq!(console.get_lines(), filtered);
+    assert_eq!(console.get_source_lines(), source);
+    assert_eq!(console.get_source_row_ids(), ids);
+    append("new unfiltered row");
+    assert_eq!(console.get_source_lines().row_count(), 3);
+    desktop.invoke_show();
+    assert_eq!(console.get_source_server(), "rows");
+    assert_eq!(console.get_source_lines().row_count(), 4);
+    assert_eq!(console.get_source_row_ids().row_data(0).unwrap(), first_id);
+    console.invoke_copy_all();
+    assert_eq!(
+        copied.borrow().as_str(),
+        "keep Ω\nunfiltered only\nkeep Ω\nnew unfiltered row"
+    );
+    until("matching projection after source repair", || {
+        console.get_display_text() == "keep Ω\nkeep Ω"
+    })
+    .await;
+
+    // Quiet ABA on another tab: the synthetic root has no real log files.
+    // Restore the mirrors immediately, but only shape pages on Console return.
+    let server = app.global::<ServerView>();
+    server.invoke_select_tab("logs".into());
+    assert_eq!(server.get_active_tab(), "logs");
+    desktop.invoke_request_close();
+    assert_eq!(app.get_console_visible(), 0);
+    assert_eq!(console.get_source_lines().row_count(), 0);
+    desktop.invoke_show();
+    assert_eq!(server.get_active_tab(), "logs");
+    assert_eq!(lines(app), ["keep Ω", "keep Ω"]);
+    assert_eq!(console.get_source_lines().row_count(), 4);
+    assert_eq!(console.get_source_row_ids().row_data(1).unwrap(), second_id);
+    until("synthetic logs restore settled", || !app.get_logs_loading()).await;
+    assert_eq!(console.get_display_count(), 0);
+    server.invoke_select_tab("console".into());
+    until("reproject after returning from Logs", || {
+        console.get_display_text() == "keep Ω\nkeep Ω"
+    })
+    .await;
+    assert_eq!(view.data.lock().unwrap().console.generation, generation);
+    assert_eq!(console.get_query(), "KEEP");
+    assert_eq!(console.get_command(), "unsent");
+    console.invoke_history_up();
+    assert_eq!(console.get_command(), "list");
+    console.invoke_history_down();
+    assert_eq!(console.get_command(), "unsent");
 }

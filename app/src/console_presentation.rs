@@ -143,6 +143,8 @@ pub fn pages(lines: &[SharedString]) -> (Vec<ConsolePage>, Vec<SharedString>) {
 pub struct Presentation {
     _timer: slint::Timer,
     worker: LatestWorker<Job>,
+    #[cfg(all(test, unix))]
+    pub(crate) delivery: Arc<crate::app_core::TestDelivery>,
 }
 impl Drop for Presentation {
     fn drop(&mut self) {
@@ -191,8 +193,14 @@ macro_rules! connect_channel {
             let weak = app.as_weak();
             let retry = dirty.clone();
             let metadata = published.clone();
+            #[cfg(all(test, unix))]
+            let delivery = Arc::new(crate::app_core::TestDelivery::default());
+            #[cfg(all(test, unix))]
+            let before_delivery = delivery.clone();
             let worker = LatestWorker::new("console-text", move |serial, job: Job, ctx| {
                 let output = project(&job);
+                #[cfg(all(test, unix))]
+                before_delivery.wait_blocking();
                 let weak = weak.clone();
                 let retry = retry.clone();
                 let metadata = metadata.clone();
@@ -267,6 +275,12 @@ macro_rules! connect_channel {
             let weak = app.as_weak();
             app.global::<$model>().on_copy_all(move || {
                 if let Some(app) = weak.upgrade() {
+                    // Never replace the clipboard with an evicted console model.
+                    if $tab == "console"
+                        && !app.global::<crate::DesktopModel>().get_window_visible()
+                    {
+                        return;
+                    }
                     let m = app.global::<$model>();
                     if m.get_source_server() != app.global::<crate::ServerView>().get_server_id() {
                         return;
@@ -292,10 +306,9 @@ macro_rules! connect_channel {
             app.global::<$model>().on_reset_output(move || {
                 cancel.cancel();
                 pending.store(true, Ordering::Release);
-                reset_metadata
+                *reset_metadata
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Vec::new();
                 if let Some(app) = weak.upgrade() {
                     let m = app.global::<$model>();
                     m.set_pinned_page(-1);
@@ -324,6 +337,9 @@ macro_rules! connect_channel {
                 pending.store(true, Ordering::Release);
                 if let Some(app) = weak.upgrade() {
                     let m = app.global::<$model>();
+                    // This callback owns only the projection. Even a mismatched
+                    // target must retire stale output; only the production
+                    // ServerBridge can decide to detach Console source models.
                     // A manual viewport/native selection can contain historical
                     // text no longer in the bounded ring. It is NOT disposable.
                     if disposable(
@@ -381,13 +397,15 @@ macro_rules! connect_channel {
             Some(Presentation {
                 _timer: timer,
                 worker,
+                #[cfg(all(test, unix))]
+                delivery,
             })
         }
     };
 }
 connect_channel!(connect, ConsoleModel, "console");
 connect_channel!(connect_logs, LogsModel, "logs");
-fn disposable(following: bool, selection_held: bool, pinned_page: i32) -> bool {
+pub(crate) fn disposable(following: bool, selection_held: bool, pinned_page: i32) -> bool {
     following && !selection_held && pinned_page < 0
 }
 #[cfg(test)]

@@ -347,7 +347,8 @@ Search input uses `text <=> ConsoleModel.query`; its edited notification then
 calls `search(text)` to update the Rust `ConsoleState.query` filter. The callback
 alone is not a setter of the bound UI property. A programmatic fixture must
 establish both sides, or use the actual keyboard/accessibility input path.
-The hide/restore regression uses the production accessibility set-value action
+The retained-selection hide/restore regression uses the production accessibility
+set-value action
 (bound text update followed by edited/search, without changing native focus) and
 checks nonempty UI query, Rust filter and matching rows before hiding, while
 hidden, immediately on Show and after accepted asynchronous inventory/deferred UI
@@ -3019,14 +3020,37 @@ This is a deliberately partial, reconstructable-UI-only optimization:
   the dirty bit set. Restore flushes that retained state once. It does NOT reload
   a smaller process ring or clear history, command/query, selection identity,
   drafts or in-flight sends. This intentionally retains non-reconstructable data.
+- In the production bridge, `flush` builds **three** ConsoleModel mirrors from
+  this Rust state: filtered/localized `lines`, unfiltered `source-lines` and
+  filtered `source-row-ids`. On Hide, after projection cancellation, the bridge
+  detaches these models only for a matching source/server with retained Rust
+  state, following=true, selection-held=false and pinned-page<0. In that case
+  `console-visible` and the source-tail probe are temporarily zero/empty;
+  `console-total` remains the last published count, not a hidden live counter.
+  Show rebuilds all three synchronously from **current** rows, IDs and query,
+  even without intervening events or on another tab. Hidden Console `copy-all()`
+  is a no-op, never an empty clipboard write. Logs keeps its source models:
+  rereading a mutable disk file cannot reconstruct the same snapshot.
 - Console/Logs `suspend-output()` (`on_suspend_output` / `invoke_suspend_output`)
   cancels only text-projection workers and retires their serials. Joined text,
   pages, tones, offsets and frozen-source duplicates are released only when
   following=true, selection-held=false and pinned-page<0. A manual viewport or
   native selection may contain historical text no longer in the bounded source:
-  these pages are deliberately retained. Source models remain. Restore marks
+  these pages and source models are deliberately retained. Reset also drops
+  the slot vector's backing allocation. A projection already running can retain
+  its inputs until completion but cannot republish across Hide/Show. Restore marks
   projection dirty for the existing coalesced presentation timer (≤350ms nominal
   interval, not a service-control delay). No new `@testable` state is added.
+  **Two distinct ownership checks:** `suspend-output()` always retires the
+  worker serial and resets disposable **output**, even if `source-server` and
+  `ServerView.server-id` disagree. Keeping the old output could expose stale
+  pages while resubmission is blocked by the mismatch. A standalone call never
+  detaches source models. On Hide the bridge separately requires **both** IDs
+  to match `ConsoleState.server` before detaching Console **inputs**. A mismatch
+  therefore retains the inputs, not permission to display or copy them. Show
+  rebinds the source ID and rows from `ConsoleState`; projection submission and
+  Copy All still require a matching target. If another tab is active, Console
+  page reconstruction waits until Console is active again.
 - Log-view reads are not admitted hidden. Existing reads complete off-thread,
   but cannot publish across visibility generations. On restore, the active Logs
   tab requests a fresh read even for a stopped server, coalesced behind any old
@@ -3073,6 +3097,12 @@ consumes each event hidden, then checks unknown/zero values immediately on Show
 without yielding to inventory/timers, while retaining console/editor state.
 Synthetic publication checks cover running counts, known→unknown, current
 selection, both inventory fences, hidden/native visibility and other-route guards.
+The synthetic Console case also holds a completed text projection across rapid
+Hide/Show and blocks its successor to check for stale publication. It checks
+mirror eviction, distinct IDs for duplicate matches, hidden ingestion, standalone
+suspension, mismatched-source retention and repair, quiet Hide/Show on Logs,
+unfiltered Copy All, history and drafts, separately from the retained-selection
+case.
 Pure tests cover visible-generation ABA and cancelled icon cache
 installation/page-disposal policy. **NOT RUN for this change**: build, clippy,
 Cargo tests, GUI and before/after measurements (explicit OOM safety restriction).
@@ -4227,7 +4257,7 @@ reintroducing a whole-megabyte shaping burst. At height H, live text is bounded 
 roughly (ceil(H/20)+6)*2048+2*32768 bytes plus one pinned <=32768-byte page.
 Normal records remain no-wrap with shared horizontal scroll; LogsTab is unchanged.
 
-`copy-all()` is explicitly UNFILTERED and always captures latest `source-lines`,
+While visible, `copy-all()` is explicitly UNFILTERED and captures latest `source-lines`,
 EVEN with Follow off or a pinned native selection (§25 supersedes the old global
 snapshot policy). Native page Copy still copies the exact selected frozen bytes.
 Joins logical source records with LF exactly once, retaining duplicates/order and

@@ -1081,20 +1081,44 @@ impl ServerBridge {
     }
 
     pub(crate) fn presentation_visibility_changed(&self, app: &AppWindow, visible: bool) {
-        if let Ok(mut d) = self.data.lock() {
+        let console = app.global::<ConsoleModel>();
+        let release_rows = if let Ok(mut d) = self.data.lock() {
             d.presentation_generation = d.presentation_generation.wrapping_add(1);
             d.logs_pending = false;
             d.dirty = true;
-        }
+            !visible
+                && console.get_source_server() == d.console.server.as_str()
+                && app.global::<ServerView>().get_server_id() == d.console.server.as_str()
+                && crate::console_presentation::disposable(
+                    console.get_following(),
+                    console.get_selection_held(),
+                    console.get_pinned_page(),
+                )
+        } else {
+            false
+        };
         if visible {
             self.flush(app);
-            app.global::<ConsoleModel>().invoke_present();
+            console.invoke_present();
             app.global::<LogsModel>().invoke_present();
             if app.global::<ServerView>().get_active_tab() == "logs" {
                 self.refresh_logs(app); // refresh stopped servers too, without waiting for a poll
             }
         } else {
-            app.global::<LogsModel>().set_loading(false);
+            // Retire even a queued projection before detaching its input models.
+            // Do not gate suspend on release_rows: mismatched output must not
+            // survive a quick restore just because the inputs were retained.
+            // Only this bridge owns the ConsoleState that flush can rebuild from;
+            // Logs has no equivalent snapshot independent of a mutable disk file.
+            console.invoke_suspend_output();
+            if release_rows {
+                console.set_lines(ModelRc::default());
+                console.set_source_lines(ModelRc::default());
+                console.set_source_row_ids(ModelRc::default());
+            }
+            let logs = app.global::<LogsModel>();
+            logs.invoke_suspend_output();
+            logs.set_loading(false);
         }
     }
 

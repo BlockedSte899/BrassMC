@@ -70,6 +70,10 @@ impl Bridge {
     pub(crate) fn stop_card_timer(&self) {
         self._timer.stop();
     }
+    #[cfg(all(test, unix))]
+    pub(crate) fn console_delivery(&self) -> &crate::app_core::TestDelivery {
+        &self._console_presentation.as_ref().unwrap().delivery
+    }
     #[cfg(test)]
     pub(crate) fn details_view(&self) -> &crate::details_view::DetailsController {
         &self._details_view
@@ -337,8 +341,6 @@ pub(crate) fn connect_with_stage5d_dependencies(
                             rows.set_row_data(index, row);
                         }
                     }
-                    app.global::<crate::ConsoleModel>().invoke_suspend_output();
-                    app.global::<crate::LogsModel>().invoke_suspend_output();
                     files.suspend_thumbnails(&app);
                 }
             }
