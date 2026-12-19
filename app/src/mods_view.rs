@@ -483,19 +483,26 @@ impl Drop for IconBatchGuard {
         self.0.store(false, Ordering::Release);
     }
 }
+type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+
+fn pixel_cache() -> media::BoundedCache<Pixels> {
+    media::BoundedCache::new(|pixels: &Pixels| pixels.as_bytes().len())
+}
+
 #[derive(Clone)]
 pub(crate) struct ModsController {
     weak: Weak<AppWindow>,
     core: Arc<CoreState>,
     deps: ModsDependencies,
     data: Arc<Mutex<Session>>,
-    cache: Arc<media::Cache>,
+    // The model and the bounded cache share the same immutable RGBA allocation.
+    cache: Arc<media::BoundedCache<Pixels>>,
     media_slots: Arc<tokio::sync::Semaphore>,
     // Six bounded encoded bodies (including downloads/detached decoders), not
     // six concurrent decodes. Network permits cover transport ONLY.
     image_slots: Arc<tokio::sync::Semaphore>,
     // Each class may enqueue only one head at the shared heavy-memory gate.
-    // Gallery source/copy jobs cannot fill its FIFO ahead of all small icons.
+    // Gallery jobs cannot fill its FIFO ahead of all small icons.
     icon_decode_lane: Arc<tokio::sync::Semaphore>,
     gallery_decode_lane: Arc<tokio::sync::Semaphore>,
     // ONE heavy job across local/remote icons, gallery decode AND pixel copy.
@@ -508,7 +515,7 @@ impl ModsController {
             core,
             deps,
             data: Arc::default(),
-            cache: Arc::default(),
+            cache: Arc::new(pixel_cache()),
             media_slots: Arc::new(tokio::sync::Semaphore::new(3)),
             image_slots: Arc::new(tokio::sync::Semaphore::new(6)),
             icon_decode_lane: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -966,11 +973,19 @@ impl ModsController {
                         let _permit = permit;
                         let path = mods::path(&id, &name).ok()?;
                         let bytes = mod_icons::icon_bytes(&path)?;
-                        media::thumbnail(&bytes, "icon.png", 128).ok()
+                        let image = media::thumbnail(&bytes, "icon.png", 128).ok()?;
+                        to_pixels(&image, 128)
                     })
                     .await
                     .ok()
                     .flatten();
+                    let session = this.session();
+                    if s.cancel.load(Ordering::Acquire)
+                        || session.icon_round != round
+                        || this.core.directory_epoch.load(Ordering::Acquire) != s.epoch
+                    {
+                        break;
+                    }
                     this.cache.insert(key, image.clone());
                     image
                 };
@@ -981,7 +996,7 @@ impl ModsController {
                 let c = this.clone();
                 let scope = s.clone();
                 let _ = weak.upgrade_in_event_loop(move |app| {
-                    if !c.accepted(&app, &scope) {
+                    if !c.accepted(&app, &scope) || c.session().icon_round != round {
                         return;
                     }
                     let m = app.global::<ModsModel>();
@@ -994,7 +1009,7 @@ impl ModsController {
                                     && row.size_bytes == item.size.to_string()
                                 {
                                     if row.icon.size().width == 0 {
-                                        row.icon = to_image(&image);
+                                        row.icon = slint::Image::from_rgba8(image);
                                         v.set_row_data(i, row);
                                     }
                                     break;
@@ -1629,14 +1644,20 @@ impl ModsController {
         url: String,
         edge: u32,
         scope: &Scope,
-        cancel: &AtomicBool,
-    ) -> Option<media::Image> {
-        let cancelled = || {
-            cancel.load(Ordering::Acquire)
-                || scope.cancel.load(Ordering::Acquire)
-                || self.core.directory_epoch.load(Ordering::Acquire) != scope.epoch
-                || !self.core.ui_visible.load(Ordering::Acquire)
-                || self.core.quitting.load(Ordering::Acquire)
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<Pixels> {
+        let cancelled = {
+            let cancel = cancel.clone();
+            let scope_cancel = scope.cancel.clone();
+            let epoch = scope.epoch;
+            let core = self.core.clone();
+            move || {
+                cancel.load(Ordering::Acquire)
+                    || scope_cancel.load(Ordering::Acquire)
+                    || core.directory_epoch.load(Ordering::Acquire) != epoch
+                    || !core.ui_visible.load(Ordering::Acquire)
+                    || core.quitting.load(Ordering::Acquire)
+            }
         };
         if cancelled() || url.len() > 4096 || edge == 0 || edge > media::SCREENSHOT_EDGE {
             return None;
@@ -1678,38 +1699,55 @@ impl ModsController {
         if let Some(v) = self.cache.get(&key) {
             return v;
         }
-        let result = async {
-            let fetched = (self.deps.image)(url.clone()).await;
-            // Do NOT occupy a network slot while waiting for source decoding.
-            // The separate resident-body permit still bounds buffered bytes.
-            drop(permit);
-            let bytes = fetched?;
-            if bytes.len() as u64 > media::MAX_REMOTE_BYTES || cancelled() {
-                return Err("Catalog image cancelled or exceeds size limit".into());
-            }
-            let decode_permit = self
-                .decode_admission(edge > 128)
-                .await
-                .ok_or("Image decoder unavailable")?;
+        let fetched = (self.deps.image)(url.clone()).await;
+        // Only body residency, not transport, extends through decode.
+        drop(permit);
+        if cancelled() {
+            return None;
+        }
+        let (result, _admission) = if let Some(bytes) = fetched
+            .ok()
+            .filter(|bytes| bytes.len() as u64 <= media::MAX_REMOTE_BYTES)
+        {
+            let admission = self.decode_admission(edge > 128).await?;
             if cancelled() {
-                return Err("Catalog image cancelled".into());
+                return None;
+            }
+            // Two sources (including fallbacks) may resolve to the same URL.
+            // Recheck under admission: the previous decoder publishes before
+            // releasing it. A failed sibling must not discard valid bytes.
+            if let Some(hit) = self.cache.get(&key).flatten() {
+                return Some(hit);
             }
             #[cfg(test)]
             let before_decode = self.deps.before_image_decode.clone();
-            tokio::task::spawn_blocking(move || {
+            let retired = cancelled.clone();
+            let (pixels, admission) = tokio::task::spawn_blocking(move || {
                 let _resident = resident;
-                let _decode_permit = decode_permit;
                 #[cfg(test)]
                 before_decode(&url, edge);
-                media::thumbnail(&bytes, &url, edge)
+                let image = media::thumbnail(&bytes, &url, edge).ok();
+                if retired() {
+                    return None;
+                }
+                let pixels = image.and_then(|image| to_pixels(&image, edge));
+                // A detached job keeps admission but cannot write to the cache.
+                Some((pixels, admission))
             })
             .await
-            .map_err(|e| e.to_string())?
-        }
-        .await
-        .ok();
-        if cancelled() {
+            .ok()??;
+            (pixels, Some(admission))
+        } else {
+            (None, None)
+        };
+        // Serialize the last check and insertion with session retirement.
+        // Neither this lock nor the cache lock spans an await or pixel copy.
+        let session = self.session();
+        if session.generation != scope.generation || cancelled() {
             return None;
+        }
+        if let Some(hit) = self.cache.get(&key).flatten() {
+            return Some(hit);
         }
         self.cache.insert(key, result.clone());
         result
@@ -1795,7 +1833,7 @@ impl ModsController {
                                         if row.icon.size().width > 0 {
                                             continue;
                                         }
-                                        row.icon = to_image(&image);
+                                        row.icon = slint::Image::from_rgba8(image.clone());
                                         v.set_row_data(i, row);
                                     }
                                 }
@@ -1827,7 +1865,7 @@ impl ModsController {
         if !closing && (!self.available(app) || m.get_searching()) {
             return;
         }
-        let (project, revision, gallery) = {
+        let (project, revision, gallery, gallery_cancel) = {
             let mut d = self.session();
             let target = d.projects.iter().enumerate().find(|(_, p)| p.key() == key);
             let p = target
@@ -1839,11 +1877,11 @@ impl ModsController {
             if let Some(c) = &d.gallery_cancel {
                 c.store(true, Ordering::Release);
             }
-            d.gallery_cancel = Some(Arc::new(AtomicBool::new(false)));
+            let cancel = Arc::new(AtomicBool::new(false));
+            d.gallery_cancel = Some(cancel.clone());
             d.gallery += 1;
-            (p, d.revision, d.gallery)
+            (p, d.revision, d.gallery, cancel)
         };
-        let gallery_cancel = self.session().gallery_cancel.clone().unwrap_or_default();
         m.set_gallery(ModelRc::default());
         m.set_gallery_error("".into());
         m.set_gallery_loading(false);
@@ -1893,31 +1931,7 @@ impl ModsController {
                                         .await;
                                 }
                             }
-                            // The larger RGBA allocation/copy belongs off UI too.
-                            // Only Image::from_rgba8 (cheap ownership transfer) is
-                            // performed in the accepted event-loop completion.
-                            let pixels = if let Some(image) = image {
-                                let permit = c.decode_admission(true).await;
-                                let cancelled = cancel.load(Ordering::Acquire)
-                                    || scope.cancel.load(Ordering::Acquire)
-                                    || c.core.directory_epoch.load(Ordering::Acquire)
-                                        != scope.epoch
-                                    || !c.core.ui_visible.load(Ordering::Acquire)
-                                    || c.core.quitting.load(Ordering::Acquire);
-                                if let Some(permit) = permit.filter(|_| !cancelled) {
-                                    tokio::task::spawn_blocking(move || {
-                                        let _permit = permit;
-                                        to_pixels(&image)
-                                    })
-                                    .await
-                                    .ok()
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            (url, pixels)
+                            (url, image)
                         }
                     })
                     .buffered(3)
@@ -1927,7 +1941,8 @@ impl ModsController {
             };
             let result = tokio::select! {r=result=>r,_=mods::wait_cancel(s.cancel.clone())=>return,_=mods::wait_cancel(gallery_cancel.clone())=>return};
             let weak = this.weak.clone();
-            let _ = weak.upgrade_in_event_loop(move |app| {
+            let publisher = this.clone();
+            let deliver = move |app: AppWindow| {
                 if !this.accepted(&app, &s) || !this.searching_page(&app) || {
                     let d = this.session();
                     d.revision != revision || d.gallery != gallery
@@ -1978,6 +1993,13 @@ impl ModsController {
                     Err(e) => m.set_gallery_error(crate::settings_view::translate(&app, &e).into()),
                 }
                 m.set_cache_count(this.cache.len() as i32);
+            };
+            publisher.publish("gallery", move || {
+                let queued = weak.upgrade_in_event_loop(deliver);
+                #[cfg(test)]
+                assert!(queued.is_ok(), "gallery callback was not queued");
+                #[cfg(not(test))]
+                let _ = queued;
             });
         });
     }
@@ -2800,15 +2822,21 @@ fn reset_page(app: &AppWindow) {
     m.set_has_next(false);
     m.set_capped(false);
 }
-fn to_image(i: &media::Image) -> slint::Image {
-    slint::Image::from_rgba8(to_pixels(i))
-}
-fn to_pixels(i: &media::Image) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
-    slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+fn to_pixels(i: &media::Image, edge: u32) -> Option<Pixels> {
+    // clone_from_slice asserts the pixel count; reject incomplete pixels and
+    // unexpected dimensions before that one decoder-to-Slint copy.
+    if edge > media::SCREENSHOT_EDGE
+        || !(1..=edge).contains(&i.width)
+        || !(1..=edge).contains(&i.height)
+        || i.rgba.len() != i.width as usize * i.height as usize * 4
+    {
+        return None;
+    }
+    Some(Pixels::clone_from_slice(
         i.rgba.as_slice(),
         i.width,
         i.height,
-    )
+    ))
 }
 fn installed_display_name(name: &str) -> &str {
     match name

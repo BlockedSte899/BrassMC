@@ -2099,7 +2099,8 @@ Superseded queries/previews cancel pending requests. Local icon jobs use the ico
 class lane and the same common heavy-memory permit, not network admission (and
 are sequential within each refresh). A decoder owns its permit inside
 blocking work until it actually finishes, even on cancellation. Local decode
-sequential. Decoded cache≤256 entries **and**64MiB;
+sequential. The ModsController caches prepared RGBA pixels shared with its
+models (≤256 entries **and** 64 MiB of keyed payload, not all live pixels);
 failure cache bounded and refresh retries. Local key=root+filename+len+mtime;
 remote key=URL+thumbnail dimension. Models independently bounded: at most256 local
 icons,40 remote icons,6 gallery images; large installed lists use placeholders.
@@ -5544,9 +5545,10 @@ entry/test seam. Shared Files source guards remain8192 per axis,16,777,216 pixel
 128MiB decoder allocation limit, and the existing SVG resource/complexity guards.
 The higher *output* ceiling does not bypass source decompression-bomb admission.
 
-At most6 gallery images,3 admitted network futures, **one** source decode/resize
-or gallery pixel-buffer copy per ModsController. Following the review, admission
-is split without adding another decoder:
+At most 6 gallery images, 3 admitted image downloads, **one** heavy job per
+ModsController. On a miss the same blocking job decodes/resizes and prepares
+the Slint buffer. A hit at entry clones only a handle, without waiting for
+transport, body or decoder permits:
 
 - `image_slots=6`: bounded encoded-body residency, acquired before HTTP; the
   permit follows bytes through pending decode and into its blocking closure.
@@ -5555,8 +5557,8 @@ is split without adding another decoder:
   production fetch completes, including errors, BEFORE waiting for decoding.
   Slow source decoding no longer holds all network permits hostage.
 - `icon_decode_lane=1` and `gallery_decode_lane=1`: class lanes acquired BEFORE
-  the common gate. The icon lane includes local JAR icons; the gallery lane
-  includes source decode AND cached/uncached Slint pixel-buffer preparation.
+  the common gate. Both lanes include source decode AND pixel preparation
+  on misses; the icon lane includes local JAR icons.
   Only one head per class can join the common FIFO. Several gallery jobs cannot
   all enqueue ahead of the next icon. This is bounded class fairness, **not**
   hard icon priority, a new small-image decoder pool or preemption. Only after
@@ -5564,16 +5566,16 @@ is split without adding another decoder:
   ahead of it; this is NOT an end-to-end icon latency or residency guarantee.
 - `decode_slots=1`: the actual shared heavy-memory gate across BOTH classes,
   local icons and pixel copies. Class+common permits are owned INSIDE blocking
-  work until actual completion, including after caller cancellation. Cache-hit
-  pixel preparation also obtains them before spawning, not afterwards.
+  work until actual completion, including after caller cancellation. Remote
+  jobs return admission with the result through the synchronous cache commit.
+  Dropping the caller does not let a detached decoder insert into the cache.
 
 **Deliberate remaining tradeoff:** the six residency slots are shared, with no
 reserved icon quota. Gallery requests can occupy all six before a remote icon
 gets to its icon lane, so that icon may wait even with a free transport permit.
 Concretely, a cache-miss128px icon arriving after six gallery bodies have obtained
 residency must wait BEFORE its HTTP request/icon-lane admission; the three network
-permits may all be free. A cached gallery copy uses no remote-body slot but still
-occupies the single heavy gate. Releasing transport therefore does not guarantee
+permits may all be free. Releasing transport therefore does not guarantee
 that a new icon can start or that a local icon can decode immediately.
 Local icons do not need a remote-body slot, but share the same nonpreemptive
 heavy gate: a gallery decode/pixel copy can still delay local icons; a local
@@ -5598,23 +5600,51 @@ same RAII tokens. No second128MiB decoder is introduced for128px icons: their
 small OUTPUT edge says nothing about the accepted SOURCE's decode allocation.
 Cancellation/epoch/visibility gates are rechecked
 after download, after decoder admission and after decode; stale server/query/
-gallery generations still gate publication. Pixel-buffer allocation/copy for the
-larger gallery also happens in blocking work. The UI completion only transfers
-prepared buffers into Slint Images. Existing cache key includes URL+edge,
-cache≤256 entries **and**64MiB; failure cache/retry behavior is unchanged.
+gallery generations still gate publication. Remote cache commits recheck the
+session generation and cancellation under the session lock. Concurrent cold
+misses may already have started HTTP. A still-cached success wins over a late
+failure or a second body for that URL+edge; the decoder rechecks under admission.
+Local icon delivery also checks the listing round and does not overwrite an
+already populated row. Re-expanding a project still asks the catalog for its
+gallery **metadata**; a resident image hit needs no image download or decode.
+After eviction a new request may miss. Opening/navigating the viewer uses the
+live gallery model even if its cache entries have since been evicted.
 
-Per output≤1600²×4=10,240,000 bytes (~9.77MiB); six worst-case square images
-≤61,440,000 bytes (~58.59MiB) in the model/prepared gallery. The decoded cache and
-Slint model buffers are distinct allocations; cache eviction cannot free pixels
-still retained by a model or in-flight result. Add cache64MiB, at most6 encoded
-bodies including active downloads/detached workers (6×4MiB=24MiB, formerly at most
-3×4MiB=12MiB while network permits covered decoding), one shared source decode/
-conversion/resize or pixel copy, plus existing bounded local JAR inputs;
-renderer textures/codec scratch/other screens add overhead. **These are component
-ceilings, not a hard process RSS ceiling or an OOM guarantee.** Source decoding
-still needs the original accepted image before downscaling. No runtime RSS/native
-renderer profiling was permitted. Worlds/Datapacks gallery's independent512px
-presentation is unchanged.
+**CPU pixel ownership (pinned Slint / i-slint-core 1.18.1).** On a miss there
+is **one real copy** from the decoder's final straight RGBA8 slice into
+`SharedPixelBuffer<Rgba8Pixel>` (`clone_from_slice`, `SharedVector::from`).
+Dimensions and exact byte length are checked before the copy. The decoder Vec
+and prepared pixels briefly coexist; only the prepared handle leaves the job.
+No decoder Vec is kept in the Mods cache and no mutable slice is requested
+on the production path. This is not a zero-copy decoder or renderer.
+
+In `i-slint-core/graphics/image.rs`, `Image::from_rgba8` moves the handle into
+`EmbeddedImage` / `SharedImageBuffer::RGBA8`. Cloning this image or reading it
+back through `render_to_buffer` / `to_rgba8` clones the handle, with no format
+conversion in this variant. In `sharedvector.rs`, `Clone` increments the atomic
+reference count and keeps the same backing pointer; `make_mut_slice` detaches
+shared storage before mutation. This claim is specific to this format and
+version, not RGB conversion, premultiplication, renderer uploads or GPU caches.
+Only pixel buffers cross worker boundaries; Slint Images are built on the UI
+thread. `media::Image`, `thumbnail`, `Cache` and `remote` keep their decoded
+API for other consumers. Players and Worlds/Datapacks are unchanged.
+
+**Accounting.** The per-controller FIFO charges `as_bytes().len()` per success
+key (even if two keys happen to share storage), not per handle. Replacing a key
+removes its old charge. Failures consume an entry but no pixel payload and are
+cleared on listing refresh. Limits remain **256 entries and 64 MiB**. Keys,
+allocation overhead and references outside the cache are not part of that byte
+budget. Eviction drops only the cache reference; models, queued callbacks and
+in-flight results may outlive it. Conversely, closing a model does not evict
+the cache. Count overlapping allocations once, not once for each owner.
+
+Per output ≤1600²×4 = 10,240,000 bytes (~9.77 MiB); six square outputs
+≤61,440,000 bytes (~58.59 MiB) per gallery. That payload can overlap the cache
+completely, partially or not at all. Also allow for up to six encoded bodies
+(6×4 MiB), source decode/conversion/resize and temporary copy, bounded local
+JAR inputs, codec scratch, renderer textures and other screens. **These are
+component ceilings, not an RSS bound, measured saving or OOM guarantee.**
+No runtime RSS or native renderer profiling was performed.
 
 ### Focus-stable server.properties editor
 
@@ -5653,6 +5683,16 @@ The synthetic matrix is EN/RU, dark/light,1280×820/940×620. Updated assertions
 Raw/outer columns retain their prior sole-height authority.
 
 ### Evidence and checkpoint scope
+
+The shared-pixel regressions compare live cache/model backing pointers for
+local and remote icons and the gallery, check copy-on-write isolation and
+malformed lengths, count synthetic image fetches/decodes on reopen, and
+exercise the exact byte limit and eviction with a live viewer. A held gallery
+completion is released after same-key collapse/reopen and after a server
+switch; a FIFO marker precedes the model-identity assertion. Concurrent
+same-key bodies and a late failure exercise no-clobber. These additions are
+**not run locally** under the OOM restriction; source inspection is not a
+runtime test.
 
 Added3 synthetic media unit tests: one-pixel1280×720 detail beyond512, output/
 encoded/source-bomb ceilings, and byte-budget/quality-key cache behavior.
@@ -5699,9 +5739,10 @@ Session, and epoch matching its new CoreState. Assertions check separate core/
 session/epoch/visibility/shutdown/token ownership, live flags, installed generation
 and identity, plus bounded production `validate(scope)` success. Cancelled and
 expired-epoch sibling scopes are asserted to reject image admission without a
-fetch while leaving the live scope/batch/generation unchanged. `image()` itself
-does not implement the UI-delivery generation guard: the fixture checks Session
-ownership here, not a fabricated generation-rejection guarantee for image().
+fetch while leaving the live scope/batch/generation unchanged. The generation
+check at remote cache commit is distinct from UI delivery: even a cache hit
+must pass the latter. The sibling admission cases exercise cancellation/epoch,
+not UI delivery.
 
 Popup Tab/Shift+Tab source review used the cached pinned1.18.1 implementation:
 `i-slint-core/window.rs`1350–1370 processes default Tab/Backtab AFTER an item

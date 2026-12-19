@@ -59,6 +59,8 @@ struct Stub {
     client_only: AtomicBool,
 }
 struct OfflineCatalog;
+const SHARED_URL: &str = "https://fixture.invalid/shared-gallery.png";
+const SHARED_PROJECT: &str = "modrinth:shared-gallery";
 impl Catalog for OfflineCatalog {
     fn search(
         &self,
@@ -69,7 +71,11 @@ impl Catalog for OfflineCatalog {
         _: String,
     ) -> Job<Result<Vec<Project>, String>> {
         Box::pin(async move {
-            if query == "new revision" {
+            if query == "shared-gallery" {
+                let mut p = project("modrinth", "shared-gallery");
+                p.icon.clear();
+                Ok(vec![p])
+            } else if query == "new revision" {
                 let mut p = project("modrinth", "new-revision");
                 p.icon = "https://fixture.invalid/new-revision.png".into();
                 Ok(vec![p])
@@ -97,10 +103,46 @@ impl Catalog for OfflineCatalog {
     ) -> Job<Result<modrinth::ModrinthVersion, String>> {
         Box::pin(async { Err("offline fixture".into()) })
     }
-    fn gallery(&self, _: Project, _: String) -> Job<Result<Vec<PreviewSource>, String>> {
-        Box::pin(async { Ok(vec![]) })
+    fn gallery(&self, p: Project, _: String) -> Job<Result<Vec<PreviewSource>, String>> {
+        Box::pin(async move {
+            if p.key() == SHARED_PROJECT {
+                Ok(vec![PreviewSource::new(SHARED_URL, None).unwrap()])
+            } else {
+                Ok(vec![])
+            }
+        })
     }
 }
+
+#[test]
+fn checked_rgba_handoff_shares_only_the_prepared_pixels_and_detaches_on_write() {
+    let bytes = [12, 34, 56, 78, 90, 123, 45, 0];
+    let mut decoded = media::Image {
+        width: 2,
+        height: 1,
+        rgba: Arc::new(bytes.to_vec()),
+    };
+    let source = Arc::downgrade(&decoded.rgba);
+    let pixels = to_pixels(&decoded, 128).unwrap();
+    assert!(to_pixels(&decoded, 1).is_none());
+    assert!(to_pixels(&decoded, media::SCREENSHOT_EDGE + 1).is_none());
+    for len in [0, 7, 9, 12] {
+        decoded.rgba = Arc::new(vec![0; len]);
+        assert!(to_pixels(&decoded, 128).is_none());
+    }
+    assert!(source.upgrade().is_none(), "decoder storage retained");
+    assert_eq!(pixels.as_bytes(), bytes);
+    let cache = pixel_cache();
+    cache.insert("fixture".into(), Some(pixels.clone()));
+    let image = slint::Image::from_rgba8(cache.get("fixture").unwrap().unwrap());
+    let mut copy = image.clone().to_rgba8().unwrap();
+    assert_eq!(copy.as_slice().as_ptr(), pixels.as_slice().as_ptr());
+    copy.make_mut_slice()[0].r = 255;
+    assert_ne!(copy.as_slice().as_ptr(), pixels.as_slice().as_ptr());
+    assert_eq!(image.to_rgba8().unwrap().as_bytes(), bytes);
+    assert_eq!(cache.get("fixture").unwrap().unwrap().as_bytes(), bytes);
+}
+
 #[test]
 fn compact_downloads_and_version_options_preserve_custom_filter() {
     for (name, query) in [
@@ -679,6 +721,20 @@ pub(crate) async fn checks() {
     })
     .await;
     let model = app.global::<ModsModel>().get_installed();
+    {
+        let c = _bridge.mods_view();
+        let row = model.row_data(0).unwrap();
+        let key = format!(
+            "local:{:?}:{}:{}:{}",
+            c.scope().unwrap().identity.root,
+            row.name,
+            row.size_bytes,
+            row.modified
+        );
+        let cached = c.cache.get(&key).unwrap().unwrap();
+        let icon = row.icon.to_rgba8().unwrap();
+        assert_eq!(icon.as_slice().as_ptr(), cached.as_slice().as_ptr());
+    }
     let images_before = image_calls.load(Ordering::Acquire);
     app.global::<ModsModel>().invoke_refresh();
     settled(&app).await;
@@ -3289,6 +3345,148 @@ async fn review_regressions() {
     media_class_fairness_regression(&c).await;
     c.close(&app);
     app.hide().unwrap();
+    gallery_sharing_regression().await;
+}
+
+async fn shared_gallery_server(app: &AppWindow, server: &str) {
+    fixture_open(app, server);
+    settled(app).await;
+    let m = app.global::<ModsModel>();
+    assert_eq!(m.get_server_id(), server);
+    show_search(app);
+    m.invoke_query_edited("shared-gallery".into());
+    m.invoke_search("modrinth".into());
+    until("shared gallery project", || m.get_search_completed()).await;
+    assert_eq!(
+        m.get_remote_results().row_data(0).unwrap().key,
+        SHARED_PROJECT
+    );
+}
+
+// Empty synthetic servers and a fresh controller, timer stopped, with no
+// inherited jobs, cache entries, publication hooks or counters.
+async fn gallery_sharing_regression() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("servers");
+    metadata(&root, "alpha", "fabric");
+    metadata(&root, "beta", "paper");
+    let slot: PublicationSlot = Arc::default();
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let deps = ModsDependencies {
+        catalog: Arc::new(OfflineCatalog),
+        game_versions: Arc::new(|| Box::pin(async { Ok(vec![]) })),
+        image: Arc::new({
+            let downloads = downloads.clone();
+            move |url| {
+                assert_eq!(url, SHARED_URL);
+                downloads.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async { Ok(png_dimensions(1024, 256)) })
+            }
+        }),
+        before_image_decode: Arc::new({
+            let decodes = decodes.clone();
+            move |url, edge| {
+                assert_eq!((url, edge), (SHARED_URL, media::SCREENSHOT_EDGE));
+                decodes.fetch_add(1, Ordering::AcqRel);
+            }
+        }),
+        before_publish: Arc::new({
+            let slot = slot.clone();
+            move |kind, publish| hold_publication(&slot, kind, publish)
+        }),
+        ..Default::default()
+    };
+    let core = Arc::new(CoreState::new(Settings {
+        servers_dir: root.to_string_lossy().into_owned(),
+        ..Default::default()
+    }));
+    let app = AppWindow::new().unwrap();
+    app.global::<Nav>().set_current_screen("server".into());
+    app.global::<ServerView>().set_active_tab("mods".into());
+    app.global::<ServerView>().set_mods_available(true);
+    let (c, timer) = connect(&app, core, deps);
+    timer.stop();
+    app.show().unwrap();
+    shared_gallery_server(&app, "alpha").await;
+    let m = app.global::<ModsModel>();
+    let expand = || m.invoke_expand(SHARED_PROJECT.into());
+    let pixels = || {
+        m.get_gallery()
+            .row_data(0)
+            .unwrap()
+            .image
+            .to_rgba8()
+            .unwrap()
+    };
+    expand();
+    until("first prepared gallery", || !m.get_gallery_loading()).await;
+    let key = format!("remote:{}:{SHARED_URL}", media::SCREENSHOT_EDGE);
+    let cached = c.cache.get(&key).unwrap().unwrap();
+    assert_eq!((cached.width(), cached.height()), (1024, 256));
+    assert_eq!(cached.as_bytes().len(), 1024 * 1024);
+    assert_eq!(pixels().as_slice().as_ptr(), cached.as_slice().as_ptr());
+    assert!(c.cache.get(&format!("remote:128:{SHARED_URL}")).is_none());
+
+    for change_server in [false, true] {
+        expand(); // collapse
+        assert_eq!(m.get_gallery().row_count(), 0);
+        let (tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+        *slot.lock().unwrap() = Some(("gallery", tx));
+        expand(); // completed cache hit, not yet delivered
+        let publish = tokio::time::timeout(Duration::from_secs(5), held.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(m.get_gallery_loading());
+        if change_server {
+            shared_gallery_server(&app, "beta").await;
+        } else {
+            expand(); // same project ABA, same search and server
+        }
+        expand();
+        until("newer gallery", || !m.get_gallery_loading()).await;
+        let live = m.get_gallery();
+        assert_eq!(live.row_count(), 1);
+        publish();
+        // FIFO marker after the actual stale UI callback, not a timer delay.
+        let (sent, delivered) = tokio::sync::oneshot::channel();
+        slint::invoke_from_event_loop(move || sent.send(()).unwrap()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), delivered)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.get_gallery(), live, "stale delivery replaced the model");
+        assert_eq!(m.get_expanded_key(), SHARED_PROJECT);
+        assert_eq!(pixels().as_slice().as_ptr(), cached.as_slice().as_ptr());
+        assert!(m.get_gallery_error().is_empty() && !m.get_gallery_loading());
+    }
+
+    m.invoke_view_image(SHARED_PROJECT.into(), 0);
+    assert_eq!(m.get_viewer_index(), 0);
+    let address = cached.as_slice().as_ptr();
+    drop(cached);
+    // Count payload per key without allocating 64 MiB in the fixture. The
+    // filler is distinct from the raster whose only remaining owners are UI.
+    let filler = Pixels::new(512, 512);
+    for n in 0..63 {
+        c.cache.insert(format!("fill:{n}"), Some(filler.clone()));
+    }
+    assert!(c.cache.get(&key).flatten().is_some(), "exactly 64 MiB");
+    c.cache.insert("fill:63".into(), Some(filler));
+    assert!(c.cache.get(&key).is_none());
+    assert_eq!(c.cache.len(), 64);
+    assert_eq!(m.get_viewer_index(), 0);
+    assert_eq!(pixels().as_slice().as_ptr(), address);
+    assert!(pixels().as_bytes().iter().all(|byte| *byte == 255));
+    m.invoke_close_viewer();
+    m.invoke_view_image(SHARED_PROJECT.into(), 0);
+    assert_eq!(m.get_viewer_index(), 0);
+    assert_eq!(pixels().as_slice().as_ptr(), address);
+    assert_eq!(downloads.load(Ordering::Acquire), 1);
+    assert_eq!(decodes.load(Ordering::Acquire), 1);
+    c.close(&app);
+    app.hide().unwrap();
 }
 
 // Fresh controller resources/hook/channel, not a purported drain of the previous
@@ -3541,6 +3739,69 @@ async fn media_class_fairness_regression(previous: &ModsController) {
     assert_eq!(c.decode_slots.available_permits(), 1);
     assert!(!scope.cancel.load(Ordering::Acquire));
     assert_eq!(c.session().generation, scope.generation);
+
+    // Concurrent cold misses can already be in transport when a sibling
+    // succeeds. Neither another body nor a late failure may replace its pixels.
+    let request = || c.image(SHARED_URL.into(), media::SCREENSHOT_EDGE, &scope, &cancel);
+    let mut first = Box::pin(request());
+    let mut duplicate = Box::pin(request());
+    let mut failure = Box::pin(request());
+    for job in [&mut first, &mut duplicate, &mut failure] {
+        assert!(matches!(job.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    let reply = images.try_recv().unwrap().1;
+    let duplicate_reply = images.try_recv().unwrap().1;
+    let failure_reply = images.try_recv().unwrap().1;
+    reply.send(Ok(png())).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    duplicate_reply.send(Ok(png_dimensions(3, 1))).unwrap();
+    failure_reply.send(Err("late failure".into())).unwrap();
+    for job in [duplicate, failure] {
+        let hit = tokio::time::timeout(Duration::from_secs(5), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.as_slice().as_ptr(), first.as_slice().as_ptr());
+    }
+    let hit = c
+        .cache
+        .get(&format!("remote:{}:{SHARED_URL}", media::SCREENSHOT_EDGE))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.as_slice().as_ptr(), first.as_slice().as_ptr());
+    assert_eq!(
+        decode_order
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(url, _)| url == SHARED_URL)
+            .count(),
+        1
+    );
+
+    // Isolate the cache-commit generation check from normal close(), which
+    // also cancels both tokens. Retire after admission but before the reply.
+    let url = "https://fixture.invalid/retired-generation.png";
+    let mut stale = Box::pin(c.image(url.into(), media::SCREENSHOT_EDGE, &scope, &cancel));
+    assert!(matches!(stale.as_mut().poll(&mut cx), Poll::Pending));
+    let (requested, reply) = images.try_recv().unwrap();
+    assert_eq!(requested, url);
+    c.session().generation += 1;
+    reply.send(Ok(png())).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), stale)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!scope.cancel.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire));
+    assert!(c
+        .cache
+        .get(&format!("remote:{}:{url}", media::SCREENSHOT_EDGE))
+        .is_none());
+    assert_eq!(c.decode_slots.available_permits(), 1);
+    assert_eq!(c.gallery_decode_lane.available_permits(), 1);
 }
 
 async fn retired_refresh_icons(
@@ -4214,6 +4475,12 @@ async fn remote_icon_singleflight_regression(
         "cache hit downloaded again"
     );
     assert_eq!(m.get_remote_results(), current_model);
+    {
+        let key = format!("remote:128:{}", current.icon);
+        let cached = c.cache.get(&key).unwrap().unwrap();
+        let icon = current_model.row_data(0).unwrap().icon.to_rgba8().unwrap();
+        assert_eq!(icon.as_slice().as_ptr(), cached.as_slice().as_ptr());
+    }
     key(app, "x");
     assert_eq!(
         m.get_mc_version(),

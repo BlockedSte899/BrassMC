@@ -227,12 +227,47 @@ pub async fn fetch(url: &str, cap: u64) -> Result<tempfile::NamedTempFile, Strin
     drop(output);
     Ok(temp)
 }
-#[derive(Default)]
-pub struct Cache {
-    entries: Mutex<VecDeque<(String, Option<Image>)>>,
+/// Keep the decoded-image API (including `remote` and Players) independent of
+/// the presentation-specific storage used by Mods.
+pub struct Cache(BoundedCache<Image>);
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self(BoundedCache::new(|image: &Image| image.rgba.len()))
+    }
 }
 impl Cache {
     pub fn get(&self, key: &str) -> Option<Option<Image>> {
+        self.0.get(key)
+    }
+    pub fn insert(&self, key: String, value: Option<Image>) {
+        self.0.insert(key, value);
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn clear_failures(&self) {
+        self.0.clear_failures();
+    }
+}
+
+/// One FIFO policy for decoded images and prepared pixels. Values must be
+/// cheap to clone. Charge the full payload per key, not per strong reference.
+pub(crate) struct BoundedCache<T> {
+    entries: Mutex<VecDeque<(String, Option<T>)>>,
+    byte_len: fn(&T) -> usize,
+}
+impl<T: Clone> BoundedCache<T> {
+    pub(crate) fn new(byte_len: fn(&T) -> usize) -> Self {
+        Self {
+            entries: Mutex::default(),
+            byte_len,
+        }
+    }
+    pub(crate) fn get(&self, key: &str) -> Option<Option<T>> {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -240,7 +275,7 @@ impl Cache {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
     }
-    pub fn insert(&self, key: String, value: Option<Image>) {
+    pub(crate) fn insert(&self, key: String, value: Option<T>) {
         let mut entries = self
             .entries
             .lock()
@@ -251,23 +286,20 @@ impl Cache {
             || entries
                 .iter()
                 .filter_map(|(_, v)| v.as_ref())
-                .map(|i| i.rgba.len())
+                .map(self.byte_len)
                 .sum::<usize>()
                 > 64 * 1024 * 1024
         {
             entries.pop_front();
         }
     }
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    pub fn clear_failures(&self) {
+    pub(crate) fn clear_failures(&self) {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
