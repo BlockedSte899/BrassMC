@@ -3194,6 +3194,9 @@ uses fresh committed Settings and rejects changed directory epochs/roots.
 The crashed session/root/epoch is carried into private restart admission and
 validated **under the same configuration mutex as manual Start**, then again
 after Java discovery before spawn (including fresh metadata's watchdog flag).
+On Linux the watchdog also rechecks the original physical parent and leaf
+directory handles and the retained console scope at these boundaries. This
+does not turn a childless Stop into cancellation of an outstanding launch.
 A pre-lock session check alone is not sufficient: a queued manual Start/Stop
 must invalidate the old watchdog even when it wins admission during that wait.
 Boot auto-start, scheduler and auto-backup cannot launch new work after quit.

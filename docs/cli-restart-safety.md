@@ -7,8 +7,9 @@ CI was reported by the user, not fetched or rerun here. It does not establish
 the stronger Restart guarantees below. Current local Rust tests, build,
 clippy and native GUI checks are **NOT RUN** after OOM.
 
-The production gaps below remain; an experimental test-only prototype is described
-at the end of this document. It is **not integrated lifecycle protection or a
+The production gaps below remain. The [Linux target revalidation step](#linux-target-revalidation-after-ec48a76)
+hardens existing admission checks only. The experimental test-only prototype
+described below is **not integrated lifecycle protection or a
 process-race/security PASS**. Windows and all other non-Linux
 action CLI remain unsupported. Linux UID/netns authority is not a global
 server/process lock, crash recovery, or protection against an old manager.
@@ -580,3 +581,51 @@ All Rust/native tests, build, clippy and GUI checks for this recheck are
 the new internal-spawn finding comes from the pinned local source above.
 Production process, guards, UI contract, Windows CLI, Wayland DnD,
 dependencies/lockfile and release/version remain unchanged.
+
+## Linux target revalidation after `ec48a76`
+
+**Restart is still disabled.** This production increment narrows two stale
+target windows without accepting pending Stop/Kill intents or changing how
+the scheduler, boot, console, or quit work.
+
+* `cli/server.rs::execute` rechecks the inventory revision and directory epoch
+  after `runtime::reserve` returns. The previous pre-wait check could pass,
+  another inventory publication could advance the revision during the wait,
+  and control could run before the final stale-response check. An observed
+  mismatch now drops the provisional lease and rejects **before** dispatch.
+  This does not make later inventory reads or mutations one atomic transaction.
+* Linux `start_admitted` opens an `ExactDirectory` before refreshing metadata
+  and discovering Java. A reservation or watchdog ticket must agree with it.
+  After discovery, plain Starts compare a fresh physical directory; reserved
+  and watchdog Starts recheck their matching pin including Linux mount checks.
+  An unavailable, symlinked or replaced leaf can therefore fail Start. This
+  is a point-in-time identity check, not an OS-wide path lock.
+* The monitor holds the original parent/leaf handles (two additional directory
+  descriptors per monitored Linux instance, including during a queued crash
+  restart) and a clone of its console scope. Watchdog admission checks the
+  physical origin and original scope in addition to pathname, session and
+  epoch, both under configuration admission and again after discovery.
+  A different directory at the same name, or a superseded scope even with
+  the same timestamp, cannot substitute for the retained one at these checks.
+  The handles are not reservations; the monitor does not hold an operations
+  lease for the lifetime of a server. An absent-child Stop still does not
+  revoke the retained scope. No launch-intent coordinator has been enabled.
+
+Two new synthetic tests, **NOT RUN locally**:
+
+* `control_rejects_inventory_changes_during_reservation_wait_before_dispatch`
+  polls real CLI Start and Stop against a held configuration gate and injects
+  a revision increment while admission waits. It checks the pre-dispatch
+  error, lease release, no events and unchanged disposable metadata.
+* `watchdog_rejects_replaced_leaf_parent_or_scope_even_at_same_path_and_instant`
+  captures a production ticket, verifies it first, then independently replaces
+  the leaf, replaces only the parent while moving the same leaf, replaces the
+  console at the same timestamp, or advances the epoch. It exercises actual
+  `start_admitted` rejection before Java, **not** a live monitor, in-flight
+  resolver, native spawn, or reaping. Fixtures have no jar or executable.
+
+The native handoff findings above still apply. Remaining work includes a
+shared revocable transaction across every ingress, validated Kill without a
+second filesystem reservation, owned probes and native creation through
+publication/reap, and a shutdown drain preserving the pre-snapshot barrier.
+No CI outcome for this increment has been observed locally.

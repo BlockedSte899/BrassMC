@@ -58,14 +58,21 @@ pub(super) async fn execute(
     })
     .await
     .map_err(|_| Failure::new("internal", "Inventory worker failed"))??;
-    if core.directory_epoch.load(Ordering::Acquire) != epoch
-        || core.servers_revision.load(Ordering::Acquire) != revision
-    {
-        return Err(Failure::new(
-            "stale",
-            "Server inventory changed; request again",
-        ));
-    }
+    let inventory_changed = || {
+        core.directory_epoch.load(Ordering::Acquire) != epoch
+            || core.servers_revision.load(Ordering::Acquire) != revision
+    };
+    let check_inventory = || {
+        if inventory_changed() {
+            Err(Failure::new(
+                "stale",
+                "Server inventory changed; request again",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_inventory()?;
     let selected = entries
         .into_iter()
         .filter(|e| action.id().is_none_or(|id| e.meta.id == id))
@@ -87,18 +94,15 @@ pub(super) async fn execute(
             .first()
             .ok_or_else(|| Failure::new("not_found", "Server not found"))?;
         let current = core.settings.lock().await;
-        if core.directory_epoch.load(Ordering::Acquire) != epoch
-            || core.servers_revision.load(Ordering::Acquire) != revision
-        {
-            return Err(Failure::new(
-                "stale",
-                "Server inventory changed; request again",
-            ));
-        }
+        check_inventory()?;
         let lease = runtime::reserve(&core.process, &current, &target.meta.id, false)
             .await
             .map_err(|e| Failure::new("rejected", e))?;
         drop(current);
+        // reserve() may have waited behind a long Start. Settings serialization
+        // alone does not fence inventory publications during that wait. Refuse
+        // stale work while the provisional lease still protects the target.
+        check_inventory()?;
         if lease.directory() != target.directory.as_ref() {
             return Err(Failure::new(
                 "stale",
@@ -136,9 +140,7 @@ pub(super) async fn execute(
             uptime_secs: status.uptime_secs,
         });
     }
-    if core.directory_epoch.load(Ordering::Acquire) != epoch
-        || core.servers_revision.load(Ordering::Acquire) != revision
-    {
+    if inventory_changed() {
         return Err(Failure::new(
             "stale",
             "Inventory changed; an action may have completed. Request status again",
@@ -270,6 +272,65 @@ mod tests {
         );
         assert!(core.process.running.lock().await.is_empty());
         assert_eq!(std::fs::read(alpha.join("server.json")).unwrap(), meta);
+    }
+
+    #[tokio::test]
+    async fn control_rejects_inventory_changes_during_reservation_wait_before_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = crate::services::settings::Settings {
+            servers_dir: root.path().to_string_lossy().into(),
+            notify_desktop: false,
+            ..Default::default()
+        };
+        let alpha = settings.server_folder("alpha");
+        std::fs::create_dir(&alpha).unwrap();
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "id": "alpha", "name": "Alpha", "core": "vanilla", "java": 21,
+            "mc_version": "fixture", "jar": "missing.jar",
+            "java_path": root.path().join("never-execute"),
+            "min_ram": 512, "max_ram": 1024, "created_at": "fixture",
+            "is_proxy": false
+        }))
+        .unwrap();
+        std::fs::write(alpha.join("server.json"), &metadata).unwrap();
+        let core = Arc::new(CoreState::new(settings));
+        let (channel, mut events) = crate::services::events::ChannelSink::channel();
+        let sink: SharedSink = Arc::new(channel);
+        for action in [
+            Command::Start { id: "alpha".into() },
+            Command::Stop { id: "alpha".into() },
+        ] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let configuration = core.process.configuration.lock().await;
+                let request = execute(&core, sink.clone(), &action);
+                tokio::pin!(request);
+                // Poll in this task. The initial settings snapshot never
+                // yields with its lock held; only reserve waits holding it.
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut request => panic!("dispatch bypassed configuration"),
+                        _ = tokio::task::yield_now() => {}
+                    }
+                    if core.settings.try_lock().is_err() {
+                        break;
+                    }
+                }
+                assert!(!core.process.has_operations());
+                core.servers_revision.fetch_add(1, Ordering::AcqRel);
+                drop(configuration);
+                let error = request.await.unwrap_err();
+                assert_eq!(error.code, "stale");
+                assert_eq!(error.message, "Server inventory changed; request again");
+                assert!(!core.process.has_operations());
+                assert!(core.process.running.lock().await.is_empty());
+                assert!(core.process.expected_stops.lock().unwrap().is_empty());
+                assert!(events.try_recv().is_err());
+                assert_eq!(std::fs::read(alpha.join("server.json")).unwrap(), metadata);
+            })
+            .await
+            .expect("control did not reach or leave the reservation wait");
+        }
     }
 
     #[tokio::test]

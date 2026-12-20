@@ -260,6 +260,12 @@ struct RestartTicket {
     session: Instant,
     root: std::path::PathBuf,
     epoch: u64,
+    // Keep the original scope (not just a possibly repeated timestamp) and
+    // both directory handles through the crash delay and queued admission.
+    #[cfg(target_os = "linux")]
+    origin: super::runtime::ExactDirectory,
+    #[cfg(target_os = "linux")]
+    scope: ConsoleScope,
 }
 fn check_restart_ticket(
     pm: &ProcessManager,
@@ -267,6 +273,10 @@ fn check_restart_ticket(
     id: &str,
     ticket: &RestartTicket,
 ) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if ticket.origin.recheck(settings, id).is_err() {
+        return Err("Watchdog instance was superseded".into());
+    }
     let current = pm.directory_epoch.load(Ordering::Acquire) == ticket.epoch
         && settings
             .server_folder(id)
@@ -278,6 +288,10 @@ fn check_restart_ticket(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .is_some_and(|s| {
+                #[cfg(target_os = "linux")]
+                if !ticket.scope.is_current_for(id) {
+                    return false;
+                }
                 s.scope.session == ticket.session
                     && s.scope.root == ticket.root
                     && s.scope.is_current_for(id)
@@ -349,6 +363,29 @@ where
     })
 }
 
+fn restart_ticket(
+    pm: &ProcessManager,
+    id: &str,
+    session: Instant,
+    #[cfg(target_os = "linux")] origin: super::runtime::ExactDirectory,
+) -> Option<RestartTicket> {
+    let epoch = pm.directory_epoch.load(Ordering::Acquire);
+    pm.console_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)
+        .filter(|s| s.scope.session == session && s.scope.is_current_for(id))
+        .map(|s| RestartTicket {
+            session,
+            root: s.scope.root.clone(),
+            epoch,
+            #[cfg(target_os = "linux")]
+            origin,
+            #[cfg(target_os = "linux")]
+            scope: s.scope.clone(),
+        })
+}
+
 /// Watches a server process and emits its exit. When the process dies on its
 /// own (not via [`stop`]/[`kill`], which mark this session expected) the
 /// exit counts as a crash: the UI is told, and — if the server opted in — the
@@ -359,19 +396,15 @@ fn spawn_monitor(
     pm: ProcessManager,
     restart_ctx: RestartContext,
     session: Instant,
+    #[cfg(target_os = "linux")] origin: super::runtime::ExactDirectory,
 ) {
-    let epoch = pm.directory_epoch.load(Ordering::Acquire);
-    let ticket = pm
-        .console_sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&id)
-        .filter(|s| s.scope.session == session)
-        .map(|s| RestartTicket {
-            session,
-            root: s.scope.root.clone(),
-            epoch,
-        });
+    let ticket = restart_ticket(
+        &pm,
+        &id,
+        session,
+        #[cfg(target_os = "linux")]
+        origin,
+    );
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
@@ -418,8 +451,9 @@ fn spawn_monitor(
                                 .unwrap_or_else(|_| ctx.meta.clone());
                         if meta.auto_restart_on_crash && !pm.quitting.load(Ordering::Acquire) {
                             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            let Some(ticket) = ticket.as_ref() else { break };
                             if pm.quitting.load(Ordering::Acquire)
-                                || pm.directory_epoch.load(Ordering::Acquire) != epoch
+                                || pm.directory_epoch.load(Ordering::Acquire) != ticket.epoch
                             {
                                 break;
                             }
@@ -457,7 +491,6 @@ fn spawn_monitor(
                                 break;
                             }
                             eprintln!("[watchdog] restarting {id} after crash");
-                            let Some(ticket) = ticket.as_ref() else { break };
                             if let Err(e) = start_admitted(
                                 ctx.sink.clone(),
                                 ctx.ui_visible.clone(),
@@ -630,6 +663,17 @@ async fn start_admitted(
         }
     }
 
+    // Capture before reading metadata/discovering Java. Never reconstruct a
+    // watchdog's physical origin from the path *after* the child has crashed.
+    #[cfg(target_os = "linux")]
+    let origin = super::runtime::ExactDirectory::open(settings, &meta.id)?;
+    #[cfg(target_os = "linux")]
+    if reservation.is_some_and(|lease| lease.directory() != &origin)
+        || restart.is_some_and(|ticket| ticket.origin != origin)
+    {
+        return Err("Server directory changed; retry".into());
+    }
+
     // A card/scheduler may have captured metadata before a version/Java save.
     let requested_id = &meta.id;
     let fresh = super::manager::find_server(settings, requested_id)?;
@@ -660,6 +704,16 @@ async fn start_admitted(
         if current.id != meta.id || !current.auto_restart_on_crash {
             return Err("Watchdog was disabled or target changed".into());
         }
+    }
+
+    // Reserved Starts and watchdogs have already rechecked the same pin
+    // above (including mount checks). Plain Starts compare physical identity.
+    #[cfg(target_os = "linux")]
+    if reservation.is_none()
+        && restart.is_none()
+        && super::runtime::ExactDirectory::open(settings, &meta.id)? != origin
+    {
+        return Err("Server directory changed; retry".into());
     }
 
     let mut cmd = java_command(&java, meta, &server_dir);
@@ -734,7 +788,15 @@ async fn start_admitted(
         session,
         pm.clone(),
     );
-    spawn_monitor(sink.clone(), meta.id.clone(), pm2, restart_ctx, session);
+    spawn_monitor(
+        sink.clone(),
+        meta.id.clone(),
+        pm2,
+        restart_ctx,
+        session,
+        #[cfg(target_os = "linux")]
+        origin,
+    );
     spawn_metrics(sink.clone(), meta.id.clone(), pid, pm3, system, ui_visible);
 
     sink.status(&meta.id, "running", None);

@@ -221,7 +221,18 @@ async fn delayed_tail(natural_exit: bool) {
             sink: sink.clone(),
             ui_visible: Arc::new(AtomicBool::new(true)),
         };
-        spawn_monitor(sink.clone(), "alpha".into(), pm.clone(), context, session);
+        #[cfg(target_os = "linux")]
+        let origin =
+            super::super::runtime::ExactDirectory::open(&context.settings, "alpha").unwrap();
+        spawn_monitor(
+            sink.clone(),
+            "alpha".into(),
+            pm.clone(),
+            context,
+            session,
+            #[cfg(target_os = "linux")]
+            origin,
+        );
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if matches!(rx.recv().await.unwrap(),SinkEvent::Exit{id,..}if id=="alpha") {

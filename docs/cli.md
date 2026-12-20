@@ -287,7 +287,12 @@ Only the running manager reads its own settings/inventory. It uses the existing
 physical `manager::inventory` (excludes mismatched/duplicate metadata claims and
 symlinked directories), settings directory epoch and inventory revision fences.
 Mutations reserve the existing exact directory through `runtime::reserve`;
-the reservation is compared to the inventory's captured origin. Existing
+the reservation is compared to the inventory's captured origin. Linux Start
+and Stop recheck the inventory revision and directory epoch **after** the
+reservation wait, before handing off to process control. A change observed
+there returns `stale` and releases the provisional reservation. This is not a
+lock against later inventory changes; a stale response after dispatch still
+means an action may have completed. Existing
 per-server operation/configuration serialization excludes starts, watchdogs,
 metadata/core changes, deletes and settings-root switches during each admitted
 CLI Start/Stop.
@@ -298,7 +303,10 @@ Stop and existing `start_admitted` using the reservation capability. Stop cannot
 redirect to an ABA replacement. Start rechecks the pinned directory under the
 configuration lock and after Java discovery; fresh metadata, jar/core checks,
 quit admission, child IO, monitoring, notifications, escalation and reaping are
-the existing service implementations. Public Start/Stop APIs are unchanged.
+the existing service implementations. On Linux the monitor now retains
+the original physical server directory and parent, and the original console
+scope, for [watchdog revalidation](cli-restart-safety.md#linux-target-revalidation-after-ec48a76).
+Public Start/Stop APIs are unchanged.
 There is deliberately no Restart variant in this helper. Reservations alone
 cannot invalidate an earlier restart after a later GUI Stop/Kill: after retirement
 there may be no `RunningServer` to receive that intent; Java discovery and the
@@ -322,6 +330,12 @@ untrusted writable server tree. No server data format or Slint callback/property
 contract changes; no `@testable` properties or GUI redesign.
 
 ## Synthetic tests / verification ledger
+
+After `ec48a76`, one additional Linux CLI test gates the real Start/Stop
+reservation wait and injects an inventory revision change. A separate service
+test exercises stale watchdog admission. Both use disposable metadata, no
+Java or native child, and are **NOT RUN locally**. Counts below describe
+their respective earlier increments.
 
 Added unit tests cover parser/ID/unknown and duplicate fields, stale version/
 protocol/instance, escaped terminal text, bounded malformed/truncated/fragmented

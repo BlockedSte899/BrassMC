@@ -9,6 +9,96 @@ use std::{
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn watchdog_rejects_replaced_leaf_parent_or_scope_even_at_same_path_and_instant() {
+    use crate::services::server::runtime;
+    use std::fs;
+
+    for replacement in ["leaf", "parent", "scope", "epoch"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("servers");
+        let settings = Settings {
+            servers_dir: base.to_string_lossy().into(),
+            notify_desktop: false,
+            ..Default::default()
+        };
+        let alpha = settings.server_folder("alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "id": "alpha", "name": "Alpha", "core": "vanilla", "java": 21,
+            "mc_version": "fixture", "jar": "missing.jar",
+            "java_path": temp.path().join("never-execute"),
+            "min_ram": 512, "max_ram": 1024, "created_at": "fixture",
+            "is_proxy": false, "auto_restart_on_crash": true
+        }))
+        .unwrap();
+        fs::write(alpha.join("server.json"), &metadata).unwrap();
+        let pm = ProcessManager::default();
+        let session = Instant::now();
+        let activate = || {
+            pm.activate_console(
+                "alpha",
+                alpha.canonicalize().unwrap(),
+                session,
+                Arc::new(Mutex::new(RingBuffer::new(8))),
+                0,
+            );
+        };
+        activate();
+        let ticket = restart_ticket(
+            &pm,
+            "alpha",
+            session,
+            runtime::ExactDirectory::open(&settings, "alpha").unwrap(),
+        )
+        .unwrap();
+        check_restart_ticket(&pm, &settings, "alpha", &ticket).unwrap();
+        let retired = temp.path().join("retired");
+        match replacement {
+            "leaf" => {
+                fs::rename(&alpha, &retired).unwrap();
+                fs::create_dir(&alpha).unwrap();
+                fs::write(alpha.join("server.json"), &metadata).unwrap();
+            }
+            "parent" => {
+                // Even the same leaf inode is insufficient under a new base.
+                fs::rename(&base, &retired).unwrap();
+                fs::create_dir(&base).unwrap();
+                fs::rename(retired.join("alpha"), &alpha).unwrap();
+            }
+            "scope" => activate(),
+            "epoch" => {
+                pm.directory_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(alpha.canonicalize().unwrap(), ticket.root);
+        assert_eq!(ticket.scope.is_current_for("alpha"), replacement != "scope");
+        let (sink, mut events) = crate::services::events::ChannelSink::channel();
+        let meta = super::super::manager::find_server(&settings, "alpha").unwrap();
+        let error = start_admitted(
+            Arc::new(sink),
+            Arc::new(AtomicBool::new(true)),
+            &pm,
+            Arc::new(tokio::sync::Mutex::new(sysinfo::System::new())),
+            &settings,
+            &meta,
+            Arc::default(),
+            Some(&ticket),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Watchdog instance was superseded", "{replacement}");
+        assert!(events.try_recv().is_err());
+        assert!(pm.running.lock().await.is_empty());
+        assert!(!pm.has_operations());
+        assert!(pm.lifecycle.lock().unwrap().is_empty());
+        assert_eq!(fs::read(alpha.join("server.json")).unwrap(), metadata);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn full_restore_retires_prechecked_aba_watchdog_and_console_under_reservation() {
     use crate::services::{
         server::{backups, runtime},
@@ -46,11 +136,13 @@ async fn full_restore_retires_prechecked_aba_watchdog_and_console_under_reservat
                 0,
             );
         }
-        let ticket = RestartTicket {
+        let ticket = restart_ticket(
+            &pm,
+            "alpha",
             session,
-            root: alpha.canonicalize().unwrap(),
-            epoch: pm.directory_epoch.load(Ordering::Acquire),
-        };
+            runtime::ExactDirectory::open(&settings, "alpha").unwrap(),
+        )
+        .unwrap();
         let scope = pm.console_sessions.lock().unwrap()["alpha"].scope.clone();
         assert!(pm.running.lock().await.is_empty());
         assert!(check_restart_ticket(&pm, &settings, "alpha", &ticket).is_ok());
