@@ -36,6 +36,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: '. -> target'
+      - name: Java guardian model (synthetic tests only)
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -eu
+          rustc --edition=2021 --test experiments/java-guardian/model.rs -o "$RUNNER_TEMP/guardian-tests"
+          "$RUNNER_TEMP/guardian-tests" --test-threads=1
       - name: Rust formatting
         run: cargo fmt --all -- --check
       - name: Rust clippy
