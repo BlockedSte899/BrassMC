@@ -1,0 +1,24 @@
+# Deliberately separate from the application workspace and release builds.
+[workspace]
+
+[package]
+name = "brassmc-windows-pipe-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "probe.rs"
+doctest = false
+
+[dev-dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

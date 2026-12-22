@@ -131,6 +131,61 @@ jobs:
           path: target/release-assets/linux/*
           if-no-files-found: error
 
+  windows-cli-pipe-probe:
+    name: Windows CLI pipe descriptor experiment (test only)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: experiments/windows-cli-pipe
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # Standalone workspace: no shared application cache or restored binaries.
+      - name: Fetch only the probe's locked dependencies
+        timeout-minutes: 3
+        run: |
+          & cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify and run six portable and four native tests (random local pipes)
+        timeout-minutes: 3
+        run: |
+          $expected = @(
+            'tests::token_user_needs_one_complete_bounded_sid'
+            'tests::exact_binary_contract_in_both_compact_orders'
+            'tests::no_partial_trailing_or_mutated_descriptor'
+            'tests::rejects_null_inherited_unsupported_or_ambiguous_acl'
+            'tests::rejection_does_not_read_beyond_the_failed_header'
+            'tests::no_generic_write_create_instance_or_descriptor_mutation_grant'
+            'native::exact_rights_query_on_open_client'
+            'native::no_read_control_means_no_descriptor'
+            'native::extra_grant_to_same_user_is_rejected_on_open_client'
+            'native::second_creation_denied_under_unchanged_fixture_dacl'
+          )
+          $listed = @(& cargo test --offline --locked --lib -- --list --format terse --color never)
+          $status = $LASTEXITCODE
+          $listed
+          if ($status -ne 0) { exit $status }
+          $actual = @($listed -cmatch ': test$')
+          if ($actual.Count -ne 10) { throw "Expected 10 pipe tests, found $($actual.Count)" }
+          foreach ($case in $expected) {
+            if ($actual -cnotcontains "${case}: test") { throw "Missing pipe test: $case" }
+          }
+
+          # Listing includes ignored tests. Require real successes in an unfiltered run.
+          $run = @(& cargo test --offline --locked --lib -- --test-threads=1 --format pretty --color never)
+          $status = $LASTEXITCODE
+          $run
+          if ($status -ne 0) { exit $status }
+          foreach ($case in $expected) {
+            if ($run -cnotcontains "test $case ... ok") { throw "No passing result for: $case" }
+          }
+          $summary = '^test result: ok\. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
+          if (@($run -cmatch $summary).Count -ne 1) { throw 'Unexpected pipe test summary' }
+
   windows-installer-guard:
     runs-on: windows-latest
     steps:
