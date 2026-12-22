@@ -43,6 +43,17 @@ jobs:
           set -eu
           rustc --edition=2021 --test experiments/java-guardian/model.rs -o "$RUNNER_TEMP/guardian-tests"
           "$RUNNER_TEMP/guardian-tests" --test-threads=1
+      - name: PID namespace availability only (no children, native harness blocked)
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          set -eu
+          if (( EUID == 0 || UID != EUID )); then
+            echo 'Refusing privileged or mismatched runner identity; native_harness=BLOCKED' >&2
+            exit 1
+          fi
+          rustc --edition=2021 experiments/java-guardian/pidns_availability.rs -o "$RUNNER_TEMP/pidns-availability"
+          exec "$RUNNER_TEMP/pidns-availability"
       - name: Rust formatting
         run: cargo fmt --all -- --check
       - name: Rust clippy

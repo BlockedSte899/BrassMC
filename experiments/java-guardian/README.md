@@ -28,6 +28,30 @@ This is not part of `cargo test`. No native harness is supplied. The steps and
 assertions below describe the design, **not** a successful compile, test run or
 Linux compatibility result. External API documentation was not verified.
 
+## CI-only PID namespace availability (not a native harness)
+
+The separate `checks` step compiles `pidns_availability.rs` in `$RUNNER_TEMP`
+and replaces its shell with that diagnostic. It refuses root or mismatched
+real/effective UIDs. The one-minute step budget includes compilation. The
+diagnostic makes **one** `unshare(CLONE_NEWPID)` request under the runner's
+existing credentials, not a check for a utility or a kernel version. It does
+not request a user namespace, elevate privileges, inspect other processes,
+touch cgroups, send signals, or create a child to populate the namespace.
+There is no guardian, Java, crash injection or cleanup process.
+
+Read the step log, not its green check:
+
+- `accepted` means only that the call returned zero for this caller. No PID 1
+  was started; no child placement, isolation, adoption or cleanup was verified.
+- `unavailable errno=N` records the actual failure number, without inferring
+  whether the kernel, credentials or sandbox caused it. No fallback is tried.
+- Both observations complete the diagnostic normally. A compilation error,
+  abnormal exit, timeout or missing observation is not evidence of permission.
+
+Neither outcome enables anything: `teardown=NOT_TESTED native_harness=BLOCKED`.
+The step exports no authorization flag. Its timeout is **not** a guarantee of
+physical teardown. The model and the production admission policy are unchanged.
+
 ## What the experiment changes
 
 The supervisor is the probe's original parent, but deliberately **never
