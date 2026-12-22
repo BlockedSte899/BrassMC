@@ -150,7 +150,7 @@ jobs:
         run: |
           & cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify and run six portable and four native tests (random local pipes)
+      - name: Verify and run six portable and seven native tests (random local pipes)
         timeout-minutes: 3
         run: |
           $expected = @(
@@ -160,6 +160,9 @@ jobs:
             'tests::rejects_null_inherited_unsupported_or_ambiguous_acl'
             'tests::rejection_does_not_read_beyond_the_failed_header'
             'tests::no_generic_write_create_instance_or_descriptor_mutation_grant'
+            'native::token_and_source_descriptor_without_pipe'
+            'native::first_instance_creation_without_client'
+            'native::read_only_client_query_on_exact_dacl'
             'native::exact_rights_query_on_open_client'
             'native::no_read_control_means_no_descriptor'
             'native::extra_grant_to_same_user_is_rejected_on_open_client'
@@ -170,7 +173,7 @@ jobs:
           $listed
           if ($status -ne 0) { exit $status }
           $actual = @($listed -cmatch ': test$')
-          if ($actual.Count -ne 10) { throw "Expected 10 pipe tests, found $($actual.Count)" }
+          if ($actual.Count -ne 13) { throw "Expected 13 pipe tests, found $($actual.Count)" }
           foreach ($case in $expected) {
             if ($actual -cnotcontains "${case}: test") { throw "Missing pipe test: $case" }
           }
@@ -183,7 +186,7 @@ jobs:
           foreach ($case in $expected) {
             if ($run -cnotcontains "test $case ... ok") { throw "No passing result for: $case" }
           }
-          $summary = '^test result: ok\. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
+          $summary = '^test result: ok\. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
           if (@($run -cmatch $summary).Count -ne 1) { throw 'Unexpected pipe test summary' }
 
   windows-installer-guard:

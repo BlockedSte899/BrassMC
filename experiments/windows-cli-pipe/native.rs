@@ -1,13 +1,12 @@
 //! Native metadata only. No ConnectNamedPipe wait, runtime, reads or writes.
 use super::*;
 use std::{
-    io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{
-        GetHandleInformation, LocalFree, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE,
+        GetHandleInformation, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE,
         HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     },
     Security::{
@@ -28,18 +27,32 @@ use windows_sys::Win32::{
     },
 };
 
-fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid process user")
+// libtest prints Debug on failure. Only static stages and numeric codes go
+// here, never names, handles, descriptor bytes, token data or OS messages.
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    Win32 { stage: &'static str, code: u32 },
+    Invalid(&'static str),
+    DescriptorMismatch,
 }
 
-fn process_user() -> io::Result<User> {
+type Probe<T> = Result<T, Failure>;
+
+fn last_error(stage: &'static str) -> Failure {
+    // SAFETY: read the calling thread's error immediately after a failed API,
+    // before logging, closing a handle or calling another Win32 function.
+    let code = unsafe { GetLastError() };
+    Failure::Win32 { stage, code }
+}
+
+fn process_user() -> Probe<User> {
     let mut raw = null_mut();
     // SAFETY: current process pseudo-handle, writable token out parameter.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(last_error("OpenProcessToken(TOKEN_QUERY)"));
     }
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-        return Err(invalid());
+        return Err(Failure::Invalid("OpenProcessToken handle"));
     }
     // SAFETY: unique successful OpenProcessToken result, closed once on drop.
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
@@ -65,25 +78,29 @@ fn process_user() -> io::Result<User> {
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(last_error("GetTokenInformation(TokenUser)"));
     }
     let sid = buffer.sid.as_mut_ptr().cast();
     // Never dereference the embedded pointer. Only accept an in-buffer SID
     // immediately after TOKEN_USER, with exactly its reported number of bytes.
     if buffer.info.User.Sid != sid {
-        return Err(invalid());
+        return Err(Failure::Invalid("TokenUser SID location"));
     }
     let len = (used as usize)
         .checked_sub(offset_of!(Buffer, sid))
-        .ok_or_else(invalid)?;
+        .ok_or(Failure::Invalid("TokenUser length"))?;
     let user = buffer
         .sid
         .get(..len)
         .and_then(User::parse)
-        .ok_or_else(invalid)?;
+        .ok_or(Failure::Invalid("TokenUser SID bounds/structure"))?;
     // SAFETY: the aligned in-buffer SID header and all subauthorities fit.
-    if unsafe { IsValidSid(sid) == 0 || GetLengthSid(sid) as usize != len } {
-        return Err(invalid());
+    if unsafe { IsValidSid(sid) } == 0 {
+        return Err(Failure::Invalid("IsValidSid"));
+    }
+    // SAFETY: valid in-buffer SID, still live.
+    if unsafe { GetLengthSid(sid) } as usize != len {
+        return Err(Failure::Invalid("GetLengthSid"));
     }
     Ok(user)
 }
@@ -93,7 +110,14 @@ struct LocalDescriptor(PSECURITY_DESCRIPTOR);
 impl Drop for LocalDescriptor {
     fn drop(&mut self) {
         // SAFETY: sole owner of the successful GetSecurityInfo allocation.
-        unsafe { LocalFree(self.0) };
+        if !unsafe { LocalFree(self.0) }.is_null() {
+            let error = last_error("LocalFree(GetSecurityInfo)");
+            if std::thread::panicking() {
+                eprintln!("{error:?}");
+            } else {
+                panic!("{error:?}");
+            }
+        }
     }
 }
 
@@ -101,7 +125,7 @@ impl Drop for LocalDescriptor {
 // is not CreateFileW's desired-access mask; don't infer server READ_CONTROL.
 struct Client(OwnedHandle);
 
-fn check_descriptor(client: &Client, user: &User) -> io::Result<()> {
+fn check_descriptor(client: &Client, user: &User) -> Probe<()> {
     let mut raw = null_mut();
     // SAFETY: borrow the actual open endpoint. Request only the owning
     // allocation; no interior pointer can outlive it or be freed separately.
@@ -118,28 +142,34 @@ fn check_descriptor(client: &Client, user: &User) -> io::Result<()> {
         )
     };
     if error != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(error as i32));
+        // GetSecurityInfo returns the code directly, not via GetLastError.
+        return Err(Failure::Win32 {
+            stage: "GetSecurityInfo(client)",
+            code: error,
+        });
     }
-    let reject = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected pipe security descriptor",
-        )
-    };
     if raw.is_null() {
-        return Err(reject());
+        return Err(Failure::Invalid("GetSecurityInfo returned NULL"));
     }
     let sd = LocalDescriptor(raw);
     // SAFETY: only a successful OS descriptor is passed to these SDK routines,
     // never arbitrary test bytes. Trust Windows for native structural validity,
     // not for authorization. LocalSize alone may include uninitialized slack.
     let allocated = unsafe { LocalSize(sd.0) };
-    if allocated < HEADER || unsafe { IsValidSecurityDescriptor(sd.0) } == 0 {
-        return Err(reject());
+    if allocated == 0 {
+        return Err(last_error("LocalSize(GetSecurityInfo)"));
+    }
+    if allocated < HEADER {
+        return Err(Failure::Invalid("LocalSize below descriptor header"));
+    }
+    if unsafe { IsValidSecurityDescriptor(sd.0) } == 0 {
+        return Err(Failure::Invalid("IsValidSecurityDescriptor(client)"));
     }
     let len = unsafe { GetSecurityDescriptorLength(sd.0) } as usize;
-    if len > allocated || len > CAPACITY {
-        return Err(reject());
+    if len < HEADER || len > allocated || len > CAPACITY {
+        return Err(Failure::Invalid(
+            "GetSecurityDescriptorLength(client) bounds",
+        ));
     }
     let matches = matches_descriptor(user, len, |start, size| {
         assert!(start <= len && size <= len - start);
@@ -149,7 +179,7 @@ fn check_descriptor(client: &Client, user: &User) -> io::Result<()> {
         unsafe { std::slice::from_raw_parts(sd.0.cast::<u8>().add(start), size) }
     });
     if !matches {
-        return Err(reject());
+        return Err(Failure::DescriptorMismatch);
     }
     Ok(())
 }
@@ -169,7 +199,7 @@ impl FixtureName {
                 BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             )
         };
-        assert_eq!(status, 0);
+        assert_eq!(status, 0, "BCryptGenRandom NTSTATUS");
         let name = format!(
             r"\\.\pipe\BrassMC.test-only.{:032x}",
             u128::from_le_bytes(bytes)
@@ -177,7 +207,7 @@ impl FixtureName {
         Self(name.encode_utf16().chain([0]).collect())
     }
 
-    fn create(&self, user: &User, rights: u32, first: bool) -> io::Result<OwnedHandle> {
+    fn create(&self, user: &User, rights: u32, first: bool) -> Probe<OwnedHandle> {
         let mut sd = Descriptor::new(user, rights, true);
         let attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -204,10 +234,10 @@ impl FixtureName {
             )
         };
         // SAFETY: new CreateNamedPipeW result, no outstanding IO.
-        unsafe { own_pipe(raw) }
+        unsafe { own_pipe(raw, "CreateNamedPipeW", "GetHandleInformation(server)") }
     }
 
-    fn open(&self, access: u32) -> io::Result<Client> {
+    fn open(&self, access: u32) -> Probe<Client> {
         // SAFETY: terminated local name; no inheritance, no template. Do not
         // substitute GENERIC_WRITE (includes FILE_CREATE_PIPE_INSTANCE).
         let raw = unsafe {
@@ -222,34 +252,75 @@ impl FixtureName {
             )
         };
         // SAFETY: new CreateFileW result, no outstanding IO.
-        unsafe { own_pipe(raw) }.map(Client)
+        unsafe { own_pipe(raw, "CreateFileW", "GetHandleInformation(client)") }.map(Client)
     }
 }
 
 // SAFETY: caller transfers the fresh result of CreateFileW/CreateNamedPipeW.
-unsafe fn own_pipe(raw: HANDLE) -> io::Result<OwnedHandle> {
+unsafe fn own_pipe(raw: HANDLE, open: &'static str, inspect: &'static str) -> Probe<OwnedHandle> {
     if raw == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+        return Err(last_error(open));
     }
-    assert!(!raw.is_null(), "unexpected NULL pipe handle");
+    if raw.is_null() {
+        return Err(Failure::Invalid(open));
+    }
     // SAFETY: checked success sentinel, unique ownership as required above.
     let pipe = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut flags = 0;
     // SAFETY: handle remains live, output is writable.
     // A post-creation failure must never count as a denied second creation.
     let ok = unsafe { GetHandleInformation(pipe.as_raw_handle(), &mut flags) };
-    assert_ne!(
-        ok,
+    if ok == 0 {
+        return Err(last_error(inspect));
+    }
+    assert_eq!(
+        flags & HANDLE_FLAG_INHERIT,
         0,
-        "GetHandleInformation: {}",
-        io::Error::last_os_error()
+        "{inspect}: inheritable handle"
     );
-    assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
     Ok(pipe)
 }
 
+// Independent controls, not retries or alternate success paths. Each has its
+// own token query and (where applicable) its own fresh, first-instance pipe.
 #[test]
-fn exact_rights_query_on_open_client() -> io::Result<()> {
+fn token_and_source_descriptor_without_pipe() -> Probe<()> {
+    let user = process_user()?;
+    let mut source = Descriptor::new(&user, CLIENT, true);
+    let raw = source.0.as_mut_ptr().cast();
+    // SAFETY: aligned local encoding with checked SID size and fixed offsets,
+    // identical to the input to CreateNamedPipeW, never a mutated test vector.
+    if unsafe { IsValidSecurityDescriptor(raw) } == 0 {
+        return Err(Failure::Invalid("IsValidSecurityDescriptor(source)"));
+    }
+    // SAFETY: valid descriptor remains live and unmodified.
+    let len = unsafe { GetSecurityDescriptorLength(raw) } as usize;
+    if len != HEADER + ACL_HEADER + ALLOW_HEADER + 2 * user.0.len() {
+        return Err(Failure::Invalid("GetSecurityDescriptorLength(source)"));
+    }
+    Ok(())
+}
+
+#[test]
+fn first_instance_creation_without_client() -> Probe<()> {
+    let user = process_user()?;
+    let name = FixtureName::fresh();
+    let _server = name.create(&user, CLIENT, true)?;
+    Ok(())
+}
+
+#[test]
+fn read_only_client_query_on_exact_dacl() -> Probe<()> {
+    let user = process_user()?;
+    let name = FixtureName::fresh();
+    let _server = name.create(&user, CLIENT, true)?;
+    // Only the client's requested data access differs from the positive test.
+    let client = name.open(FILE_READ_DATA | READ_CONTROL)?;
+    check_descriptor(&client, &user)
+}
+
+#[test]
+fn exact_rights_query_on_open_client() -> Probe<()> {
     let user = process_user()?;
     let name = FixtureName::fresh();
     let _server = name.create(&user, CLIENT, true)?;
@@ -258,43 +329,62 @@ fn exact_rights_query_on_open_client() -> io::Result<()> {
 }
 
 #[test]
-fn no_read_control_means_no_descriptor() -> io::Result<()> {
+fn no_read_control_means_no_descriptor() -> Probe<()> {
     let user = process_user()?;
     let name = FixtureName::fresh();
     let _server = name.create(&user, CLIENT, true)?;
     let client = name.open(CLIENT & !READ_CONTROL)?;
-    let error = check_descriptor(&client, &user).unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    assert_eq!(
+        check_descriptor(&client, &user),
+        Err(Failure::Win32 {
+            stage: "GetSecurityInfo(client)",
+            code: ERROR_ACCESS_DENIED,
+        })
+    );
     Ok(())
 }
 
 #[test]
-fn extra_grant_to_same_user_is_rejected_on_open_client() -> io::Result<()> {
+fn extra_grant_to_same_user_is_rejected_on_open_client() -> Probe<()> {
     let user = process_user()?;
     let name = FixtureName::fresh();
     let _server = name.create(&user, CLIENT | FILE_READ_ATTRIBUTES, true)?;
     let client = name.open(CLIENT)?;
-    let error = check_descriptor(&client, &user).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    // A query, allocation or validation failure is not a matcher rejection.
+    assert_eq!(
+        check_descriptor(&client, &user),
+        Err(Failure::DescriptorMismatch)
+    );
     Ok(())
 }
 
 #[test]
-fn second_creation_denied_under_unchanged_fixture_dacl() -> io::Result<()> {
+fn second_creation_denied_under_unchanged_fixture_dacl() -> Probe<()> {
     let user = process_user()?;
     let name = FixtureName::fresh();
     let _server = name.create(&user, CLIENT, true)?;
     let client = name.open(CLIENT)?;
-    check_descriptor(&client, &user)?;
+    assert_eq!(
+        check_descriptor(&client, &user),
+        Ok(()),
+        "before second creation"
+    );
     // No owner DACL edits in this case. Two matching snapshots cannot
     // establish continuous exclusivity or authenticate a same-user process.
     for first in [true, false] {
-        let error = name.create(&user, CLIENT, first).unwrap_err();
         assert_eq!(
-            error.raw_os_error(),
-            Some(ERROR_ACCESS_DENIED as i32),
-            "first={first}: {error}"
+            name.create(&user, CLIENT, first).err(),
+            Some(Failure::Win32 {
+                stage: "CreateNamedPipeW",
+                code: ERROR_ACCESS_DENIED
+            }),
+            "second creation, first={first}"
         );
     }
-    check_descriptor(&client, &user)
+    assert_eq!(
+        check_descriptor(&client, &user),
+        Ok(()),
+        "after second creation"
+    );
+    Ok(())
 }
