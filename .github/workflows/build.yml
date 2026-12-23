@@ -150,7 +150,7 @@ jobs:
         run: |
           & cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify and run six portable and fifteen native tests (random local pipes)
+      - name: Verify and run seven portable and eighteen native tests (random local pipes)
         timeout-minutes: 3
         run: |
           $expected = @(
@@ -160,12 +160,15 @@ jobs:
             'tests::rejects_null_inherited_unsupported_or_ambiguous_acl'
             'tests::rejection_does_not_read_beyond_the_failed_header'
             'tests::no_generic_write_create_instance_or_descriptor_mutation_grant'
+            'tests::excess_requires_exact_owner_trustee_and_only_the_extra_bit'
             'native::token_and_source_descriptor_without_pipe'
             'native::first_instance_creation_without_client'
             'native::open_matrix_reports_all_nine_cells'
-            'native::open_grant_sync_request_base'
-            'native::open_grant_sync_request_sync'
-            'native::open_grant_attributes_request_attributes'
+            'native::query_matrix_reports_five_controls'
+            'native::observed_denial_grant_sync_request_base'
+            'native::observed_denial_grant_sync_request_sync'
+            'native::observed_denial_grant_attributes_request_attributes'
+            'native::observed_reduced_requests_on_base_dacl'
             'native::open_grant_both_request_base'
             'native::open_grant_both_request_sync'
             'native::open_grant_both_request_attributes'
@@ -173,6 +176,7 @@ jobs:
             'native::read_only_client_query_on_exact_dacl'
             'native::exact_rights_query_on_open_client'
             'native::no_read_control_means_no_descriptor'
+            'native::no_read_control_in_either_mask_requires_query_denial'
             'native::extra_grant_to_same_user_is_rejected_on_open_client'
             'native::second_creation_denied_under_unchanged_fixture_dacl'
           )
@@ -181,7 +185,7 @@ jobs:
           $listed
           if ($status -ne 0) { exit $status }
           $actual = @($listed -cmatch ': test$')
-          if ($actual.Count -ne 21) { throw "Expected 21 pipe tests, found $($actual.Count)" }
+          if ($actual.Count -ne 25) { throw "Expected 25 pipe tests, found $($actual.Count)" }
           foreach ($case in $expected) {
             if ($actual -cnotcontains "${case}: test") { throw "Missing pipe test: $case" }
           }
@@ -194,8 +198,34 @@ jobs:
           foreach ($case in $expected) {
             if ($run -cnotcontains "test $case ... ok") { throw "No passing result for: $case" }
           }
-          if (@($run -cmatch '^OPEN_MATRIX .* result=OK ').Count -ne 9) { throw 'Incomplete pipe open matrix' }
-          $summary = '^test result: ok\. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
+          # Denial at the wrong API, or a structural failure in place of a
+          # specific installed mask, is never a successful negative control.
+          $exact = 'expected=Exact met=true result=EXACT stage=verified domain=probe code=0 control=0x9004 mask=0x00120083'
+          $openDenied = 'expected=ObservedOpenDenial met=true result=ERROR stage=CreateFileW domain=win32 code=5'
+          $queryDenied = 'expected=QueryDenial met=true result=ERROR stage=GetSecurityInfo(client) domain=win32 code=5'
+          $extra = 'expected=ExtraRejected met=true result=REJECT stage=Mask domain=probe code=2 control=0x9004 mask=0x0012008b'
+          $rows = @(
+            "OPEN_MATRIX grant=B request=B $openDenied"
+            "OPEN_MATRIX grant=B+S request=B $openDenied"
+            "OPEN_MATRIX grant=B+S request=B+S $openDenied"
+            "OPEN_MATRIX grant=B+A request=B $openDenied"
+            "OPEN_MATRIX grant=B+A request=B+A $openDenied"
+            "OPEN_MATRIX grant=B+S+A request=B $exact"
+            "OPEN_MATRIX grant=B+S+A request=B+S $exact"
+            "OPEN_MATRIX grant=B+S+A request=B+A $exact"
+            "OPEN_MATRIX grant=B+S+A request=B+S+A $exact"
+            "QUERY_MATRIX grant=B+S+A request=B $exact"
+            "QUERY_MATRIX grant=B+S+A request=B-W $exact"
+            "QUERY_MATRIX grant=B+S+A request=B-RC $queryDenied"
+            "QUERY_MATRIX grant=B+S+A-RC request=B-RC $queryDenied"
+            "QUERY_MATRIX grant=B+S+A+EA request=B $extra"
+          )
+          $reported = @($run -cmatch '^(OPEN|QUERY)_MATRIX ')
+          if ($reported.Count -ne $rows.Count) { throw 'Unexpected pipe matrix row count' }
+          foreach ($row in $rows) {
+            if ($reported -cnotcontains $row) { throw "Missing pipe matrix result: $row" }
+          }
+          $summary = '^test result: ok\. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
           if (@($run -cmatch $summary).Count -ne 1) { throw 'Unexpected pipe test summary' }
 
   windows-installer-guard:

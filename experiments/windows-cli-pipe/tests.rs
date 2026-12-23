@@ -1,7 +1,6 @@
 use super::*;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, SYNCHRONIZE, WRITE_DAC,
-    WRITE_OWNER,
+    FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_WRITE, WRITE_DAC, WRITE_OWNER,
 };
 
 // Independent binary fixture, synthetic SID S-1-5-21-42. Never used to create
@@ -9,12 +8,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 const SID_BYTES: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 42, 0, 0, 0];
 const GOLDEN: [u8; 68] = [
     1, 0, 4, 0x90, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 5, 21, 0,
-    0, 0, 42, 0, 0, 0, 2, 0, 32, 0, 1, 0, 0, 0, 0, 0, 24, 0, 3, 0, 2, 0, 1, 2, 0, 0, 0, 0, 0, 5,
-    21, 0, 0, 0, 42, 0, 0, 0,
+    0, 0, 42, 0, 0, 0, 2, 0, 32, 0, 1, 0, 0, 0, 0, 0, 24, 0, 0x83, 0, 0x12, 0, 1, 2, 0, 0, 0, 0, 0,
+    5, 21, 0, 0, 0, 42, 0, 0, 0,
 ];
 
 fn accepts(user: &User, bytes: &[u8]) -> bool {
-    matches_descriptor(user, bytes.len(), |start, size| &bytes[start..start + size])
+    verify_descriptor(user, bytes.len(), |start, size| &bytes[start..start + size]).is_ok()
 }
 
 #[test]
@@ -33,7 +32,7 @@ fn token_user_needs_one_complete_bounded_sid() {
         assert_eq!(User::parse(&sid).is_some(), count <= 15);
         if let Some(user) = User::parse(&sid) {
             for first in [false, true] {
-                let descriptor = Descriptor::new(&user, CLIENT, first);
+                let descriptor = Descriptor::new(&user, GRANT, first);
                 assert!(accepts(&user, &descriptor.0[..36 + 2 * sid.len()]));
             }
         }
@@ -44,7 +43,7 @@ fn token_user_needs_one_complete_bounded_sid() {
 fn exact_binary_contract_in_both_compact_orders() {
     let user = User::parse(&SID_BYTES).unwrap();
     assert_eq!(
-        &Descriptor::new(&user, CLIENT, true).0[..GOLDEN.len()],
+        &Descriptor::new(&user, GRANT, true).0[..GOLDEN.len()],
         &GOLDEN
     );
     assert!(accepts(&user, &GOLDEN));
@@ -119,15 +118,14 @@ fn rejection_does_not_read_beyond_the_failed_header() {
     for (index, limit) in [(3, 4), (16, 20), (21, 28), (40, 44), (46, 48), (53, 60)] {
         let mut bad = GOLDEN;
         bad[index] = 0;
-        assert!(!matches_descriptor(&user, bad.len(), |start, size| {
+        assert!(verify_descriptor(&user, bad.len(), |start, size| {
             assert!(start + size <= limit);
             &bad[start..start + size]
-        }));
+        })
+        .is_err());
     }
     for size in [0, 19, GOLDEN.len() - 1, GOLDEN.len() + 1, usize::MAX] {
-        assert!(!matches_descriptor(&user, size, |_, _| panic!(
-            "unexpected read"
-        )));
+        assert!(verify_descriptor(&user, size, |_, _| panic!("unexpected read")).is_err());
     }
 }
 
@@ -136,10 +134,16 @@ fn no_generic_write_create_instance_or_descriptor_mutation_grant() {
     let user = User::parse(&SID_BYTES).unwrap();
     assert_ne!(FILE_GENERIC_WRITE & FILE_CREATE_PIPE_INSTANCE, 0);
     for rights in [
+        CLIENT,
         CLIENT & !READ_CONTROL,
         CLIENT | FILE_READ_ATTRIBUTES,
         CLIENT | SYNCHRONIZE,
-        CLIENT | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+        GRANT & !READ_CONTROL,
+        EXCESS,
+        GRANT | FILE_CREATE_PIPE_INSTANCE,
+        GRANT | FILE_GENERIC_WRITE,
+        GRANT | WRITE_DAC,
+        GRANT | WRITE_OWNER,
         CLIENT | FILE_CREATE_PIPE_INSTANCE,
         CLIENT | FILE_GENERIC_WRITE,
         CLIENT | WRITE_DAC,
@@ -149,5 +153,23 @@ fn no_generic_write_create_instance_or_descriptor_mutation_grant() {
         let mut bad = GOLDEN;
         bad[48..52].copy_from_slice(&rights.to_le_bytes());
         assert!(!accepts(&user, &bad));
+    }
+}
+
+#[test]
+fn excess_requires_exact_owner_trustee_and_only_the_extra_bit() {
+    let user = User::parse(&SID_BYTES).unwrap();
+    let mut bytes = GOLDEN;
+    bytes[48..52].copy_from_slice(&0x0012_008bu32.to_le_bytes());
+    let check = |data: &[u8]| verify_descriptor(&user, data.len(), |at, n| &data[at..at + n]);
+    assert_eq!(check(&bytes), Err(Mismatch::Mask(EXCESS)));
+    for (index, reason) in [
+        (32, Mismatch::Owner),
+        (45, Mismatch::Ace),
+        (64, Mismatch::Trustee),
+    ] {
+        let mut bad = bytes;
+        bad[index] ^= 1;
+        assert_eq!(check(&bad), Err(reason));
     }
 }

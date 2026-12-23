@@ -17,9 +17,8 @@ use windows_sys::Win32::{
         PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
-        SYNCHRONIZE,
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+        PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     },
     System::{
         Memory::LocalSize,
@@ -35,7 +34,7 @@ enum Failure {
     Win32 { stage: &'static str, code: u32 },
     NtStatus { stage: &'static str, code: i32 },
     Invalid(&'static str),
-    DescriptorMismatch,
+    Descriptor(Mismatch),
 }
 
 type Probe<T> = Result<T, Failure>;
@@ -173,26 +172,20 @@ fn check_descriptor(client: &Client, user: &User) -> Probe<()> {
             "GetSecurityDescriptorLength(client) bounds",
         ));
     }
-    let matches = matches_descriptor(user, len, |start, size| {
+    verify_descriptor(user, len, |start, size| {
         assert!(start <= len && size <= len - start);
         // SAFETY: sd is live, range checked. The matcher checks the whole
         // relative header, then each parent header before reading children.
         // It never exposes ACL free space, allocation slack or native pointers.
         unsafe { std::slice::from_raw_parts(sd.0.cast::<u8>().add(start), size) }
-    });
-    if !matches {
-        return Err(Failure::DescriptorMismatch);
-    }
-    Ok(())
+    })
+    .map_err(Failure::Descriptor)
 }
 
 // Cannot supply an arbitrary address (including an application or remote pipe).
 struct FixtureName(Vec<u16>);
 
-// Upper bound for the *test inputs*, not a new authorization mask. In
-// particular, neither an ACE nor an open may include create-instance rights.
 const OPEN_EXTRAS: u32 = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
-const _: () = assert!(CLIENT == 0x0002_0003 && OPEN_EXTRAS == 0x0010_0080);
 
 impl FixtureName {
     fn fresh() -> Probe<Self> {
@@ -220,7 +213,8 @@ impl FixtureName {
     }
 
     fn create(&self, user: &User, rights: u32, first: bool) -> Probe<OwnedHandle> {
-        if rights & !(CLIENT | OPEN_EXTRAS) != 0 {
+        // Only the negative read-EA fixture may exceed the candidate.
+        if rights & !GRANT != 0 && rights != EXCESS {
             return Err(Failure::Invalid("grant mask"));
         }
         let mut sd = Descriptor::new(user, rights, true);
@@ -253,7 +247,7 @@ impl FixtureName {
     }
 
     fn open(&self, access: u32) -> Probe<Client> {
-        if access & !(CLIENT | OPEN_EXTRAS) != 0 {
+        if access & !GRANT != 0 {
             return Err(Failure::Invalid("request mask"));
         }
         // SAFETY: terminated local name; no inheritance, no template. Do not
@@ -302,7 +296,14 @@ unsafe fn own_pipe(raw: HANDLE, open: &'static str, inspect: &'static str) -> Pr
 #[test]
 fn token_and_source_descriptor_without_pipe() -> Probe<()> {
     let user = process_user()?;
-    let mut source = Descriptor::new(&user, CLIENT, true);
+    for rights in [CLIENT, GRANT] {
+        check_source(&user, rights)?;
+    }
+    Ok(())
+}
+
+fn check_source(user: &User, rights: u32) -> Probe<()> {
+    let mut source = Descriptor::new(user, rights, true);
     let raw = source.0.as_mut_ptr().cast();
     // SAFETY: aligned local encoding with checked SID size and fixed offsets,
     // identical to the input to CreateNamedPipeW, never a mutated test vector.
@@ -325,10 +326,7 @@ fn first_instance_creation_without_client() -> Probe<()> {
     Ok(())
 }
 
-// Isolate CreateFileW from descriptor queries. For each of two optional bits:
-// absent, granted only, or granted and requested. The original exact-rights
-// and extra-grant tests already exercise two of the nine combinations.
-// No retry, no returned capability, no IO, no change to matches_descriptor.
+// The individual open controls stay independent of GetSecurityInfo.
 fn open_only(grant_extra: u32, request_extra: u32) -> Probe<()> {
     if grant_extra & !OPEN_EXTRAS != 0 || request_extra & !grant_extra != 0 {
         return Err(Failure::Invalid("open control masks"));
@@ -340,64 +338,135 @@ fn open_only(grant_extra: u32, request_extra: u32) -> Probe<()> {
     Ok(())
 }
 
-#[test]
-fn open_matrix_reports_all_nine_cells() {
-    // Each pair is (ACE, desired access), both relative to CLIENT. No
-    // discovery, conditional retry or shared handles between observations.
-    let b = ("B", 0);
-    let s = ("B+S", SYNCHRONIZE);
-    let a = ("B+A", FILE_READ_ATTRIBUTES);
-    let both = ("B+S+A", OPEN_EXTRAS);
-    let cells = [
-        (b, b),
-        (s, b),
-        (s, s),
-        (a, b),
-        (a, a),
-        (both, b),
-        (both, s),
-        (both, a),
-        (both, both),
-    ];
+const OPEN_DENIED: Failure = Failure::Win32 {
+    stage: "CreateFileW",
+    code: ERROR_ACCESS_DENIED,
+};
+const QUERY_DENIED: Failure = Failure::Win32 {
+    stage: "GetSecurityInfo(client)",
+    code: ERROR_ACCESS_DENIED,
+};
+const EXTRA_REJECTED: Failure = Failure::Descriptor(Mismatch::Mask(EXCESS));
+
+fn query_fixture(grant: u32, request: u32) -> Probe<()> {
+    let user = process_user()?;
+    let name = FixtureName::fresh()?;
+    let _server = name.create(&user, grant, true)?;
+    let client = name.open(request)?;
+    check_descriptor(&client, &user)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    ObservedOpenDenial,
+    Exact,
+    QueryDenial,
+    ExtraRejected,
+}
+
+type Mask = (&'static str, u32);
+const B: Mask = ("B", CLIENT);
+const BOTH: Mask = ("B+S+A", GRANT);
+
+fn report_matrix(label: &str, cells: &[(Mask, Mask, Expect)]) {
     let mut failures = 0;
-    for ((grant, granted), (request, requested)) in cells {
-        let outcome = open_only(granted, requested);
-        let result = if outcome.is_ok() {
-            "OK"
-        } else {
-            failures += 1;
-            "FAIL"
+    for &((grant, granted), (request, requested), expected) in cells {
+        // Always query a successful open, including an unexpected one. No
+        // fresh lookup, retry, early exit or accepting a denial at another API.
+        let outcome = query_fixture(granted, requested);
+        let required = match expected {
+            Expect::ObservedOpenDenial => Err(OPEN_DENIED),
+            Expect::Exact => Ok(()),
+            Expect::QueryDenial => Err(QUERY_DENIED),
+            Expect::ExtraRejected => Err(EXTRA_REJECTED),
         };
-        let (stage, domain, code) = match outcome {
-            Ok(()) => ("open_checked", "probe", 0),
-            Err(Failure::Win32 { stage, code }) => (stage, "win32", i64::from(code)),
-            Err(Failure::NtStatus { stage, code }) => (stage, "ntstatus", i64::from(code)),
-            Err(Failure::Invalid(stage)) => (stage, "probe", 1),
-            Err(Failure::DescriptorMismatch) => ("descriptor_mismatch", "probe", 2),
+        let met = outcome == required;
+        if !met {
+            failures += 1;
+        }
+        // A mask is printable only after *all* other fields matched. Never
+        // print SID bytes, names, handles or other raw descriptor contents.
+        let detail = match outcome {
+            Ok(()) => format!("result=EXACT stage=verified domain=probe code=0 control={CONTROL:#06x} mask={GRANT:#010x}"),
+            Err(Failure::Win32 { stage, code }) => format!("result=ERROR stage={stage} domain=win32 code={code}"),
+            Err(Failure::NtStatus { stage, code }) => format!("result=ERROR stage={stage} domain=ntstatus code={code}"),
+            Err(Failure::Invalid(stage)) => format!("result=ERROR stage={stage:?} domain=probe code=1"),
+            Err(Failure::Descriptor(Mismatch::Mask(mask))) => format!("result=REJECT stage=Mask domain=probe code=2 control={CONTROL:#06x} mask={mask:#010x}"),
+            Err(Failure::Descriptor(reason)) => format!("result=REJECT stage={reason:?} domain=probe code=2"),
         };
         println!(
-            "OPEN_MATRIX grant={grant} request={request} result={result} stage={stage:?} domain={domain} code={code}"
+            "{label} grant={grant} request={request} expected={expected:?} met={met} {detail}"
         );
     }
-    assert_eq!(
-        failures, 0,
-        "open-only failures across nine independent cells"
+    assert_eq!(failures, 0, "{label}: unexpected observations");
+}
+
+#[test]
+fn open_matrix_reports_all_nine_cells() {
+    use Expect::{Exact, ObservedOpenDenial};
+    let s = ("B+S", CLIENT | SYNCHRONIZE);
+    let a = ("B+A", CLIENT | FILE_READ_ATTRIBUTES);
+    // The five denials are runner observations from 3093777, not Win32 laws.
+    report_matrix(
+        "OPEN_MATRIX",
+        &[
+            (B, B, ObservedOpenDenial),
+            (s, B, ObservedOpenDenial),
+            (s, s, ObservedOpenDenial),
+            (a, B, ObservedOpenDenial),
+            (a, a, ObservedOpenDenial),
+            (BOTH, B, Exact),
+            (BOTH, s, Exact),
+            (BOTH, a, Exact),
+            (BOTH, BOTH, Exact),
+        ],
     );
 }
 
 #[test]
-fn open_grant_sync_request_base() -> Probe<()> {
-    open_only(SYNCHRONIZE, 0)
+fn query_matrix_reports_five_controls() {
+    use Expect::{Exact, ExtraRejected, QueryDenial};
+    let data = ("B-RC", CLIENT & !READ_CONTROL);
+    report_matrix(
+        "QUERY_MATRIX",
+        &[
+            (BOTH, B, Exact),
+            (BOTH, ("B-W", CLIENT & !FILE_WRITE_DATA), Exact),
+            (BOTH, data, QueryDenial),
+            (("B+S+A-RC", GRANT & !READ_CONTROL), data, QueryDenial),
+            (("B+S+A+EA", EXCESS), B, ExtraRejected),
+        ],
+    );
 }
 
 #[test]
-fn open_grant_sync_request_sync() -> Probe<()> {
-    open_only(SYNCHRONIZE, SYNCHRONIZE)
+fn observed_denial_grant_sync_request_base() {
+    assert_eq!(open_only(SYNCHRONIZE, 0), Err(OPEN_DENIED));
 }
 
 #[test]
-fn open_grant_attributes_request_attributes() -> Probe<()> {
-    open_only(FILE_READ_ATTRIBUTES, FILE_READ_ATTRIBUTES)
+fn observed_denial_grant_sync_request_sync() {
+    assert_eq!(open_only(SYNCHRONIZE, SYNCHRONIZE), Err(OPEN_DENIED));
+}
+
+#[test]
+fn observed_denial_grant_attributes_request_attributes() {
+    assert_eq!(
+        open_only(FILE_READ_ATTRIBUTES, FILE_READ_ATTRIBUTES),
+        Err(OPEN_DENIED)
+    );
+}
+
+#[test]
+fn observed_reduced_requests_on_base_dacl() {
+    // Preserve the two reduced-request open failures from 0b0ceee as
+    // separate evidence from the candidate's post-open query checks.
+    let read_only = query_fixture(CLIENT, CLIENT & !FILE_WRITE_DATA);
+    let no_control = query_fixture(CLIENT, CLIENT & !READ_CONTROL);
+    assert_eq!(
+        (read_only, no_control),
+        (Err(OPEN_DENIED), Err(OPEN_DENIED))
+    );
 }
 
 #[test]
@@ -422,58 +491,40 @@ fn open_grant_both_request_both() -> Probe<()> {
 
 #[test]
 fn read_only_client_query_on_exact_dacl() -> Probe<()> {
-    let user = process_user()?;
-    let name = FixtureName::fresh()?;
-    let _server = name.create(&user, CLIENT, true)?;
-    // Only the client's requested data access differs from the positive test.
-    let client = name.open(FILE_READ_DATA | READ_CONTROL)?;
-    check_descriptor(&client, &user)
+    query_fixture(GRANT, FILE_READ_DATA | READ_CONTROL)
 }
 
 #[test]
 fn exact_rights_query_on_open_client() -> Probe<()> {
-    let user = process_user()?;
-    let name = FixtureName::fresh()?;
-    let _server = name.create(&user, CLIENT, true)?;
-    let client = name.open(CLIENT)?;
-    check_descriptor(&client, &user)
+    query_fixture(GRANT, CLIENT)
 }
 
 #[test]
-fn no_read_control_means_no_descriptor() -> Probe<()> {
-    let user = process_user()?;
-    let name = FixtureName::fresh()?;
-    let _server = name.create(&user, CLIENT, true)?;
-    let client = name.open(CLIENT & !READ_CONTROL)?;
+fn no_read_control_means_no_descriptor() {
     assert_eq!(
-        check_descriptor(&client, &user),
-        Err(Failure::Win32 {
-            stage: "GetSecurityInfo(client)",
-            code: ERROR_ACCESS_DENIED,
-        })
+        query_fixture(GRANT, CLIENT & !READ_CONTROL),
+        Err(QUERY_DENIED)
     );
-    Ok(())
 }
 
 #[test]
-fn extra_grant_to_same_user_is_rejected_on_open_client() -> Probe<()> {
-    let user = process_user()?;
-    let name = FixtureName::fresh()?;
-    let _server = name.create(&user, CLIENT | FILE_READ_ATTRIBUTES, true)?;
-    let client = name.open(CLIENT)?;
-    // A query, allocation or validation failure is not a matcher rejection.
+fn no_read_control_in_either_mask_requires_query_denial() {
     assert_eq!(
-        check_descriptor(&client, &user),
-        Err(Failure::DescriptorMismatch)
+        query_fixture(GRANT & !READ_CONTROL, CLIENT & !READ_CONTROL),
+        Err(QUERY_DENIED)
     );
-    Ok(())
+}
+
+#[test]
+fn extra_grant_to_same_user_is_rejected_on_open_client() {
+    assert_eq!(query_fixture(EXCESS, CLIENT), Err(EXTRA_REJECTED));
 }
 
 #[test]
 fn second_creation_denied_under_unchanged_fixture_dacl() -> Probe<()> {
     let user = process_user()?;
     let name = FixtureName::fresh()?;
-    let _server = name.create(&user, CLIENT, true)?;
+    let _server = name.create(&user, GRANT, true)?;
     let client = name.open(CLIENT)?;
     assert_eq!(
         check_descriptor(&client, &user),
@@ -484,7 +535,7 @@ fn second_creation_denied_under_unchanged_fixture_dacl() -> Probe<()> {
     // establish continuous exclusivity or authenticate a same-user process.
     for first in [true, false] {
         assert_eq!(
-            name.create(&user, CLIENT, first).err(),
+            name.create(&user, GRANT, first).err(),
             Some(Failure::Win32 {
                 stage: "CreateNamedPipeW",
                 code: ERROR_ACCESS_DENIED

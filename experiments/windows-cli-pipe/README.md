@@ -7,6 +7,91 @@ There is no production endpoint or transport here. Windows `list`, `status`,
 The probe cannot load settings, dispatch commands, access the manager, launch
 Java or send a hello. No TCP, file, environment or alternate-name fallback.
 
+## `3093777`: reported results and the next candidate
+
+The user reported **12 passed, 9 failed** on one Windows runner. This run
+was not fetched or reproduced here. The nine-cell **open-only** report was:
+
+| ACE / explicit desired access | B | B+S | B+A | B+S+A |
+|---|---|---|---|---|
+| B | denied | — | — | — |
+| B+S | denied | denied | — | — |
+| B+A | denied | — | denied | — |
+| B+S+A | opened | opened | opened | opened |
+
+`denied` means `CreateFileW` returned error 5. `opened` means the client
+opened and passed the handle checks, **not** that `GetSecurityInfo` worked.
+The 12/9 split counts tests, not cells. Dashes are outside this experiment.
+
+* **B** = `FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL` (`0x00020003`).
+* **S** = `SYNCHRONIZE` (`0x00100000`), **A** = `FILE_READ_ATTRIBUTES`
+  (`0x80`).
+* **New test-only candidate**: one exact allow ACE **B+S+A** (`0x00120083`)
+  for the process user, but still request **B** on the client. This is the
+  only tested grant row that opened and the smallest explicit request in
+  that row supporting both data directions and an owner/DACL query. The
+  added grant bits allow synchronization and reading attributes, not an
+  additional data-write or security-mutation right. They are not free:
+  this changes what the user can request, and requires independent review.
+
+The observation justifies testing this pair, **not** a universal finding
+about implicit rights or minimum effective access. We do not measure the
+kernel's granted-access mask. No generic write, append/create-instance
+(`0x4`), `WRITE_DAC` or `WRITE_OWNER` grant is introduced. The older binary
+fixture for B is now a rejected mask, not an alternative accepted policy.
+All candidate readback and new negative controls below are **NOT RUN**.
+
+### How the new tests interpret the observations
+
+The old all-opens-must-succeed hypothesis failed. This revision **changes
+the expectations**, not the history. `OPEN_MATRIX` still measures all nine
+pairs in table order, on separate fresh random pipes. The five reported
+denials are now **runner-specific regression expectations**: only error 5
+at `CreateFileW` matches. Unexpected open, denial at creation/query, or a
+different error fails. The other four must now both open **and** pass exact
+readback via `GetSecurityInfo` on that same client handle. An unexpected
+open is also queried, never treated as an acceptable denial.
+
+The seven separate open-only tests remain: the three denied cells have
+explicit `observed_denial_*` names, and four `open_grant_both_*` still
+require success. `observed_reduced_requests_on_base_dacl` retains the two
+reduced-request open denials reported at `0b0ceee`. None is a general OS
+contract. A different result on another runner requires investigation.
+
+`QUERY_MATRIX` adds five independent **candidate hypotheses**, not reported
+outcomes. RC = `READ_CONTROL`, W = `FILE_WRITE_DATA`, EA = `FILE_READ_EA`.
+
+| Grant | Request | Required result |
+|---|---|---|
+| B+S+A | B | Open, exact descriptor |
+| B+S+A | B−W | Open, same exact descriptor with no data-write request |
+| B+S+A | B−RC | Open, then `GetSecurityInfo(client)` error 5 |
+| B+S+A−RC | B−RC | Open, then the same query denial |
+| B+S+A+EA | B | Open, successful query, rejection **only** for mask `0x0012008b` |
+
+Rows 1 and 3 vary only the request. Rows 3 and 4 hold it constant and
+vary the ACE. Neither negative accepts `CreateFileW` failure instead of
+a denied query. On a denied query we know the **input** ACE, not the
+installed descriptor. These rows do not test whether the owner could
+obtain `READ_CONTROL` by explicitly requesting it against an ACE without
+that bit. The extra read-EA grant in row 5 is restricted to a negative
+creation fixture; it is never requested. It replaces the old extra-A
+negative because A is now part of the candidate. An unrelated mismatch
+(even missing protection, changed owner or wrong trustee) cannot pass it.
+No descriptor is edited after creation. The independent second-instance
+test now uses the candidate DACL before and after both attempts.
+
+Both matrices record each outcome before the aggregate assertion. `expected`
+and `met` are separate from the actual `result` (`EXACT`, `ERROR` or
+`REJECT`), stage, domain and numeric code. `probe` codes are 0 for an
+exact readback, 1 for invalid fixture/handle data, 2 for a descriptor
+mismatch; Win32 and NTSTATUS codes retain their native values. Control
+and mask are reported together only after all other fields match; a
+header mismatch reports its control word without following peer offsets.
+No SID, pipe name, handle or descriptor dump is logged. Each case runs
+once, with no retry or automatic policy selection. A timeout or abort can
+truncate the report and does not establish a complete result.
+
 ## Client-open failure at `0b0ceee`
 
 User-reported Windows CI: of 13 tests, the six portable cases and both
@@ -41,55 +126,6 @@ do not establish whether this open implicitly checks synchronization,
 attribute access or another right. Nor do they rule out a different
 effective descriptor, token restriction or pipe-specific access check.
 This probe does not trace kernel access decisions.
-
-### Additional open-only controls — NOT RUN
-
-`B` = unchanged candidate `0x00020003`, `S` = `SYNCHRONIZE`, `A` =
-`FILE_READ_ATTRIBUTES`. All cells keep `B` in **both** the ACE and the
-request. Each optional bit can be absent, granted only, or granted and
-requested. Dashes would deliberately request a bit outside the ACE and are
-not part of this comparison.
-
-| ACE / desired access | B | B+S | B+A | B+S+A |
-|---|---|---|---|---|
-| B | original positive | — | — | — |
-| B+S | new | new | — | — |
-| B+A | original extra-grant | — | new | — |
-| B+S+A | new | new | new | new |
-
-The seven `open_grant_*_request_*` cases each use a fresh random pipe and
-require successful creation, open and non-inheritance checks. They drop
-both handles without IO, a security query, or returning a client. No error
-is an acceptable result. For the two original cases compare the **failure
-stage**: a later query failure would mean the open succeeded, not that the
-case passed. Neither original assertion changed.
-
-The additional `native::open_matrix_reports_all_nine_cells` test records
-all nine non-dash cells in table order, including the original two masks.
-Each observation independently calls the open-only helper once with a new
-random fixture; it does not reuse an earlier test's handle or retry failures.
-An earlier setup failure (including token or RNG failure) is recorded for
-that cell, not reported as a client-open result. All nine `OPEN_MATRIX`
-lines are printed before the final assertion on accumulated failures.
-This bounds attempts, not Win32 call duration: a timeout or process abort
-may truncate output and is not a complete run.
-
-Each line includes static grant/request labels, `result=OK` or `FAIL`,
-stage, code domain and numeric code. `win32` and `ntstatus` preserve the
-native values. `probe` codes are local: 0 = open and non-inheritance checks
-completed, 1 = invalid fixture or handle, 2 = descriptor mismatch (not
-expected on this open-only path). No SID, pipe name or OS message is printed.
-An OK cell is **not** a descriptor query or authentication result. All
-other tests remain separate and mandatory.
-
-Compare down the first column to isolate changes in the ACE with identical
-requested rights; compare across the last row to vary only the request.
-For example, if granting `S` alone enables a base request, that is evidence
-that the grant mattered on this runner, **not** proof of an implicit Win32
-mapping. These are not alternate accepted masks: the unchanged exact matcher
-must still reject all three expanded ACEs. No generic access, append/create
-instance, ACL mutation or ownership change is introduced. The original
-failures remain blocking even if every new control succeeds.
 
 ## Earlier failure at `9090978` and diagnostic follow-up
 
@@ -156,17 +192,17 @@ rights. See the production blocker below.
   extra ACE, inheritance, unknown flags, wider mask, foreign SID or padding.
   This is **not** an evaluator for arbitrary valid Windows ACLs.
 
-Six portable tests cover a hand-coded descriptor, both orders, SID bounds,
+Seven portable tests cover a hand-coded descriptor, both orders, SID bounds,
 truncation/trailing data, every single-bit change, grant/ACE mutations and
 short-circuit reads. In addition to the three controls, the original four
 `native::` tests require:
 
-1. Successful exact descriptor verification on the client opened with the
-   candidate mask including `READ_CONTROL`.
+1. Successful verification of the exact B+S+A ACE on the client opened
+   with explicit request B including `READ_CONTROL`.
 2. Successful client open **without** `READ_CONTROL`, then access denied on
    the security query, not just an arbitrary open or validation failure.
 3. Exact matcher rejection of an otherwise same-user descriptor granting an
-   extra `FILE_READ_ATTRIBUTES` bit. A query or allocation error does not count.
+   extra `FILE_READ_EA` bit. A query or allocation error does not count.
 4. `CreateNamedPipeW` itself must deny a second creation both with and without
    the first-instance flag while the first handle remains live and a slot is
    free. The same client must pass the exact query before and after both
@@ -229,9 +265,10 @@ needs registry access on a cold runner; both test commands use `--offline
 and for listing plus execution. No application build, manager launch, settings,
 Java, server process or service endpoint is involved.
 
-CI checks the exact 21 test names and count, then requires a passing result
-for each name, nine successful matrix lines and one summary with zero ignored
-or filtered tests. The failing matrix test exposes its captured output;
+CI checks the exact 25 test names and count, then requires a passing result
+for each name, all nine open and five query rows matched by grant, request
+and exact outcome, and one summary with zero ignored or filtered tests.
+A failing matrix test exposes its captured output;
 `--show-output` also displays the matrix when it passes but another test
 fails. CI prints the run output and propagates a nonzero Cargo status before
 parsing it. An unexpected harness
@@ -247,7 +284,7 @@ cargo test --offline --locked --lib -- --list --format terse --color never
 cargo test --offline --locked --lib -- --test-threads=1 --format pretty --color never --show-output
 ```
 
-Require **21 tests including all fifteen `native::` cases**, none skipped.
+Require **25 tests including all eighteen `native::` cases**, none skipped.
 A portable-only result is not native evidence. No local build, Cargo,
 Clippy, tests, native execution or external documentation check was performed
 for this increment. Source inspection used cached Win32 bindings and Tokio

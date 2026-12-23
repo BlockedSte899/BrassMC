@@ -8,7 +8,10 @@ use windows_sys::Win32::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, SECURITY_DESCRIPTOR_RELATIVE,
         SECURITY_MAX_SID_SIZE, SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE, SID,
     },
-    Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA, READ_CONTROL},
+    Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_WRITE_DATA, READ_CONTROL,
+        SYNCHRONIZE,
+    },
     System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION, SID_MAX_SUB_AUTHORITIES,
         SID_REVISION,
@@ -19,6 +22,11 @@ use windows_sys::Win32::{
 mod native;
 
 const CLIENT: u32 = FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL;
+// Separate the client's explicit request from the only candidate ACE.
+const GRANT: u32 = CLIENT | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+// Single additional read-only bit for a deliberately nonconforming fixture.
+const EXCESS: u32 = GRANT | FILE_READ_EA;
+const _: () = assert!(CLIENT == 0x0002_0003 && GRANT == 0x0012_0083 && EXCESS == 0x0012_008b);
 const CONTROL: u16 = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED;
 const HEADER: usize = size_of::<SECURITY_DESCRIPTOR_RELATIVE>();
 const ACL_HEADER: usize = size_of::<ACL>();
@@ -73,23 +81,40 @@ impl Descriptor {
     }
 }
 
+// No user-controlled data in diagnostics except numeric control/mask bits.
+#[derive(Debug, PartialEq, Eq)]
+enum Mismatch {
+    Length,
+    Header(u16),
+    Layout,
+    Owner,
+    Acl,
+    Ace,
+    Trustee,
+    Mask(u32),
+}
+
 // Only two compact layouts. Compare headers before variable fields. In
 // particular, don't inspect an ACE if the count is zero, read past a shorter
 // ACE into ACL free space, or read SID data before its revision/count. The native
 // reader exposes only these fields, never the allocator's entire capacity.
-fn matches_descriptor<'a>(
+fn verify_descriptor<'a>(
     user: &User,
     len: usize,
     field: impl Fn(usize, usize) -> &'a [u8],
-) -> bool {
+) -> Result<(), Mismatch> {
     let sid_len = user.0.len();
     if len != HEADER + ACL_HEADER + ALLOW_HEADER + 2 * sid_len {
-        return false;
+        return Err(Mismatch::Length);
     }
     for owner_first in [true, false] {
-        let expected = Descriptor::new(user, CLIENT, owner_first);
+        let expected = Descriptor::new(user, GRANT, owner_first);
         let same = |start, size| field(start, size) == &expected.0[start..start + size];
-        if !same(0, 4) || !same(4, HEADER - 4) {
+        if !same(0, 4) {
+            let control = field(2, 2).try_into().map_err(|_| Mismatch::Length)?;
+            return Err(Mismatch::Header(u16::from_le_bytes(control)));
+        }
+        if !same(4, HEADER - 4) {
             continue;
         }
         let (owner, acl) = if owner_first {
@@ -99,13 +124,31 @@ fn matches_descriptor<'a>(
         };
         let ace = acl + ACL_HEADER;
         let sid_matches = |at| same(at, SID_HEADER) && same(at + SID_HEADER, sid_len - SID_HEADER);
-        return sid_matches(owner)
-            && same(acl, ACL_HEADER)
-            && same(ace, size_of::<ACE_HEADER>())
-            && same(ace + size_of::<ACE_HEADER>(), size_of::<u32>())
-            && sid_matches(ace + ALLOW_HEADER);
+        if !sid_matches(owner) {
+            return Err(Mismatch::Owner);
+        }
+        if !same(acl, ACL_HEADER) {
+            return Err(Mismatch::Acl);
+        }
+        if !same(ace, size_of::<ACE_HEADER>()) {
+            return Err(Mismatch::Ace);
+        }
+        if !sid_matches(ace + ALLOW_HEADER) {
+            return Err(Mismatch::Trustee);
+        }
+        // Mask is reported only after every other field matched. A malformed
+        // descriptor cannot satisfy the negative extra-grant control.
+        let mask = field(ace + size_of::<ACE_HEADER>(), size_of::<u32>())
+            .try_into()
+            .map_err(|_| Mismatch::Length)?;
+        let mask = u32::from_le_bytes(mask);
+        return if mask == GRANT {
+            Ok(())
+        } else {
+            Err(Mismatch::Mask(mask))
+        };
     }
-    false
+    Err(Mismatch::Layout)
 }
 
 mod tests;
