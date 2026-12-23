@@ -19,6 +19,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        SYNCHRONIZE,
     },
     System::{
         Memory::LocalSize,
@@ -32,6 +33,7 @@ use windows_sys::Win32::{
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
     Win32 { stage: &'static str, code: u32 },
+    NtStatus { stage: &'static str, code: i32 },
     Invalid(&'static str),
     DescriptorMismatch,
 }
@@ -187,8 +189,13 @@ fn check_descriptor(client: &Client, user: &User) -> Probe<()> {
 // Cannot supply an arbitrary address (including an application or remote pipe).
 struct FixtureName(Vec<u16>);
 
+// Upper bound for the *test inputs*, not a new authorization mask. In
+// particular, neither an ACE nor an open may include create-instance rights.
+const OPEN_EXTRAS: u32 = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
+const _: () = assert!(CLIENT == 0x0002_0003 && OPEN_EXTRAS == 0x0010_0080);
+
 impl FixtureName {
-    fn fresh() -> Self {
+    fn fresh() -> Probe<Self> {
         let mut bytes = [0; 16];
         // SAFETY: writable 16-byte buffer; system RNG requires no provider.
         let status = unsafe {
@@ -199,15 +206,23 @@ impl FixtureName {
                 BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             )
         };
-        assert_eq!(status, 0, "BCryptGenRandom NTSTATUS");
+        if status != 0 {
+            return Err(Failure::NtStatus {
+                stage: "BCryptGenRandom",
+                code: status,
+            });
+        }
         let name = format!(
             r"\\.\pipe\BrassMC.test-only.{:032x}",
             u128::from_le_bytes(bytes)
         );
-        Self(name.encode_utf16().chain([0]).collect())
+        Ok(Self(name.encode_utf16().chain([0]).collect()))
     }
 
     fn create(&self, user: &User, rights: u32, first: bool) -> Probe<OwnedHandle> {
+        if rights & !(CLIENT | OPEN_EXTRAS) != 0 {
+            return Err(Failure::Invalid("grant mask"));
+        }
         let mut sd = Descriptor::new(user, rights, true);
         let attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -238,6 +253,9 @@ impl FixtureName {
     }
 
     fn open(&self, access: u32) -> Probe<Client> {
+        if access & !(CLIENT | OPEN_EXTRAS) != 0 {
+            return Err(Failure::Invalid("request mask"));
+        }
         // SAFETY: terminated local name; no inheritance, no template. Do not
         // substitute GENERIC_WRITE (includes FILE_CREATE_PIPE_INSTANCE).
         let raw = unsafe {
@@ -273,11 +291,9 @@ unsafe fn own_pipe(raw: HANDLE, open: &'static str, inspect: &'static str) -> Pr
     if ok == 0 {
         return Err(last_error(inspect));
     }
-    assert_eq!(
-        flags & HANDLE_FLAG_INHERIT,
-        0,
-        "{inspect}: inheritable handle"
-    );
+    if flags & HANDLE_FLAG_INHERIT != 0 {
+        return Err(Failure::Invalid(inspect));
+    }
     Ok(pipe)
 }
 
@@ -304,15 +320,110 @@ fn token_and_source_descriptor_without_pipe() -> Probe<()> {
 #[test]
 fn first_instance_creation_without_client() -> Probe<()> {
     let user = process_user()?;
-    let name = FixtureName::fresh();
+    let name = FixtureName::fresh()?;
     let _server = name.create(&user, CLIENT, true)?;
     Ok(())
+}
+
+// Isolate CreateFileW from descriptor queries. For each of two optional bits:
+// absent, granted only, or granted and requested. The original exact-rights
+// and extra-grant tests already exercise two of the nine combinations.
+// No retry, no returned capability, no IO, no change to matches_descriptor.
+fn open_only(grant_extra: u32, request_extra: u32) -> Probe<()> {
+    if grant_extra & !OPEN_EXTRAS != 0 || request_extra & !grant_extra != 0 {
+        return Err(Failure::Invalid("open control masks"));
+    }
+    let user = process_user()?;
+    let name = FixtureName::fresh()?;
+    let _server = name.create(&user, CLIENT | grant_extra, true)?;
+    let _client = name.open(CLIENT | request_extra)?;
+    Ok(())
+}
+
+#[test]
+fn open_matrix_reports_all_nine_cells() {
+    // Each pair is (ACE, desired access), both relative to CLIENT. No
+    // discovery, conditional retry or shared handles between observations.
+    let b = ("B", 0);
+    let s = ("B+S", SYNCHRONIZE);
+    let a = ("B+A", FILE_READ_ATTRIBUTES);
+    let both = ("B+S+A", OPEN_EXTRAS);
+    let cells = [
+        (b, b),
+        (s, b),
+        (s, s),
+        (a, b),
+        (a, a),
+        (both, b),
+        (both, s),
+        (both, a),
+        (both, both),
+    ];
+    let mut failures = 0;
+    for ((grant, granted), (request, requested)) in cells {
+        let outcome = open_only(granted, requested);
+        let result = if outcome.is_ok() {
+            "OK"
+        } else {
+            failures += 1;
+            "FAIL"
+        };
+        let (stage, domain, code) = match outcome {
+            Ok(()) => ("open_checked", "probe", 0),
+            Err(Failure::Win32 { stage, code }) => (stage, "win32", i64::from(code)),
+            Err(Failure::NtStatus { stage, code }) => (stage, "ntstatus", i64::from(code)),
+            Err(Failure::Invalid(stage)) => (stage, "probe", 1),
+            Err(Failure::DescriptorMismatch) => ("descriptor_mismatch", "probe", 2),
+        };
+        println!(
+            "OPEN_MATRIX grant={grant} request={request} result={result} stage={stage:?} domain={domain} code={code}"
+        );
+    }
+    assert_eq!(
+        failures, 0,
+        "open-only failures across nine independent cells"
+    );
+}
+
+#[test]
+fn open_grant_sync_request_base() -> Probe<()> {
+    open_only(SYNCHRONIZE, 0)
+}
+
+#[test]
+fn open_grant_sync_request_sync() -> Probe<()> {
+    open_only(SYNCHRONIZE, SYNCHRONIZE)
+}
+
+#[test]
+fn open_grant_attributes_request_attributes() -> Probe<()> {
+    open_only(FILE_READ_ATTRIBUTES, FILE_READ_ATTRIBUTES)
+}
+
+#[test]
+fn open_grant_both_request_base() -> Probe<()> {
+    open_only(OPEN_EXTRAS, 0)
+}
+
+#[test]
+fn open_grant_both_request_sync() -> Probe<()> {
+    open_only(OPEN_EXTRAS, SYNCHRONIZE)
+}
+
+#[test]
+fn open_grant_both_request_attributes() -> Probe<()> {
+    open_only(OPEN_EXTRAS, FILE_READ_ATTRIBUTES)
+}
+
+#[test]
+fn open_grant_both_request_both() -> Probe<()> {
+    open_only(OPEN_EXTRAS, OPEN_EXTRAS)
 }
 
 #[test]
 fn read_only_client_query_on_exact_dacl() -> Probe<()> {
     let user = process_user()?;
-    let name = FixtureName::fresh();
+    let name = FixtureName::fresh()?;
     let _server = name.create(&user, CLIENT, true)?;
     // Only the client's requested data access differs from the positive test.
     let client = name.open(FILE_READ_DATA | READ_CONTROL)?;
@@ -322,7 +433,7 @@ fn read_only_client_query_on_exact_dacl() -> Probe<()> {
 #[test]
 fn exact_rights_query_on_open_client() -> Probe<()> {
     let user = process_user()?;
-    let name = FixtureName::fresh();
+    let name = FixtureName::fresh()?;
     let _server = name.create(&user, CLIENT, true)?;
     let client = name.open(CLIENT)?;
     check_descriptor(&client, &user)
@@ -331,7 +442,7 @@ fn exact_rights_query_on_open_client() -> Probe<()> {
 #[test]
 fn no_read_control_means_no_descriptor() -> Probe<()> {
     let user = process_user()?;
-    let name = FixtureName::fresh();
+    let name = FixtureName::fresh()?;
     let _server = name.create(&user, CLIENT, true)?;
     let client = name.open(CLIENT & !READ_CONTROL)?;
     assert_eq!(
@@ -347,7 +458,7 @@ fn no_read_control_means_no_descriptor() -> Probe<()> {
 #[test]
 fn extra_grant_to_same_user_is_rejected_on_open_client() -> Probe<()> {
     let user = process_user()?;
-    let name = FixtureName::fresh();
+    let name = FixtureName::fresh()?;
     let _server = name.create(&user, CLIENT | FILE_READ_ATTRIBUTES, true)?;
     let client = name.open(CLIENT)?;
     // A query, allocation or validation failure is not a matcher rejection.
@@ -361,7 +472,7 @@ fn extra_grant_to_same_user_is_rejected_on_open_client() -> Probe<()> {
 #[test]
 fn second_creation_denied_under_unchanged_fixture_dacl() -> Probe<()> {
     let user = process_user()?;
-    let name = FixtureName::fresh();
+    let name = FixtureName::fresh()?;
     let _server = name.create(&user, CLIENT, true)?;
     let client = name.open(CLIENT)?;
     assert_eq!(

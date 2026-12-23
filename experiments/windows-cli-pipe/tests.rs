@@ -1,6 +1,7 @@
 use super::*;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, WRITE_DAC, WRITE_OWNER,
+    FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, SYNCHRONIZE, WRITE_DAC,
+    WRITE_OWNER,
 };
 
 // Independent binary fixture, synthetic SID S-1-5-21-42. Never used to create
@@ -137,6 +138,8 @@ fn no_generic_write_create_instance_or_descriptor_mutation_grant() {
     for rights in [
         CLIENT & !READ_CONTROL,
         CLIENT | FILE_READ_ATTRIBUTES,
+        CLIENT | SYNCHRONIZE,
+        CLIENT | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
         CLIENT | FILE_CREATE_PIPE_INSTANCE,
         CLIENT | FILE_GENERIC_WRITE,
         CLIENT | WRITE_DAC,
