@@ -11,6 +11,61 @@ See the current `docs/ui-contract.md` contract and its limitations.
 §§3 and 5 below was removed. A launch path is not proof of ownership. Retaining
 those files does not add a version rollback transaction.
 
+## Same-core version intent: read-only, not enforced by Launch
+
+`app/src/services/server/version_intent.rs` provides a blocking inspection
+service for Linux and Windows. **Launch, `runtime::apply`, `VersionBackend` and
+the version publisher do not use it yet.** It does not change the supported
+transitions, create backups, reserve a server, install anything or authorize a
+write. The tests use disposable directories, not real servers or catalogs.
+
+- At selection time `VersionSnapshot::from_core` samples committed Settings,
+  directory epoch and its owner together under Settings → configuration locks.
+  The fields are private. `VersionBaseline::capture` takes that snapshot, not a
+  separately supplied epoch. It rejects an old epoch or different epoch owner.
+  Resampling after a root switch starts a **new** selection; callers must never
+  use it to rebind a pending dialog. The baseline retains the epoch owner,
+  parent/leaf directory handles,
+  an open metadata file, parsed source (including ID, core, version, loader and
+  proxy flag) and a digest of the complete bounded JSON bytes. Duplicate keys
+  are rejected. Rechecks compare physical identities and raw content, including
+  unknown fields. A busy configuration lock or unavailable identity is a refusal.
+  Pass `check_current` the same process manager and committed settings for the
+  selected root. Only the root is used from that Settings argument; the original
+  epoch and pins remain authoritative. Other settings (e.g. Java overrides) are
+  not checked by this observation.
+- Linux opens metadata relative to the pinned directory via `/proc/self/fd`,
+  checks mounts and rejects symlinks and multiply linked metadata. Windows
+  reopens by path between directory checks, reuses the disk-file, NTFS/ReFS,
+  volume and FileId checks from Mods on the retained file handle, and rejects
+  reparse points at the checked root, server leaf and metadata file. Sharing
+  allows read, write and delete; a pin is not an exclusion lock. The Windows
+  hard-link swap test requires a real second file with equal bytes and a distinct
+  FileId, without symlink privileges. It does not test native reparse points or
+  imply Windows handle-relative publication or a hard-link count check.
+- `VersionIntent` binds one same-core target version and optional loader;
+  `confirm` can issue one read-only `ConfirmedVersion`. Cancel or a failed
+  confirmed recheck retires that consent. Cancellation ordered before confirmation
+  prevents issuance. Concurrent confirmation may win once, but a cancellation
+  observed by the final state check still invalidates the token. A successful
+  check provides no protection after it returns. The caller must cancel obsolete
+  proposals, including on A→B→A navigation. No compatibility, artifact
+  availability or downgrade decision follows from syntactic validation.
+
+An epoch change detects a configured root switch and return; a different
+metadata object is stale even with identical bytes. These observations cannot
+prove absence of intervening external edits that restored the same object and
+bytes, exclude external writers, or close a final check/rename race.
+
+**Next integration gate:** capture off the UI thread with the settings epoch,
+bind the visible source and target to the proposal, and invalidate it on
+selection, target or dialog changes. Under a stopped reservation compare its
+directory with the pinned source and recheck before preparation and immediately
+before publication. First provide guarded no-clobber runtime publication,
+ownership-checked cleanup and a separate cancellation/commit boundary with
+explicit uncertain outcomes on each enabled platform. Do not substitute
+`check_current()` followed by the existing path-only `save_meta` for this gate.
+
 ## Decision / решение
 
 **Not implemented in this stage.** The user requested changing the core *type*,

@@ -302,6 +302,22 @@ jobs:
           }
           & cargo test --locked --lib $filter -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows version intent and metadata FileId regressions (temporary fixtures only)
+        shell: pwsh
+        run: |
+          $filter = 'services::server::version_intent::tests::'
+          $hardlink = "${filter}windows_same_bytes_hardlink_swap_checks_object_not_link_count"
+          $run = @(& cargo test --locked --lib $filter -- --test-threads=1 --format pretty --color never)
+          $status = $LASTEXITCODE
+          $run
+          if ($status -ne 0) { exit $status }
+          if ($run -cnotcontains "test $hardlink ... ok") {
+            throw 'Missing passing native Windows hard-link replacement test'
+          }
+          $summary = '^test result: ok\. 14 passed; 0 failed; 0 ignored; 0 measured;'
+          if (@($run -cmatch $summary).Count -ne 1) {
+            throw 'Expected all 14 Windows version intent tests, none ignored'
+          }
       - name: Install pinned standalone packager
         if: github.event_name != 'pull_request'
         run: cargo install cargo-packager --version 0.11.8 --locked

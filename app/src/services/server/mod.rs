@@ -17,5 +17,7 @@ pub mod process;
 pub mod properties;
 pub mod runtime;
 pub mod velocity;
+#[cfg(any(target_os = "linux", windows))]
+pub mod version_intent;
 pub mod world_config;
 pub mod worlds;

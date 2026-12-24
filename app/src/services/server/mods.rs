@@ -198,7 +198,7 @@ fn exists(path: &Path) -> Result<bool, String> {
 #[cfg(unix)]
 type FileId = (u64, u64, i64, i64);
 #[cfg(windows)]
-mod windows_file_id {
+pub(super) mod windows_file_id {
     use std::{
         ffi::c_void,
         fs,
@@ -209,7 +209,7 @@ mod windows_file_id {
     // FILE_ID_INFO / FILE_ID_128 are fixed-layout Windows SDK records.
     #[repr(C)]
     #[derive(Debug, PartialEq, Eq, Clone)]
-    pub(super) struct FileId {
+    pub(in crate::services::server) struct FileId {
         volume: u64,
         id: [u8; 16],
     }
@@ -242,8 +242,6 @@ mod windows_file_id {
         const FILE_READ_ATTRIBUTES: u32 = 0x80;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_TYPE_DISK: u32 = 1;
-        const FILE_ID_INFO_CLASS: i32 = 18;
         let Ok(file) = fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
@@ -252,6 +250,16 @@ mod windows_file_id {
             // Display only: a failed open never provides a mutation identity.
             return Ok((fallback, None));
         };
+        inspect(&file)
+    }
+
+    // Query the caller's open file, so an identity can be tied to the same
+    // handle used for data reads and kept alive across subsequent checks.
+    pub(in crate::services::server) fn inspect(
+        file: &fs::File,
+    ) -> Result<(fs::Metadata, Option<FileId>), String> {
+        const FILE_TYPE_DISK: u32 = 1;
+        const FILE_ID_INFO_CLASS: i32 = 18;
         let handle = file.as_raw_handle();
         // SAFETY: handle is borrowed from the live owned File for both calls.
         if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {

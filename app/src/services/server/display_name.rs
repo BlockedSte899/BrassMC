@@ -32,7 +32,7 @@ pub fn validate(value: &str) -> Result<String, String> {
 // Value is used only for validation/known fields, never for publication.
 // Reject ambiguous duplicate keys at every depth rather than dropping unknown
 // extensions during parsing. The transaction below patches the original bytes.
-struct UniqueJson(serde_json::Value);
+pub(super) struct UniqueJson(serde_json::Value);
 impl<'de> serde::Deserialize<'de> for UniqueJson {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
