@@ -1,9 +1,12 @@
-//! Counterexample test, not an alternate client or an accepted policy.
-//! One disposable name, one process token, no impersonation or data IO.
+//! Owner diagnostics, not an alternate client or an accepted policy.
+//! One disposable name per cell, one process token, no impersonation or data IO.
 use super::*;
 use windows_sys::Win32::{
     Security::{Authorization::SetSecurityInfo, IsValidAcl, PROTECTED_DACL_SECURITY_INFORMATION},
-    Storage::FileSystem::{FILE_CREATE_PIPE_INSTANCE, WRITE_DAC},
+    Storage::FileSystem::{
+        FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES,
+        FILE_WRITE_EA, WRITE_DAC,
+    },
     System::{
         Pipes::{
             GetNamedPipeClientProcessId, GetNamedPipeHandleStateW, GetNamedPipeServerProcessId,
@@ -12,11 +15,35 @@ use windows_sys::Win32::{
     },
 };
 
-// Neither ACE grants WRITE_DAC. Only this one client asks for it. The
-// temporary ACE adds precisely the one bit forbidden by the candidate.
+// No ACE grants WRITE_DAC. Only the fixture's owner client asks for it.
 const OWNER_REQUEST: u32 = CLIENT | WRITE_DAC;
-const TEMPORARY: u32 = GRANT | FILE_CREATE_PIPE_INSTANCE;
-const _: () = assert!(OWNER_REQUEST == 0x0006_0003 && TEMPORARY == 0x0012_0087);
+const I: u32 = GRANT | FILE_CREATE_PIPE_INSTANCE;
+// Set differences in the pinned constants, NOT a claim about the access
+// requested internally by CreateNamedPipeW. SYNCHRONIZE is already in I.
+const WA: u32 = FILE_WRITE_ATTRIBUTES;
+const RE: u32 = FILE_READ_EA;
+const WE: u32 = FILE_WRITE_EA;
+const CELLS: [(&str, u32); 6] = [
+    ("I", I),
+    ("I+WA", I | WA),
+    ("I+RE", I | RE),
+    ("I+WE", I | WE),
+    ("I+WA+RE", I | WA | RE),
+    ("I+RE+WE", I | RE | WE),
+];
+const _: () = {
+    assert!(OWNER_REQUEST == 0x0006_0003 && I == 0x0012_0087);
+    assert!(FILE_GENERIC_READ & !I == RE);
+    assert!(FILE_GENERIC_WRITE & !I == (WA | WE));
+    let mut i = 0;
+    while i < CELLS.len() {
+        let mask = CELLS[i].1;
+        assert!(mask & I == I && mask & !(I | WA | RE | WE) == 0);
+        // Do not synthesize the entire expanded write set under another name.
+        assert!(mask & FILE_GENERIC_WRITE != FILE_GENERIC_WRITE);
+        i += 1;
+    }
+};
 
 fn step<T>(phase: &'static str, result: Probe<T>) -> Probe<T> {
     match &result {
@@ -123,10 +150,10 @@ impl Fixture {
         }
     }
 
-    fn require_changed(&self, client: &Client) -> Probe<()> {
-        // Only the exact forbidden bit, after every other field matched.
+    fn require_changed(&self, client: &Client, temporary: u32) -> Probe<()> {
+        // Require the exact cell mask, after every other field matched.
         match check_descriptor(client, &self.user) {
-            Err(Failure::Descriptor(Mismatch::Mask(TEMPORARY))) => Ok(()),
+            Err(Failure::Descriptor(Mismatch::Mask(mask))) if mask == temporary => Ok(()),
             Ok(()) => Err(Failure::Invalid("temporary ACE not observed")),
             Err(other) => Err(other),
         }
@@ -138,11 +165,13 @@ impl Fixture {
 struct LocalAcl(Descriptor);
 
 impl LocalAcl {
-    fn checked(user: &User, temporary: bool) -> Probe<Self> {
-        let (mask, expected) = if temporary {
-            (TEMPORARY, Err(Mismatch::Mask(TEMPORARY)))
+    fn checked(user: &User, mask: u32) -> Probe<Self> {
+        let expected = if mask == GRANT {
+            Ok(())
+        } else if CELLS.iter().any(|&(_, allowed)| mask == allowed) {
+            Err(Mismatch::Mask(mask))
         } else {
-            (GRANT, Ok(()))
+            return Err(Failure::Invalid("unlisted owner ACL"));
         };
         let descriptor = Descriptor::new(user, mask, false);
         let len = HEADER + ACL_HEADER + ALLOW_HEADER + 2 * user.0.len();
@@ -176,9 +205,9 @@ struct Change<'a> {
 }
 
 impl<'a> Change<'a> {
-    fn prepare(fixture: &'a Fixture) -> Probe<Self> {
-        let original = LocalAcl::checked(&fixture.user, false)?;
-        let temporary = LocalAcl::checked(&fixture.user, true)?;
+    fn prepare(fixture: &'a Fixture, mask: u32) -> Probe<Self> {
+        let original = LocalAcl::checked(&fixture.user, GRANT)?;
+        let temporary = LocalAcl::checked(&fixture.user, mask)?;
         Ok(Self {
             fixture,
             original,
@@ -231,8 +260,12 @@ impl Drop for Change<'_> {
     }
 }
 
-#[test]
-fn same_user_second_instance_survives_dacl_restore() -> Probe<()> {
+enum Observation {
+    Denied,
+    Counterexample,
+}
+
+fn observe(mask: u32) -> Probe<Observation> {
     let fixture = Fixture::fresh()?;
     step("baseline_denied_5", fixture.baseline_denial())?;
     step(
@@ -244,21 +277,44 @@ fn same_user_second_instance_survives_dacl_restore() -> Probe<()> {
     // Declared before the guard so unwind also restores before closing them.
     let mut second = None;
     let mut observer = None;
-    let mut change = step("prepare", Change::prepare(&fixture))?;
-    let experiment = (|| -> Probe<()> {
-        step("set_plus_4", change.apply())?;
+    let mut change = step("prepare", Change::prepare(&fixture, mask))?;
+    let experiment = (|| -> Probe<Observation> {
+        step("set_temporary", change.apply())?;
         step(
-            "owner_reject_plus_4",
-            fixture.require_changed(&fixture.client),
+            "owner_reject_temporary",
+            fixture.require_changed(&fixture.client, mask),
         )?;
-        let server = second.insert(step(
-            "second_instance",
-            fixture.name.create(&fixture.user, GRANT, false),
-        )?);
+        // Same duplex mode, slot count and original creation descriptor in
+        // both attempts. Only a direct denial at this call is an observation.
+        let result = fixture.name.create(&fixture.user, GRANT, false);
+        if let Err(Failure::Win32 {
+            stage: "CreateNamedPipeW",
+            code: ERROR_ACCESS_DENIED,
+        }) = &result
+        {
+            step(
+                "second_denied_5_one_instance",
+                instances(&fixture.anchor, 1),
+            )?;
+            step(
+                "owner_changed_after_denial",
+                fixture.require_changed(&fixture.client, mask),
+            )?;
+            return Ok(Observation::Denied);
+        }
+        let server = second.insert(step("second_instance", result)?);
         step("two_instances", instances(&fixture.anchor, 2))?;
         let client = observer.insert(step("ordinary_open", fixture.name.open(CLIENT))?);
         step("second_pair", check_pair(server, client))?;
-        step("ordinary_reject_plus_4", fixture.require_changed(client))
+        step(
+            "ordinary_reject_temporary",
+            fixture.require_changed(client, mask),
+        )?;
+        step(
+            "owner_changed_after_creation",
+            fixture.require_changed(&fixture.client, mask),
+        )?;
+        Ok(Observation::Counterexample)
     })();
 
     // Do not propagate any experimental error until cleanup has run. Always
@@ -270,7 +326,15 @@ fn same_user_second_instance_survives_dacl_restore() -> Probe<()> {
     );
     restore?;
     readback?;
-    experiment?;
+    let observation = experiment?;
+    step(
+        "first_still_connected",
+        check_pair(&fixture.anchor, &fixture.client),
+    )?;
+    if let Observation::Denied = observation {
+        step("still_one_instance", instances(&fixture.anchor, 1))?;
+        return Ok(Observation::Denied);
+    }
     let (Some(server), Some(client)) = (&second, &observer) else {
         return Err(Failure::Invalid("missing second pair"));
     };
@@ -278,12 +342,39 @@ fn same_user_second_instance_survives_dacl_restore() -> Probe<()> {
         "ordinary_restored_exact",
         check_descriptor(client, &fixture.user),
     )?;
-    step(
-        "first_still_connected",
-        check_pair(&fixture.anchor, &fixture.client),
-    )?;
     step("second_still_connected", check_pair(server, client))?;
     step("still_two_instances", instances(&fixture.anchor, 2))?;
-    println!("OWNER_PROBE outcome=COUNTEREXAMPLE restored=exact live_instances=2");
-    Ok(())
+    Ok(Observation::Counterexample)
+}
+
+#[test]
+fn owner_duplex_creation_matrix() {
+    let mut failures = 0;
+    for (cell, mask) in CELLS {
+        println!("OWNER_PROBE begin={cell} mask={mask:#010x}");
+        // observe() owns and drops the entire fixture before the next cell.
+        let outcome = match observe(mask) {
+            Ok(Observation::Denied) => {
+                "DENIED stage=CreateNamedPipeW code=5 restored=exact live_instances=1"
+            }
+            Ok(Observation::Counterexample) => {
+                // Report a changed reference result, but don't silently
+                // rewrite the ab1db5b observation on a different runner.
+                if mask == I {
+                    failures += 1;
+                }
+                "COUNTEREXAMPLE restored=exact live_instances=2"
+            }
+            Err(error) => {
+                println!("OWNER_PROBE cell={cell} error={error:?}");
+                failures += 1;
+                "ERROR"
+            }
+        };
+        println!("OWNER_MATRIX cell={cell} mask={mask:#010x} outcome={outcome}");
+    }
+    assert_eq!(
+        failures, 0,
+        "incomplete owner evidence or changed I reference"
+    );
 }

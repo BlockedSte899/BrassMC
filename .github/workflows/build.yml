@@ -150,7 +150,7 @@ jobs:
         run: |
           & cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify seven portable and nineteen native tests (including owner counterexample)
+      - name: Verify seven portable and nineteen native tests (including owner matrix)
         timeout-minutes: 3
         run: |
           $expected = @(
@@ -179,7 +179,7 @@ jobs:
             'native::no_read_control_in_either_mask_requires_query_denial'
             'native::extra_grant_to_same_user_is_rejected_on_open_client'
             'native::second_creation_denied_under_unchanged_fixture_dacl'
-            'native::owner::same_user_second_instance_survives_dacl_restore'
+            'native::owner::owner_duplex_creation_matrix'
           )
           $listed = @(& cargo test --offline --locked --lib -- --list --format terse --color never)
           $status = $LASTEXITCODE
@@ -226,10 +226,25 @@ jobs:
           foreach ($row in $rows) {
             if ($reported -cnotcontains $row) { throw "Missing pipe matrix result: $row" }
           }
-          # This test must reproduce a limitation, NOT certify safe authority.
-          $owner = @($run -cmatch '^OWNER_PROBE outcome=')
-          if ($owner.Count -ne 1 -or $owner[0] -cne 'OWNER_PROBE outcome=COUNTEREXAMPLE restored=exact live_instances=2') {
-            throw 'Missing verified owner counterexample and restoration'
+          # The first row reproduces ab1db5b. The others are observations,
+          # not an authority gate. Require one complete result per exact mask.
+          $ownerCells = @(
+            'cell=I mask=0x00120087'
+            'cell=I+WA mask=0x00120187'
+            'cell=I+RE mask=0x0012008f'
+            'cell=I+WE mask=0x00120097'
+            'cell=I+WA+RE mask=0x0012018f'
+            'cell=I+RE+WE mask=0x0012009f'
+          )
+          $owner = @($run -cmatch '^OWNER_MATRIX ')
+          if ($owner.Count -ne $ownerCells.Count) { throw 'Unexpected owner matrix row count' }
+          $denied = 'DENIED stage=CreateNamedPipeW code=5 restored=exact live_instances=1'
+          $created = 'COUNTEREXAMPLE restored=exact live_instances=2'
+          foreach ($cell in $ownerCells) {
+            if ($owner -ccontains "OWNER_MATRIX $cell outcome=$denied") { continue }
+            if ($cell -ceq $ownerCells[0] -or $owner -cnotcontains "OWNER_MATRIX $cell outcome=$created") {
+              throw "Missing or unexpected owner observation: $cell"
+            }
           }
           $summary = '^test result: ok\. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
           if (@($run -cmatch $summary).Count -ne 1) { throw 'Unexpected pipe test summary' }

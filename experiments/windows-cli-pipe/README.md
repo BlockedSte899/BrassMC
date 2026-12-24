@@ -7,7 +7,7 @@ There is no production endpoint or transport here. Windows `list`, `status`,
 The probe cannot load settings, dispatch commands, access the manager, launch
 Java or send a hello. No TCP, file, environment or alternate-name fallback.
 
-## `df14363`: baseline and next experiment
+## `df14363`: baseline
 
 The user verified successful checks, including the Windows pipe experiment,
 Linux, Windows and Nix jobs; publish was skipped. The job required **25
@@ -17,16 +17,68 @@ matched, the negative controls held and the second creation was denied
 **under an unchanged DACL**. There was no attempt to change that DACL.
 This does not establish exclusive authority or authenticate either peer.
 
-### Owner counterexample — new, NOT RUN
+## `ab1db5b`: owner mutation observed, second creation denied
 
-`native::owner::same_user_second_instance_survives_dacl_restore` asks
-whether two live instances can coexist with apparently correct owner/DACL
-snapshots. **A pass reproduces a limitation of the candidate**, not a
-security guarantee. A failure means the complete sequence was not
-demonstrated. In particular a denied open, unsupported operation, failed
-readback or failed cleanup is not evidence that the design is safe.
+User-provided Windows log, not fetched or reproduced here: **25 passed,
+1 failed**. `same_user_second_instance_survives_dacl_restore` failed its
+requirement to create a second instance. The stages distinguish three facts:
 
-The test uses one fresh random local first-instance pipe, two slots, one
+1. `first_instance`, `owner_open`, `first_pair`, `one_instance`,
+   `original_exact`, `baseline_denied_5`, `before_exact` and `prepare`
+   passed. The owner client could open requesting `WRITE_DAC` despite
+   its absence from the candidate ACE. The unchanged control denied a
+   second creation with code 5.
+2. `set_plus_4` and `owner_reject_plus_4` passed. The retained client
+   **observed the changed DACL**, rejected solely for mask `0x00120087`.
+   `second_instance` then failed at **`CreateNamedPipeW`, code 5**.
+   No second client, two-instance count or cross-instance readback was tested.
+3. `restore` and `owner_restored_exact` passed. The original descriptor
+   matched again on that client. Two matching snapshots therefore did not
+   exclude an intervening change, even though no second instance was obtained.
+
+This does not identify the cause of either access decision, establish
+exclusivity, or show that a different process could repeat the sequence.
+
+### Why vary the temporary ACE, not the server open mode?
+
+The second call uses `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED`
+(`dwOpenMode = 0x40000003`), **not** a `CreateFileW` desired-access
+argument. The first-instance flag is absent in both second-creation
+attempts. `0x4` was added to the installed ACE, not to `dwOpenMode`.
+The pinned declarations and Tokio server builder do not expose the
+internal desired or granted access of that call. In particular neither
+the direction bits nor the numeric overlap of a flag with an access bit
+is an access trace.
+
+For comparison only, let **I** be the observed temporary mask
+`0x00120087`. It already includes `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES`.
+The pinned constants give `FILE_GENERIC_READ & !I = FILE_READ_EA` (RE,
+`0x8`) and `FILE_GENERIC_WRITE & !I = FILE_WRITE_ATTRIBUTES` (WA, `0x100`)
+`| FILE_WRITE_EA` (WE, `0x10`). These differences suggest controlled
+comparisons, **not** a claim that Windows requests either generic set.
+
+### `native::owner::owner_duplex_creation_matrix` — NOT RUN
+
+This replaces the failed success-only hypothesis, not the 25 baseline tests.
+The reference requires the reported denial. Five exploratory rows compare
+one factor at a time or in pairs; they do not select an operating policy.
+
+| Cell | Temporary ACE | Required evidence |
+|---|---|---|
+| I | `0x00120087` | `DENIED` (runner reference, not a universal rule) |
+| I+WA | `0x00120187` | `DENIED` or `COUNTEREXAMPLE` |
+| I+RE | `0x0012008f` | `DENIED` or `COUNTEREXAMPLE` |
+| I+WE | `0x00120097` | `DENIED` or `COUNTEREXAMPLE` |
+| I+WA+RE | `0x0012018f` | `DENIED` or `COUNTEREXAMPLE` |
+| I+RE+WE | `0x0012009f` | `DENIED` or `COUNTEREXAMPLE` |
+
+The RE rows contain the expanded file-read set. **WA and WE together
+are excluded**: with I they would grant all of `FILE_GENERIC_WRITE`
+even if assembled one bit at a time. Compile-time checks bound every
+mask. All-denied would leave combinations outside this ceiling unresolved;
+it is not permission to widen the grant or declare the design safe.
+
+Each cell uses a fresh random local first-instance pipe, two slots, one
 process token and no other user, PID lookup of a token, impersonation,
 privilege changes, waits for connections, reads or writes of pipe data.
 It has no input for a name or handle. The ordinary open and creation
@@ -36,9 +88,10 @@ allowlists and the exact matcher are unchanged.
 |---|---|
 | Establish the fixture | Create with the candidate ACE `0x00120083`. A separate client requests B plus `WRITE_DAC` (`0x00060003`); the ACE does **not** grant `WRITE_DAC`. Check both endpoint process IDs against self, one instance on the retained server, and exact owner/DACL on this client. |
 | Unchanged control | A matching second `CreateNamedPipeW` **without** the first-instance flag must return error 5, with the candidate still exact. |
-| Temporary change | On the retained owner client only, set a protected, non-null, one-user ACL with just `FILE_CREATE_PIPE_INSTANCE` (`0x4`) added. The strict matcher must reject the readback **only** for mask `0x00120087`. |
-| Second instance | The same second creation call must now succeed, with the **original** creation descriptor, while the anchor remains open. Require two instances, connect a normal B client, check the self-pair and require the same mask-only rejection on that handle. |
-| Restore and recheck | Reapply the original protected ACL via the first client. Both retained clients must now report the exact candidate; recheck both self-pairs and two live instances through the anchor. |
+| Temporary change | On the retained owner client only, set the cell's protected, non-null, one-user ACL. The unchanged strict matcher must reject the readback **only** for that exact mask. |
+| Same second call | Keep the anchor open, use the original creation descriptor. `DENIED` requires code 5 directly from `CreateNamedPipeW`, one instance and the same changed owner-client snapshot. No other API's denial qualifies. |
+| If created | `COUNTEREXAMPLE` requires two instances, a normal B client on the second, a self-pair check and the exact temporary mask-only rejection on both clients. |
+| Restore and recheck | Reapply the original protected ACL via the first client. Require exact candidate readback and self-pair checks on all retained pairs, and the corresponding one or two live instances through the anchor. |
 
 Only this test's temporary ACL contains bit `0x4`. No generic write,
 `WRITE_OWNER`, alternate trustee, null DACL, server `WRITE_DAC` option,
@@ -58,20 +111,22 @@ once before handles drop. No retry loop or pending IO; owned handles close
 on scope exit. The CI timeout bounds the job, not individual native calls.
 A forced termination, panic or restore failure is **not** verified cleanup.
 
-`OWNER_PROBE` reports static phase names and outcomes, and on errors the
-same bounded diagnostics as the descriptor tests. The final marker is
-emitted only after all checks. If second creation fails after the temporary
-mask was observed, report those two findings separately; do not widen
-the mask or conclude that owner mutation was impossible.
+`OWNER_PROBE` reports static phases and bounded error details. Each
+`OWNER_MATRIX` line summarizes observations made while handles were live;
+the fixture drops before the next cell. Any other result, including
+unsupported calls or failed restoration, is `ERROR`, never `DENIED`.
+Ordinary errors are accumulated until all six rows have been printed.
+A changed reference also fails. A green diagnostic run can have **zero**
+counterexamples; check the individual outcomes, not just the job status.
 
 Source basis: the cached `windows-sys 0.61.2` declarations in
 `Win32/{Security,Security/Authorization,Storage/FileSystem,System/Pipes,System/Threading}`
 and the cached Tokio 1.53.1 `ServerOptions::write_dac` example. The latter
 uses a **server** with an explicit access option and shows the handle-based
 `SetSecurityInfo` call, not this client's rights. Its null ACL is **not**
-used here. Neither source establishes client-side setter support, the
-scope of a change, or sufficiency of bit `0x4` for a second duplex instance.
-Those are hypotheses for native CI. External docs were not rechecked.
+used here. Neither source establishes cross-instance visibility or the
+rights sufficient for a second duplex instance. External docs were not
+rechecked.
 
 ## `3093777`: reported results and the next candidate
 
@@ -331,8 +386,8 @@ Java, server process or service endpoint is involved.
 CI checks the exact 26 test names and count (all 25 baseline cases plus
 the owner experiment), then requires a passing result for each name, all
 nine open and five query rows matched by grant, request and exact outcome,
-one `OWNER_PROBE outcome=COUNTEREXAMPLE restored=exact live_instances=2`
-marker and one summary with zero ignored or filtered tests.
+six distinct owner rows matched by label, mask and verified outcome, and
+one summary with zero ignored or filtered tests.
 A failing matrix test exposes its captured output;
 `--show-output` also displays the matrix when it passes but another test
 fails. CI prints the run output and propagates a nonzero Cargo status before
