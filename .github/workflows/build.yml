@@ -318,6 +318,37 @@ jobs:
           if (@($run -cmatch $summary).Count -ne 1) {
             throw 'Expected all 14 Windows version intent tests, none ignored'
           }
+      - name: Windows MoveFileExW controls and counterexamples (test-only, temporary fixtures)
+        shell: pwsh
+        run: |
+          $filter = 'services::server::manager::version_stage::tests::'
+          $expected = @(
+            'windows_source_substitution_moves_the_wrong_object_before_detection'
+            'windows_deny_delete_on_source_conflicts_with_path_move_until_release'
+            'late_destination_after_precheck_preserves_both_directory_handles_and_bytes'
+            'init_failure_retires_empty_wrapper_but_not_foreign_occupants'
+            'empty_scratch_is_removed_but_unexpected_children_survive_drop'
+            'replacing_empty_work_or_wrapper_cannot_redirect_publish_or_cleanup'
+            'positive_control_moves_the_pinned_directory_before_save_callback'
+            'runtime_collision_preserves_even_empty_directory_and_candidate'
+            'cancellation_on_either_side_of_move_never_calls_save_or_deletes_payload'
+            'swapped_runtime_with_identical_bytes_is_not_adopted_or_removed'
+            'metadata_failure_does_not_roll_back_by_runtime_path'
+            'probe_retains_runtime_on_real_metadata_write_failure'
+          )
+          $run = @(& cargo test --locked --lib $filter -- --test-threads=1 --format pretty --color never)
+          $status = $LASTEXITCODE
+          $run
+          if ($status -ne 0) { exit $status }
+          foreach ($test in $expected) {
+            if ($run -cnotcontains "test ${filter}${test} ... ok") {
+              throw "Missing passing native staging test: $test"
+            }
+          }
+          $summary = '^test result: ok\. 12 passed; 0 failed; 0 ignored; 0 measured;'
+          if (@($run -cmatch $summary).Count -ne 1) {
+            throw 'Expected all 12 Windows probe tests, none ignored'
+          }
       - name: Install pinned standalone packager
         if: github.event_name != 'pull_request'
         run: cargo install cargo-packager --version 0.11.8 --locked

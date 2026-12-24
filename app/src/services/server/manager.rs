@@ -477,6 +477,10 @@ pub async fn install_forge(
     ))
 }
 
+// Synthetic handoff experiments only. Not a native version backend.
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod version_stage;
+
 /// Swaps a server to a different Minecraft version (and loader build when the
 /// core needs one) in place. The world, configs and plugins/mods are left
 /// untouched. Metadata selects a new runtime; previous artifacts are retained.

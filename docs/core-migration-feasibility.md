@@ -11,6 +11,61 @@ See the current `docs/ui-contract.md` contract and its limitations.
 §§3 and 5 below was removed. A launch path is not proof of ownership. Retaining
 those files does not add a version rollback transaction.
 
+## Same-core directory handoff: experiment only, not a production fix
+
+`manager/version_stage.rs` is compiled only for Linux/Windows unit tests.
+The native version switch retains its existing behavior on both platforms.
+There are no new version-history limits or automatic GC. The existing
+path-based rename, recursive staging cleanup and path-based deletion of a
+new runtime on metadata failure remain **risks**, not approved safety mechanisms.
+
+The Windows probe uses the documented same-drive directory form of
+[MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)
+with zero flags (no replacement request or cross-volume copy). The test-only
+ABI declaration follows the locally cached `windows` 0.62.2 binding. The API
+takes pathnames, **not** the checked source FileId. The probe holds volume/FileId
+pins and opens the two immediate parent directories without delete sharing,
+rejecting reparse points on the checked directories. This does not establish
+protection of every ancestor, mount, tree member or configuration epoch.
+
+The Windows CI filter `services::server::manager::version_stage::tests::`
+requires twelve named tests. These are hypotheses to check, not results:
+
+- Move to a free name and check identity, bytes and callback order. Inject
+  empty and occupied destinations after the last absence check and verify
+  both original directory identities and contents. Test a subsequent move
+  to a free name so blanket failure is not mistaken for no-replace.
+- Swap in a byte-identical source after the last identity check. The negative
+  control explicitly expects the **wrong object to move** and the postcheck
+  to refuse the metadata callback too late to prevent that namespace change.
+  A passing counterexample is evidence **against** production integration.
+- Hold a non-delete-sharing source handle through the path call, then release
+  it and retry in the disposable fixture. A lock that also prevents our own
+  move is not a solution; releasing it before the call reopens the race.
+
+The Linux probe checks mount IDs and calls `provision::publish_directory`
+with absolute `/proc/self/fd/<wrapper>/<id>` and
+`/proc/self/fd/<server>/.runtime-…` paths. `renameat2` uses `AT_FDCWD` twice
+and `RENAME_NOREPLACE`, not the pinned handles as dirfd arguments. It does
+not condition the move on an expected source inode.
+
+Documentation alone proves neither a test result, full atomicity nor
+hardening. A separate candidate for review is a rename on the verified
+source handle using [FILE_RENAME_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
+with `ReplaceIfExists = FALSE`. Verify the Win32 entry point's actual
+root-relative behavior, required access, sharing, supported volumes and
+reparse handling before any implementation. Never substitute delete-first.
+
+**Resource gate:** the fixture alone owns its entire temporary tree. Its
+inner probe tries only checked empty-directory removal; even this is not a
+conditional unlink. Retaining every failed payload indefinitely is not a
+production policy. Before replacing the current staging lifetime, separate
+private download spools from installer output, track original file handles
+and generation receipts across failures, and establish ownership-safe
+retirement of unreferenced artifacts including after interrupted publication.
+Unknown occupants or ambiguous metadata require explicit recovery, not
+deletion by prefix, inferred ownership or silent eviction. This is unresolved.
+
 ## Same-core version intent: read-only, not enforced by Launch
 
 `app/src/services/server/version_intent.rs` provides a blocking inspection
@@ -65,6 +120,41 @@ before publication. First provide guarded no-clobber runtime publication,
 ownership-checked cleanup and a separate cancellation/commit boundary with
 explicit uncertain outcomes on each enabled platform. Do not substitute
 `check_current()` followed by the existing path-only `save_meta` for this gate.
+
+### Remaining transaction decisions and order (not enabled)
+
+1. Carry the original `VersionSnapshot` and immutable source/target through
+   Launch. Invalidate on close, navigation or any target edit, including ABA.
+   Pass the non-cloneable `ConfirmedVersion` through `runtime::apply` and the
+   backend rather than rereading the target from controls. Compare the stopped
+   lease's exact directory, epoch owner/value and raw source *before* network
+   or installer work. Keep that lease in the worker until the final outcome.
+2. Proposed policy: a persisted full pre-change backup requirement, default
+   **on** for missing settings. Bind the effective policy to the confirmation;
+   a policy change needs fresh consent, not a silent opt-out. Back up under
+   the same lease before staging; require a verified, durable receipt and
+   recheck source afterwards. Refuse on failure/unavailability when required.
+   Linux `backups::Target` currently rejects proxy metadata; the service is
+   Linux-only. Windows and Velocity need verified full backup/restore coverage.
+   Neither scheduled world ZIPs nor retained runtimes substitute for this.
+   No inactive setting or new backup promise is exposed now.
+3. Validate the complete installed tree, retain the original metadata bytes,
+   record generation/manifest identities and sync the payload and receipt.
+   Recheck source, generation, admission and cancellation immediately before
+   a single transition to committing. Prepare a narrow metadata patch that
+   does not discard unknown nested fields. Late cancellation cannot mean
+   "unchanged". Reconcile ambiguous replace/sync failures before allowing Start;
+   rollback must verify the current receipt and both generations, never restore
+   worlds automatically or delete a directory merely because its name matches.
+4. Before enabling this contract, verify Windows directory no-replace and
+   metadata replacement semantics on the supported filesystems. Ancestor
+   no-delete-sharing pins (see `icon_import`) address a different problem
+   than replacing a particular `server.json`. FileId plus a prior byte check
+   does not bind the destination at rename; excluding delete sharing on the
+   destination can also block the application's own replacement. Require a
+   reviewed platform protocol and native fault tests, or explicit agreement
+   on residual external-writer races for **this** operation. Do not inherit
+   the Linux Paper↔Purpur exception or substitute delete-then-rename.
 
 ## Decision / решение
 
@@ -151,7 +241,8 @@ and not evidence that a real installer/server was run.
   change_version_resolved_with_cancel}` stages inside `.core-staging-*`,
   installs away from live runtime, renames to `.runtime-<uuid>` and then
   `save_meta` replaces `server.json` via a synced temporary file.
-- `save_meta` preserves unknown JSON extension fields. That is useful; a
+- `save_meta` merges unknown top-level JSON extension fields, but can lose
+  nested extensions inside reserialized typed fields. A
   cross-core change must also deliberately update core, mode, MC/loader/build,
   Java requirement/runtime descriptor and source provenance coherently, while
   preserving ID/name/created_at/RAM/schedules/user flags and unknown fields.
