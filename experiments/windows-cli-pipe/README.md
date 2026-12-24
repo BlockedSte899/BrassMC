@@ -57,7 +57,15 @@ The pinned constants give `FILE_GENERIC_READ & !I = FILE_READ_EA` (RE,
 `| FILE_WRITE_EA` (WE, `0x10`). These differences suggest controlled
 comparisons, **not** a claim that Windows requests either generic set.
 
-### `native::owner::owner_duplex_creation_matrix` — NOT RUN
+### `native::owner::owner_duplex_creation_matrix` — user-reported `ed07e10`
+
+The supplied six rows below **all** reported `DENIED` at `CreateNamedPipeW`,
+code 5, `restored=exact live_instances=1`. The owner open, temporary change,
+changed-mask rejection, restore and exact readback checks passed in every
+fixture. These outcomes come from the supplied rows, not an inference from
+the green job; they were not independently fetched or rerun. This is not
+an immutable DACL, a general denial guarantee or evidence of peer identity.
+See the [production decision and remaining gates](../../docs/windows-cli-security.md).
 
 This replaces the failed success-only hypothesis, not the 25 baseline tests.
 The reference requires the reported denial. Five exploratory rows compare
@@ -348,7 +356,7 @@ These sources do **not** establish either the effective server rights for
 client deliberately omits that requested right and still requires the
 specific query denial. There is no wider-rights retry.
 
-### Production BLOCKER: mutable DACL and same-user processes
+### Production limits: mutable DACL and peer authentication
 
 An owner can have implicit `READ_CONTROL` and `WRITE_DAC` when opening
 another handle. This is distinct from the access requested on the existing
@@ -361,12 +369,14 @@ same-user process can also present the expected owner and ACL itself.
 exclusive authority is demonstrated**, even if all tests pass.
 
 The extra-grant case creates a different descriptor from the outset; it is
-**not** the owner mutation experiment above. Even a reproduced counterexample
-does not define a fix. Decide whether mutually untrusted processes running
-as the same user are in scope, and specify logon/session and elevation
-boundaries. A design requiring exclusion of such peers cannot rely on
-these snapshots alone. Independent review must cover both directions of
-peer authentication and continuous authority through rearming and shutdown.
+**not** the owner mutation experiment above. Under the [accepted trust
+boundary](../../docs/windows-cli-security.md#accepted-trust-boundary--not-transport-approval),
+local processes of the same Windows account are trusted; malicious code
+running as that account is out of scope. Other accounts and remote clients
+are excluded. This is not executable authentication or approval of a
+session/logon or elevation policy. Independent review must still cover both
+directions of peer authentication and continuous authority through rearming
+and shutdown. Missing evidence must fail closed.
 
 ## Native Windows CI — configured, NOT RUN here
 

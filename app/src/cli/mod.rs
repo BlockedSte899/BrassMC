@@ -17,6 +17,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_FRAME: usize = 256 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_REQUEST: usize = 4096;
+#[cfg(windows)]
+const HELP: &str = "\
+BrassMC local CLI (Windows)
+Usage: brassmc --help | --version
+Run without arguments to start the desktop application.
+list, status, start and stop are unavailable on Windows (not_supported).
+CLI restart is disabled. No command starts a manager.";
+#[cfg(not(windows))]
 const HELP: &str = "\
 BrassMC local CLI (Linux)
 Usage: brassmc [--json] list
@@ -249,19 +257,16 @@ pub fn entry() -> Option<i32> {
     let parsed = args
         .map_err(|_| Failure::new("usage", "Arguments must be Unicode"))
         .and_then(|args| parse(&args));
-    let result = match parsed {
-        Ok((_, Parsed::Help)) => {
-            println!("{HELP}");
-            return Some(0);
-        }
-        Ok((_, Parsed::Version)) => {
-            println!("BrassMC {VERSION}");
-            return Some(0);
-        }
-        Ok((_, Parsed::Action(action))) => client(action),
-        Err(error) => Err(error),
+    let printed = match parsed {
+        Ok((_, Parsed::Help)) => Output::Stdout.line(format_args!("{HELP}")).map(|()| 0),
+        Ok((_, Parsed::Version)) => Output::Stdout
+            .line(format_args!("BrassMC {VERSION}"))
+            .map(|()| 0),
+        Ok((_, Parsed::Action(action))) => print_result(json, client(action)),
+        Err(error) => print_result(json, Err(error)),
     };
-    Some(print_result(json, result))
+    // A failed output is not a reason to retry, switch streams or start a GUI.
+    Some(printed.unwrap_or(1))
 }
 
 fn client(action: Command) -> Result<Vec<Row>, Failure> {
@@ -315,7 +320,48 @@ fn json_terminal(json: &str) -> String {
     }
     out
 }
-fn print_result(json: bool, result: Result<Vec<Row>, Failure>) -> i32 {
+
+enum Output {
+    Stdout,
+    Stderr,
+}
+
+impl Output {
+    #[cfg(not(windows))]
+    fn line(self, text: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        match self {
+            Self::Stdout => println!("{text}"),
+            Self::Stderr => eprintln!("{text}"),
+        }
+        Ok(())
+    }
+
+    // Only the selected, inherited stream. No console attachment, replacement
+    // of a redirect, or GUI startup on a missing/broken destination.
+    #[cfg(windows)]
+    fn line(self, text: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        use std::{io, os::windows::io::AsRawHandle};
+
+        fn write(
+            mut stream: impl io::Write + AsRawHandle,
+            text: std::fmt::Arguments<'_>,
+        ) -> io::Result<()> {
+            let handle = stream.as_raw_handle();
+            if handle.is_null() || handle as isize == -1 {
+                return Err(io::Error::other("Missing CLI output handle"));
+            }
+            writeln!(stream, "{text}")?;
+            stream.flush()
+        }
+
+        match self {
+            Self::Stdout => write(io::stdout(), text),
+            Self::Stderr => write(io::stderr(), text),
+        }
+    }
+}
+
+fn print_result(json: bool, result: Result<Vec<Row>, Failure>) -> std::io::Result<i32> {
     let exit = match &result {
         Ok(_) => 0,
         Err(e) if e.code == "usage" => 2,
@@ -330,16 +376,18 @@ fn print_result(json: bool, result: Result<Vec<Row>, Failure>) -> i32 {
         match serde_json::to_string(&serde_json::json!({
             "protocol": PROTOCOL, "version": VERSION, "result": outcome
         })) {
-            Ok(text) => println!("{}", json_terminal(&text)),
-            Err(_) => return 1,
+            Ok(text) => Output::Stdout.line(format_args!("{}", json_terminal(&text)))?,
+            Err(_) => return Ok(1),
         }
     } else {
         match result {
-            Ok(rows) if rows.is_empty() => println!("No servers."),
+            Ok(rows) if rows.is_empty() => Output::Stdout.line(format_args!("No servers."))?,
             Ok(rows) => {
-                println!("ID\tSTATE\tPID\tUPTIME(s)\tNAME\tCORE\tMINECRAFT");
+                Output::Stdout.line(format_args!(
+                    "ID\tSTATE\tPID\tUPTIME(s)\tNAME\tCORE\tMINECRAFT"
+                ))?;
                 for row in rows {
-                    println!(
+                    Output::Stdout.line(format_args!(
                         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                         terminal(&row.id),
                         terminal(&row.state),
@@ -350,17 +398,17 @@ fn print_result(json: bool, result: Result<Vec<Row>, Failure>) -> i32 {
                         terminal(&row.name),
                         terminal(&row.core),
                         terminal(&row.mc_version)
-                    );
+                    ))?;
                 }
             }
-            Err(error) => eprintln!(
+            Err(error) => Output::Stderr.line(format_args!(
                 "BrassMC [{}]: {}",
                 terminal(&error.code),
                 terminal(&error.message)
-            ),
+            ))?,
         }
     }
-    exit
+    Ok(exit)
 }
 
 #[cfg(target_os = "linux")]

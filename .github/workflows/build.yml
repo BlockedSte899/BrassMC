@@ -309,6 +309,20 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: ./scripts/package-windows.ps1
+      - name: Check release Windows CLI redirects and disabled actions (Python 3.11+, no GUI)
+        if: github.event_name != 'pull_request'
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          BRASSMC_RELEASE_CLI_CI: '1'
+        run: |
+          $output = @(& python -I scripts/test-windows-cli-release.py)
+          $status = $LASTEXITCODE
+          $output
+          if ($status -ne 0) { exit $status }
+          if ($output -cnotcontains 'WINDOWS_RELEASE_CLI_REDIRECTS_VERIFIED binaries=3 cases=33') {
+            throw 'Missing release CLI redirect checks'
+          }
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:

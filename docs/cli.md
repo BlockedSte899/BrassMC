@@ -125,11 +125,13 @@ receipts**. Ctrl+C/client death is not a rollback/cancel-server command.
 * Windows, macOS, Android, BSD and other targets return explicit `not_supported`
   for action commands. No guessed Windows named-pipe ACLs or insecure pathname/
   TCP fallback. Normal GUI behavior on those platforms is unchanged.
-  The [Windows security/protocol gate](windows-cli-security.md) records the
-  current docs/pinned-source assessment, a portable test-only policy matrix
-  and required native CI. No Windows IPC or console-output fix is enabled.
-  Release GUI-subsystem stdout/stderr and launcher redirection remain unverified,
-  including delivery of `not_supported`, help and version output.
+  Windows IPC remains disabled. The [Windows help and output change under
+  review](windows-cli-security.md#production-delta-and-dependency-boundary)
+  uses the selected inherited stdout or stderr, including file and pipe
+  redirects. It checks for null/invalid handle sentinels and returns `1` on
+  a detected output failure, including write or flush errors. It does not
+  attach a console or replace missing streams. Native release CI for help,
+  version, JSON errors and redirection through both launchers is **pending**.
 * Setuid/setgid real/effective-ID mismatches are refused. Unavailable peer
   credentials, missing/nonpositive peer PID, overflow/unmapped UID or inability
   to read/parse the kernel overflow-UID sentinel fail closed. Authentication
