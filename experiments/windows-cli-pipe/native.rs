@@ -27,6 +27,10 @@ use windows_sys::Win32::{
     },
 };
 
+// Separate negative experiment. No changes to the ordinary client's access
+// ceiling, the creation allowlist, or the candidate descriptor matcher.
+mod owner;
+
 // libtest prints Debug on failure. Only static stages and numeric codes go
 // here, never names, handles, descriptor bytes, token data or OS messages.
 #[derive(Debug, PartialEq, Eq)]
@@ -122,8 +126,9 @@ impl Drop for LocalDescriptor {
     }
 }
 
-// Only FixtureName::open returns a client. CreateNamedPipeW's dwOpenMode
-// is not CreateFileW's desired-access mask; don't infer server READ_CONTROL.
+// Only CreateFileW endpoints (including the isolated owner control).
+// CreateNamedPipeW's dwOpenMode is not the client's desired-access mask;
+// don't infer server READ_CONTROL.
 struct Client(OwnedHandle);
 
 fn check_descriptor(client: &Client, user: &User) -> Probe<()> {

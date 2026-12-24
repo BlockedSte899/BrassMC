@@ -150,7 +150,7 @@ jobs:
         run: |
           & cargo fetch --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify and run seven portable and eighteen native tests (random local pipes)
+      - name: Verify seven portable and nineteen native tests (including owner counterexample)
         timeout-minutes: 3
         run: |
           $expected = @(
@@ -179,13 +179,14 @@ jobs:
             'native::no_read_control_in_either_mask_requires_query_denial'
             'native::extra_grant_to_same_user_is_rejected_on_open_client'
             'native::second_creation_denied_under_unchanged_fixture_dacl'
+            'native::owner::same_user_second_instance_survives_dacl_restore'
           )
           $listed = @(& cargo test --offline --locked --lib -- --list --format terse --color never)
           $status = $LASTEXITCODE
           $listed
           if ($status -ne 0) { exit $status }
           $actual = @($listed -cmatch ': test$')
-          if ($actual.Count -ne 25) { throw "Expected 25 pipe tests, found $($actual.Count)" }
+          if ($actual.Count -ne 26) { throw "Expected 26 pipe tests, found $($actual.Count)" }
           foreach ($case in $expected) {
             if ($actual -cnotcontains "${case}: test") { throw "Missing pipe test: $case" }
           }
@@ -225,7 +226,12 @@ jobs:
           foreach ($row in $rows) {
             if ($reported -cnotcontains $row) { throw "Missing pipe matrix result: $row" }
           }
-          $summary = '^test result: ok\. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
+          # This test must reproduce a limitation, NOT certify safe authority.
+          $owner = @($run -cmatch '^OWNER_PROBE outcome=')
+          if ($owner.Count -ne 1 -or $owner[0] -cne 'OWNER_PROBE outcome=COUNTEREXAMPLE restored=exact live_instances=2') {
+            throw 'Missing verified owner counterexample and restoration'
+          }
+          $summary = '^test result: ok\. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;'
           if (@($run -cmatch $summary).Count -ne 1) { throw 'Unexpected pipe test summary' }
 
   windows-installer-guard:

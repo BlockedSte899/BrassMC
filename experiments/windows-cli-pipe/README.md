@@ -7,6 +7,72 @@ There is no production endpoint or transport here. Windows `list`, `status`,
 The probe cannot load settings, dispatch commands, access the manager, launch
 Java or send a hello. No TCP, file, environment or alternate-name fallback.
 
+## `df14363`: baseline and next experiment
+
+The user verified successful checks, including the Windows pipe experiment,
+Linux, Windows and Nix jobs; publish was skipped. The job required **25
+tests and 14 exact matrix rows**. This was not fetched or reproduced here.
+For that runner and token, the candidate opened, the owner/DACL snapshots
+matched, the negative controls held and the second creation was denied
+**under an unchanged DACL**. There was no attempt to change that DACL.
+This does not establish exclusive authority or authenticate either peer.
+
+### Owner counterexample — new, NOT RUN
+
+`native::owner::same_user_second_instance_survives_dacl_restore` asks
+whether two live instances can coexist with apparently correct owner/DACL
+snapshots. **A pass reproduces a limitation of the candidate**, not a
+security guarantee. A failure means the complete sequence was not
+demonstrated. In particular a denied open, unsupported operation, failed
+readback or failed cleanup is not evidence that the design is safe.
+
+The test uses one fresh random local first-instance pipe, two slots, one
+process token and no other user, PID lookup of a token, impersonation,
+privilege changes, waits for connections, reads or writes of pipe data.
+It has no input for a name or handle. The ordinary open and creation
+allowlists and the exact matcher are unchanged.
+
+| Phase | Required observation |
+|---|---|
+| Establish the fixture | Create with the candidate ACE `0x00120083`. A separate client requests B plus `WRITE_DAC` (`0x00060003`); the ACE does **not** grant `WRITE_DAC`. Check both endpoint process IDs against self, one instance on the retained server, and exact owner/DACL on this client. |
+| Unchanged control | A matching second `CreateNamedPipeW` **without** the first-instance flag must return error 5, with the candidate still exact. |
+| Temporary change | On the retained owner client only, set a protected, non-null, one-user ACL with just `FILE_CREATE_PIPE_INSTANCE` (`0x4`) added. The strict matcher must reject the readback **only** for mask `0x00120087`. |
+| Second instance | The same second creation call must now succeed, with the **original** creation descriptor, while the anchor remains open. Require two instances, connect a normal B client, check the self-pair and require the same mask-only rejection on that handle. |
+| Restore and recheck | Reapply the original protected ACL via the first client. Both retained clients must now report the exact candidate; recheck both self-pairs and two live instances through the anchor. |
+
+Only this test's temporary ACL contains bit `0x4`. No generic write,
+`WRITE_OWNER`, alternate trustee, null DACL, server `WRITE_DAC` option,
+or wider-rights retry. The process-ID checks and instance counts are local
+fixture checks, **not** credentials or a defense against racing actors.
+Use only on an isolated disposable runner. A success would demonstrate
+this sequence under one token, not which privilege or owner rule enabled
+it, another process's capabilities, request interception or data transfer.
+
+Both replacement ACLs are built and checked locally before mutation.
+Restoration uses the known exact original ACL, not bytes supplied by a
+peer, and never reopens by name. Only the DACL and its protection are
+selected. The guard is armed before the first setter call. Even a failed
+call leads to one explicit restore attempt and original-client readback
+before returning the error. On unwind the armed guard attempts restoration
+once before handles drop. No retry loop or pending IO; owned handles close
+on scope exit. The CI timeout bounds the job, not individual native calls.
+A forced termination, panic or restore failure is **not** verified cleanup.
+
+`OWNER_PROBE` reports static phase names and outcomes, and on errors the
+same bounded diagnostics as the descriptor tests. The final marker is
+emitted only after all checks. If second creation fails after the temporary
+mask was observed, report those two findings separately; do not widen
+the mask or conclude that owner mutation was impossible.
+
+Source basis: the cached `windows-sys 0.61.2` declarations in
+`Win32/{Security,Security/Authorization,Storage/FileSystem,System/Pipes,System/Threading}`
+and the cached Tokio 1.53.1 `ServerOptions::write_dac` example. The latter
+uses a **server** with an explicit access option and shows the handle-based
+`SetSecurityInfo` call, not this client's rights. Its null ACL is **not**
+used here. Neither source establishes client-side setter support, the
+scope of a change, or sufficiency of bit `0x4` for a second duplex instance.
+Those are hypotheses for native CI. External docs were not rechecked.
+
 ## `3093777`: reported results and the next candidate
 
 The user reported **12 passed, 9 failed** on one Windows runner. This run
@@ -36,10 +102,10 @@ The 12/9 split counts tests, not cells. Dashes are outside this experiment.
 
 The observation justifies testing this pair, **not** a universal finding
 about implicit rights or minimum effective access. We do not measure the
-kernel's granted-access mask. No generic write, append/create-instance
+kernel's granted-access mask. In the baseline, no generic write, append/create-instance
 (`0x4`), `WRITE_DAC` or `WRITE_OWNER` grant is introduced. The older binary
 fixture for B is now a rejected mask, not an alternative accepted policy.
-All candidate readback and new negative controls below are **NOT RUN**.
+The subsequent `df14363` result above covers these baseline checks.
 
 ### How the new tests interpret the observations
 
@@ -58,8 +124,8 @@ require success. `observed_reduced_requests_on_base_dacl` retains the two
 reduced-request open denials reported at `0b0ceee`. None is a general OS
 contract. A different result on another runner requires investigation.
 
-`QUERY_MATRIX` adds five independent **candidate hypotheses**, not reported
-outcomes. RC = `READ_CONTROL`, W = `FILE_WRITE_DATA`, EA = `FILE_READ_EA`.
+`QUERY_MATRIX` tests five independent candidate hypotheses. RC =
+`READ_CONTROL`, W = `FILE_WRITE_DATA`, EA = `FILE_READ_EA`.
 
 | Grant | Request | Required result |
 |---|---|---|
@@ -78,7 +144,7 @@ that bit. The extra read-EA grant in row 5 is restricted to a negative
 creation fixture; it is never requested. It replaces the old extra-A
 negative because A is now part of the candidate. An unrelated mismatch
 (even missing protection, changed owner or wrong trustee) cannot pass it.
-No descriptor is edited after creation. The independent second-instance
+Neither matrix edits a descriptor after creation. The independent second-instance
 test now uses the candidate DACL before and after both attempts.
 
 Both matrices record each outcome before the aggregate assertion. `expected`
@@ -141,7 +207,7 @@ query denial alone cannot explain all four reported failures. The same code
 does not establish the same failure site across tests. Runner token policy,
 the access check on first creation with this DACL, and the client open are
 hypotheses. The cached bindings do not establish which rights Windows checks
-on initial creation. No creation right or generic write grant has been added.
+on initial creation. That revision added no creation right or generic write grant.
 
 The follow-up reports static call sites and numeric Win32 codes. It captures
 the calling thread's last error on failure where applicable, the direct
@@ -240,15 +306,12 @@ same-user process can also present the expected owner and ACL itself.
 exclusive authority is demonstrated**, even if all tests pass.
 
 The extra-grant case creates a different descriptor from the outset; it is
-**not** a same-owner mutation test. That native case remains **BLOCKED / NOT
-RUN**: the cached declarations and Tokio's explicit server `WRITE_DAC`
-example do not verify a separate same-owner client's effective access or
-the scope of a descriptor change across pipe instances. A future isolated
-review must distinguish owner access on a separately opened handle, an
-actual DACL change, what the original client observes, and second-instance
-creation while the anchor is live. Failure at one step is not proof that
-the owner cannot do this. The threat boundary and authority design need
-independent review before any production use.
+**not** the owner mutation experiment above. Even a reproduced counterexample
+does not define a fix. Decide whether mutually untrusted processes running
+as the same user are in scope, and specify logon/session and elevation
+boundaries. A design requiring exclusion of such peers cannot rely on
+these snapshots alone. Independent review must cover both directions of
+peer authentication and continuous authority through rearming and shutdown.
 
 ## Native Windows CI — configured, NOT RUN here
 
@@ -265,9 +328,11 @@ needs registry access on a cold runner; both test commands use `--offline
 and for listing plus execution. No application build, manager launch, settings,
 Java, server process or service endpoint is involved.
 
-CI checks the exact 25 test names and count, then requires a passing result
-for each name, all nine open and five query rows matched by grant, request
-and exact outcome, and one summary with zero ignored or filtered tests.
+CI checks the exact 26 test names and count (all 25 baseline cases plus
+the owner experiment), then requires a passing result for each name, all
+nine open and five query rows matched by grant, request and exact outcome,
+one `OWNER_PROBE outcome=COUNTEREXAMPLE restored=exact live_instances=2`
+marker and one summary with zero ignored or filtered tests.
 A failing matrix test exposes its captured output;
 `--show-output` also displays the matrix when it passes but another test
 fails. CI prints the run output and propagates a nonzero Cargo status before
@@ -284,7 +349,7 @@ cargo test --offline --locked --lib -- --list --format terse --color never
 cargo test --offline --locked --lib -- --test-threads=1 --format pretty --color never --show-output
 ```
 
-Require **25 tests including all eighteen `native::` cases**, none skipped.
+Require **26 tests including all nineteen `native::` cases**, none skipped.
 A portable-only result is not native evidence. No local build, Cargo,
 Clippy, tests, native execution or external documentation check was performed
 for this increment. Source inspection used cached Win32 bindings and Tokio
