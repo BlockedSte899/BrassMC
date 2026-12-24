@@ -3615,7 +3615,7 @@ async fn media_class_fairness_regression(previous: &ModsController) {
     assert!(!Arc::ptr_eq(&expired_scope.cancel, &scope.cancel));
     assert_ne!(cancelled_scope.generation, c.session().generation);
     for invalid in [&cancelled_scope, &expired_scope] {
-        let mut rejected = Box::pin(c.image(UNRELATED_URL.into(), 128, invalid, &cancel));
+        let mut rejected = std::pin::pin!(c.image(UNRELATED_URL.into(), 128, invalid, &cancel));
         assert!(matches!(rejected.as_mut().poll(&mut cx), Poll::Ready(None)));
     }
     assert!(images.try_recv().is_err());
@@ -3662,7 +3662,7 @@ async fn media_class_fairness_regression(previous: &ModsController) {
         assert_eq!(c.media_slots.available_permits(), 3);
         galleries.push(job);
     }
-    let mut icon = Box::pin(c.image(ICON_URL.into(), 128, &scope, &cancel));
+    let mut icon = std::pin::pin!(c.image(ICON_URL.into(), 128, &scope, &cancel));
     assert!(matches!(icon.as_mut().poll(&mut cx), Poll::Pending));
     images.try_recv().unwrap().1.send(Ok(png())).unwrap();
     assert!(matches!(icon.as_mut().poll(&mut cx), Poll::Pending));
@@ -3686,7 +3686,7 @@ async fn media_class_fairness_regression(previous: &ModsController) {
     assert_eq!(c.image_slots.available_permits(), 0);
     assert_eq!(c.media_slots.available_permits(), 2);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let mut seventh = Box::pin(c.image(
+    let mut seventh = std::pin::pin!(c.image(
         "https://fixture.invalid/cancelled-seventh.png".into(),
         128,
         &scope,
@@ -4025,7 +4025,7 @@ async fn media_cancel_regression(
     let decoder = c.decode_slots.clone().acquire_owned().await.unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let url = "https://fixture.invalid/cancelled-decoder-1600.png";
-    let mut future = Box::pin(c.image(url.into(), media::SCREENSHOT_EDGE, &scope, &cancel));
+    let mut future = std::pin::pin!(c.image(url.into(), media::SCREENSHOT_EDGE, &scope, &cancel));
     let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
     assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
     let (requested, reply) = images.try_recv().unwrap();
