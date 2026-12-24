@@ -780,11 +780,11 @@ download/install в изолированном `.core-staging-*` под серв
 argfile путь. Forge argfile library paths перенаправлены в этот runtime,
 cwd остаётся серверным (worlds/configs не перемещаются). Fabric/Quilt получают
 явный runtime-specific `-Dfabric.gameJarPath` / `-Dloader.gameJarPath`, чтобы
-не загрузить старый cwd/server.jar и не менять launcher configs. Старый jar удаляется
-только после успешного metadata commit. Download/install/save failure не
-затирает действующий jar; это не world rollback и не гарантия совместимости.
-Частные старые runtime directories/libraries могут оставаться для безопасной
-диагностики; сборщик мусора runtime пока не добавлен. Version/id/filename
+не загрузить старый cwd/server.jar и не менять launcher configs. После смены
+версии `server.json` указывает на новый runtime. Старые JAR, argfiles и библиотеки
+не удаляются: `meta.jar` даже внутри `.runtime-*` не доказывает принадлежности
+файла приложению. Сохранение файлов занимает место и не даёт автоматического
+отката, резервной копии мира или гарантии совместимости. Version/id/filename
 проверяются до destructive writes, пути не могут выходить за server directory.
 
 `LaunchSink` сохраняет real EventSink delivery и дополнительно привязывает
@@ -5027,7 +5027,7 @@ replaces only server.json through pinned directory FDs, after repeated identity,
 epoch, metadata and complete generation checks. Original JAR and all user
 world/config/mod/plugin/eula/properties files are never removed, moved or edited.
 Unknown JSON extensions/unrelated metadata are retained. Same-core version
-cleanup does not delete artifacts in these retained generation directories.
+changes also retain the previous runtime, including these generation directories.
 
 Prepared/failed/cancelled generations are deliberately retained, never blindly
 cleaned after foreign replacement. The16-directory cap (including incomplete

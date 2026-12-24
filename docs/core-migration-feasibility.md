@@ -7,6 +7,10 @@ descriptor-relative publication, stopped reservations and explicit uncertainty.
 Other transitions below remain design candidates, not supported features.
 See the current `docs/ui-contract.md` contract and its limitations.
 
+**Later same-core version fix:** the historical old-JAR cleanup described in
+§§3 and 5 below was removed. A launch path is not proof of ownership. Retaining
+those files does not add a version rollback transaction.
+
 ## Decision / решение
 
 **Not implemented in this stage.** The user requested changing the core *type*,
@@ -100,9 +104,9 @@ and not evidence that a real installer/server was run.
 - Current version commit checks `safe_relative` and `is_file`; it does not
   fully validate every installed artifact ancestor/tree, symlink/reparse/hardlink
   ownership, target collisions and same-mount identity. `is_file` follows links.
-  Cleanup of the old `meta.jar` is path-based and removes a regular contained
-  file; it is not a persistent app-owned artifact inventory. Broadening that
-  cleanup to a different core could delete a user-selected path.
+  Before the same-core version fix, cleanup could delete a regular file at
+  the old `meta.jar` path inside the server directory without proving ownership.
+  Version changes no longer delete files based on that path.
 - File `sync_all` plus rename is not a demonstrated durable transaction for
   runtime files, their directories and metadata directory across power loss.
   There is no migration recovery journal or compare-and-swap on the confirmed
@@ -142,8 +146,9 @@ and not evidence that a real installer/server was run.
 
 ### 5. Undo is not presently a runtime transaction
 
-- The version manager deletes the old JAR after metadata publication and stores
-  neither the old metadata bytes nor a migration receipt. It cannot promise Undo.
+- Same-core version changes previously attempted to delete the old JAR after
+  metadata publication. They now retain it but still record neither the old
+  metadata bytes nor a migration receipt, so they do not provide Undo.
 - `server/backups.rs::restore_with` has substantial **Linux-only** descriptor,
   inventory, recovery snapshot and `RENAME_EXCHANGE` logic, plus durability/
   cleanup warnings. It replaces the entire live tree and may clean the old

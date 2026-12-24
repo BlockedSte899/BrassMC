@@ -479,7 +479,7 @@ pub async fn install_forge(
 
 /// Swaps a server to a different Minecraft version (and loader build when the
 /// core needs one) in place. The world, configs and plugins/mods are left
-/// untouched; only the server jar is replaced and the metadata updated.
+/// untouched. Metadata selects a new runtime; previous artifacts are retained.
 pub async fn change_version(
     sink: &dyn EventSink,
     settings: &Settings,
@@ -573,11 +573,9 @@ async fn change_version_resolved_with_cancel(
         .map_err(|e| e.to_string())?;
     let work = staging.path().join(&meta.id);
     std::fs::create_dir(&work).map_err(|e| e.to_string())?;
-    let old_jar = meta.jar.clone();
     let stage_key = format!("server:{}:core", meta.id);
     sink.stage(&meta.id, "downloading-core");
 
-    let mut updated = meta.clone();
     let new_jar = match resolution {
         Resolution::Direct { url, filename } => {
             safe_relative(&filename)?;
@@ -651,42 +649,39 @@ async fn change_version_resolved_with_cancel(
     if matches!(core.as_str(), "fabric" | "quilt") && !work.join("server.jar").is_file() {
         return Err("Installer did not download the Minecraft game jar".into());
     }
+    let updated = publish_version_runtime(&dir, &work, meta, mc, loader_version, &new_jar)?;
+    sink.stage(&meta.id, "done");
+    Ok(updated)
+}
+
+fn publish_version_runtime(
+    dir: &Path,
+    work: &Path,
+    meta: &ServerMeta,
+    mc: String,
+    loader_version: &Option<String>,
+    new_jar: &str,
+) -> Result<ServerMeta, String> {
     let runtime = format!(".runtime-{}", uuid::Uuid::new_v4().simple());
     // Forge's argfile references libraries relative to the server cwd. Keep
     // that cwd (worlds/configs), prefix only paths in this new private runtime.
     if new_jar.ends_with("unix_args.txt") {
-        let args = std::fs::read_to_string(work.join(&new_jar)).map_err(|e| e.to_string())?;
-        std::fs::write(work.join(&new_jar), scope_forge_argfile(&args, &runtime))
+        let args = std::fs::read_to_string(work.join(new_jar)).map_err(|e| e.to_string())?;
+        std::fs::write(work.join(new_jar), scope_forge_argfile(&args, &runtime))
             .map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&work, dir.join(&runtime)).map_err(|e| e.to_string())?;
+    std::fs::rename(work, dir.join(&runtime)).map_err(|e| e.to_string())?;
+    // meta.jar is a launch path, not proof of ownership. Even a .runtime-*
+    // path can now name somebody else's file. Never clean up the old target.
+    let mut updated = meta.clone();
     updated.mc_version = mc;
     updated.loader_version = loader_version.clone();
     updated.jar = format!("{runtime}/{new_jar}");
     updated.build = None;
-    if let Err(error) = save_meta(&dir, &updated) {
+    if let Err(error) = save_meta(dir, &updated) {
         let _ = std::fs::remove_dir_all(dir.join(&runtime));
         return Err(error);
     }
-    // Metadata points at the new runtime before touching the old artifact.
-    if !old_jar.is_empty()
-        && old_jar != updated.jar
-        && !old_jar.starts_with(".zinc-core-")
-        && safe_relative(&old_jar).is_ok()
-    {
-        let old_path = dir.join(&old_jar);
-        if old_path.is_file()
-            && !old_path.is_symlink()
-            && old_path.canonicalize().ok().is_some_and(|p| {
-                dir.canonicalize()
-                    .ok()
-                    .is_some_and(|root| p.starts_with(root))
-            })
-        {
-            let _ = std::fs::remove_file(old_path);
-        }
-    }
-    sink.stage(&meta.id, "done");
     Ok(updated)
 }
 
@@ -1300,7 +1295,10 @@ mod tests {
             std::fs::read(folder.join(&updated.jar)).unwrap(),
             b"complete"
         );
-        assert!(!folder.join("server.jar").exists());
+        assert_eq!(
+            std::fs::read(folder.join("server.jar")).unwrap(),
+            b"old jar"
+        );
         assert_eq!(find_server(&settings, "srv").unwrap().mc_version, "1.21.1");
         assert_eq!(
             std::fs::read(folder.join("world-marker")).unwrap(),
@@ -1322,6 +1320,68 @@ mod tests {
         assert!(done);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn version_publication_preserves_user_paths_and_replaced_runtime_files() {
+        use std::fs;
+
+        for old_path in [
+            "world/level.dat",
+            "server.properties",
+            "plugins/custom.jar",
+            "mods/custom.jar",
+            ".runtime-0123456789abcdef0123456789abcdef/server.jar",
+            ".zinc-core-0123456789abcdef0123456789abcdef/target.jar",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let settings = Settings {
+                servers_dir: root.path().to_string_lossy().into(),
+                ..Default::default()
+            };
+            save_test_meta(&settings);
+            let dir = settings.server_folder("srv");
+            let old = dir.join(old_path);
+            fs::create_dir_all(old.parent().unwrap()).unwrap();
+            fs::write(&old, b"original bytes").unwrap();
+            let mut meta = find_server(&settings, "srv").unwrap();
+            meta.jar = old_path.into();
+            save_meta(&dir, &meta).unwrap();
+            let baseline = find_server(&settings, "srv").unwrap();
+            validate_version(&baseline, "1.21.1", &None).unwrap();
+            let mut expected: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
+
+            // Simulate a different occupant at the old path after the snapshot.
+            // No Java, HTTP, timing assumptions or platform-specific link privileges.
+            let original = dir.join("original.saved");
+            fs::rename(&old, &original).unwrap();
+            fs::write(&old, b"user replacement").unwrap();
+            let work = dir.join("staged");
+            fs::create_dir(&work).unwrap();
+            fs::write(work.join("server.jar"), b"new runtime").unwrap();
+            let updated = publish_version_runtime(
+                &dir,
+                &work,
+                &baseline,
+                "1.21.1".into(),
+                &None,
+                "server.jar",
+            )
+            .unwrap();
+
+            assert_eq!(fs::read(&old).unwrap(), b"user replacement", "{old_path}");
+            assert_eq!(fs::read(original).unwrap(), b"original bytes");
+            assert_ne!(updated.jar, old_path);
+            assert!(updated.jar.starts_with(".runtime-"));
+            assert_eq!(fs::read(dir.join(&updated.jar)).unwrap(), b"new runtime");
+            expected["mc_version"] = "1.21.1".into();
+            expected["jar"] = updated.jar.into();
+            let actual: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
+            assert_eq!(actual, expected, "{old_path}");
+        }
+    }
+
     #[test]
     fn version_validation_allows_missing_old_loader_but_refuses_traversal_and_missing_new_loader() {
         let (settings, root) = test_settings("version-validation");
@@ -1477,6 +1537,7 @@ printf 'quilt launch' > "$dir/quilt-server-launch.jar"
             .await
             .unwrap();
             assert!(folder.join(&updated.jar).is_file());
+            assert_eq!(std::fs::read(folder.join("server.jar")).unwrap(), b"old");
             assert_eq!(
                 std::fs::read(folder.join("world-marker")).unwrap(),
                 b"world"
