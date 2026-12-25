@@ -1,13 +1,13 @@
 use super::*;
 use std::{env, fs, path::PathBuf, process::Command};
 
-const LATE: &str = ".runtime-late";
-const FREE: &str = ".runtime-free";
-const CANDIDATE: &[u8] = b"\0candidate\xff\r\n";
+pub(super) const LATE: &str = ".runtime-late";
+pub(super) const FREE: &str = ".runtime-free";
+pub(super) const CANDIDATE: &[u8] = b"\0candidate\xff\r\n";
 const META: &[u8] = b"{ \"jar\":\"server.jar\", \"extra\":true }\r\n";
-const FOREIGN: &[u8] = b"\0foreign\xfe\r\n";
+pub(super) const FOREIGN: &[u8] = b"\0foreign\xfe\r\n";
 
-fn absent(path: &Path) {
+pub(super) fn absent(path: &Path) {
     assert_eq!(
         fs::symlink_metadata(path).unwrap_err().kind(),
         ErrorKind::NotFound
@@ -50,18 +50,23 @@ macro_rules! isolated {
     };
 }
 
-struct Fixture {
-    source: PathBuf,
-    root: PathBuf,
-    original: Pin,
-    target: Pin,
+pub(super) use isolated;
+
+pub(super) struct Fixture {
+    pub(super) source: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) original: Pin,
+    pub(super) target: Pin,
     // Drop the retained comparison handles before the enclosing tree.
-    tree: tempfile::TempDir,
+    pub(super) tree: tempfile::TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let tree = tempfile::tempdir().unwrap();
+        Self::in_tree(tempfile::tempdir().unwrap())
+    }
+
+    pub(super) fn in_tree(tree: tempfile::TempDir) -> Self {
         let source = tree.path().join("staging").join("candidate");
         let root = tree.path().join("server");
         fs::create_dir_all(&source).unwrap();
@@ -85,14 +90,14 @@ impl Fixture {
         Request::acquire(&self.source, &self.original, &self.root, &self.target).unwrap()
     }
 
-    fn server_unchanged(&self, root: &Path) {
+    pub(super) fn server_unchanged(&self, root: &Path) {
         assert_eq!(Pin::observe(root).unwrap().key, self.target.key);
         assert_eq!(fs::read(root.join("server.json")).unwrap(), META);
         assert_eq!(fs::read(root.join("server.jar")).unwrap(), b"active");
         assert_eq!(fs::read(root.join("world")).unwrap(), FOREIGN);
     }
 
-    fn candidate(&self, path: &Path) {
+    pub(super) fn candidate(&self, path: &Path) {
         assert_eq!(Pin::observe(path).unwrap().key, self.original.key);
         assert_eq!(fs::read_dir(path).unwrap().count(), 1);
         assert_eq!(fs::read(path.join("server.jar")).unwrap(), CANDIDATE);

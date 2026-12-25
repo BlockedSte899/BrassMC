@@ -88,10 +88,8 @@ FILE_INFORMATION_CLASS) -> NTSTATUS`, `FileRenameInformation` **10**, not
 Win32 class **3**. Its `FILE_RENAME_INFORMATION` has a similar field layout.
 This does **not** establish that the Win32 wrapper forwards a non-null
 root unchanged, that either API accepts the same length, or that a Win32
-error is a native status. No native NT call or class substitution here.
-The current official wrapper/native semantics, including completion and
-buffer lifetime, have not been independently verified offline. Review those
-before considering any separate native comparison.
+error is a native status. The Win32 suite does not switch classes or APIs.
+The separately documented NT experiment below is not a Win32 fallback.
 
 The test keeps the initial observation handles alive, then opens the actual
 source with `DELETE | FILE_READ_ATTRIBUTES` and the destination directory
@@ -107,7 +105,25 @@ more than the original **O + N + 2**. This tests a possible size check,
 not a claim about the minimum. No path fallback, delete-first, replacement
 retry, or close of a borrowed handle.
 
-**New diagnostics, not yet run.** `RENAME_ABI` reports the measured layout.
+**Observed matrix (`afa4813`, user-supplied Windows CI logs):** NTFS, x64;
+`RootDirectory` offset 8, `FileNameLength` offset 16, `O = 20`, `S = 24`.
+Each row below had the same outcome at all four buffer sizes:
+
+| Request | Destination | Observations |
+| --- | --- | --- |
+| `HeldRoot` + leaf | Free | 4 × 87 |
+| `HeldRoot` + leaf | Occupied | 4 × 87 |
+| `NullAbsolute` | Free | 4 moves; original FileId and payload verified |
+| `NullAbsolute` | Occupied | 4 × 183 (`ERROR_ALREADY_EXISTS`) |
+| `NullLeaf` | Pinned CWD decoy present | 4 × 183 |
+
+The suite **failed: 3 passed, 9 failed out of 12**. Eight original tests
+still failed on non-null-root calls. The ninth failure was the matrix test:
+both `HeldRoot` cells failed its `S + N` requirement. The other three sizes
+were recorded, not counted as additional tests. The two `S + N` failures
+do not mean the other sizes worked.
+
+**Matrix design.** `RENAME_ABI` reports the measured layout.
 `RENAME_CELL` reports one of **20** independent calls, each with fresh
 temporary fixtures, a verified source handle, zero replacement flags,
 byte count, supplied buffer size and raw Win32 error (`None` on success).
@@ -126,10 +142,18 @@ The five cells at each size are:
 Both free-name `S + N` controls must move the original object. Occupied
 controls must preserve both objects and reject the move; 87 is not accepted
 for these `S + N` cells. Other errors are logged, not classified as proof
-of collision semantics. A size-dependent change suggests length validation.
-Success only for absolute destinations points toward name/root handling;
-failure across all shapes leaves common request/access issues open. Neither
-outcome by itself distinguishes Win32 preprocessing from filesystem rejection.
+of collision semantics.
+
+**Decision: no Win32 production handoff.** Varying the
+buffer size did not fix the failure. The distinction tracks the root/name
+form in these fixtures. It does not isolate the rejecting layer or rule
+out root-handle access or other platform constraints. `NullLeaf` is
+consistent with a CWD collision, not proof of how the name was resolved.
+`NullAbsolute` used the verified source handle but supplied the target by
+path. Holding a separate handle to the expected parent does not bind that
+path to the parent. A redirected ancestor could send the move elsewhere;
+detecting that after the move would be too late. Neither 183 nor an intact
+fixture proves atomic no-replace under concurrent changes.
 
 Separate Windows CI filter:
 `services::server::manager::version_stage::handle_rename::tests::`.
@@ -138,13 +162,13 @@ original 11, retaining their positive handle-relative requirements:
 
 - Correct layout, bounded names (including a surrogate pair), capability
   refusals and a real move to a free name with the original directory ID.
-  Native rename calls run in a child test process with an empty disposable
+  Win32 rename calls run in a child test process with an initially empty disposable
   CWD so an unexpected CWD-relative move cannot pass as root-relative.
 - Reject a byte-identical substitution before acquiring either endpoint,
   exercise conflicting source access, and try competing path renames while
-  the handles are held. Two diagnostic controls deliberately allow delete
-  sharing on **one** endpoint: substitute the source after the final check,
-  or move the root and recreate its old name. Require the original objects,
+  the handles are held. Of the two Win32 request handles, only the source
+  shares delete in the source-swap control; only the destination root shares
+  delete in the root-swap control. Require the original objects,
   not their replacements, to participate. These controls test object
   selection, **not** permission to commit to a relocated server.
 - Inject an empty directory, populated directory, hard-linked file or
@@ -152,6 +176,76 @@ original 11, retaining their positive handle-relative requirements:
   then a free-name move on the same handles. Reject junctions and regular
   files as directory endpoints. A blanket failure, missing junction support
   or failure of a positive control is **not** accepted as no-replace evidence.
+
+### Independent NT class-10 experiment — Windows tests only, not yet run
+
+`manager/version_stage/handle_rename/native.rs` is a sibling of the Win32
+tests. The NT CI step runs after either a failed or a successful Win32 step,
+not after a skip or cancellation. Neither step has `continue-on-error`.
+**A passing NT experiment cannot turn the Win32 failure into a passing job.**
+No real server, installer, metadata commit, delete-first or cross-API retry
+is involved.
+
+Microsoft Learn contracts reviewed for this experiment:
+
+- [NtOpenFile](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntopenfile)
+  and [NtCreateFile options and access](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile):
+  open the fixed `candidate` directory relative to its staging parent,
+  using a NUL-terminated [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string)
+  (`Length` = 18 bytes excluding NUL, `MaximumLength` = 20 including NUL)
+  and [OBJECT_ATTRIBUTES](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_object_attributes)
+  with `OBJ_DONT_REPARSE`, no inheritance and no kernel handle. The private
+  source has `DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE`, neither synchronous
+  I/O option, and normally read/write sharing only. Check the actual handle's
+  [attributes and volume/FileId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
+  against the still-live NTFS/ReFS observation, before and after the request.
+- [NtSetInformationFile](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile)
+  and [FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information):
+  class 10, not `Ex`, zeroed replacement union, verified same-volume
+  destination handle opened for traverse/read attributes, one simple leaf.
+  Its ACL must permit the new entry. The native length is **S + N**, not
+  the smaller Win32 diagnostic sizes. The filename byte count excludes NUL.
+  Open descendants can prevent renames; do not infer that holding an open
+  file anywhere inside a candidate is harmless.
+- [IO_STATUS_BLOCK](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_io_status_block):
+  use the returned NTSTATUS directly unless it is `STATUS_PENDING`. Only
+  exact `STATUS_SUCCESS` passes a positive control. Do not read the status
+  block for a direct success or error.
+- [File-object signaling](https://learn.microsoft.com/en-us/windows/win32/fileio/synchronous-and-asynchronous-i-o)
+  and [WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject):
+  on pending rename, wait non-alertably on the **asynchronous source**, not
+  the root or a synchronous observation handle. There is no event parameter.
+  The source is not duplicated, shared with another thread or bound to a
+  completion port. All inspection and injection finish before submission.
+  Only one request can be outstanding; no other operation on this file
+  object can account for a signal. Load `IO_STATUS_BLOCK.Status` only after
+  `WAIT_OBJECT_0`. The OS wait, not the volatile load, provides synchronization.
+
+Both owned handles and both stack records stay live at stable addresses
+through completion. No assertions, logging, callbacks into test code or
+unwinding during the pending wait. A 30-second timeout, failed/unexpected
+wait or still-pending block **does not** establish completion. Abort the
+isolated child without returning through those frames or releasing their
+storage. Likewise abort on an unexpected pending open: there is no established
+output handle to wait on. This is a failed test, not cancellation, a normal
+error return, or a recovery strategy for an application. The parent owns
+the disposable tree and requires both a successful child exit and a completion
+marker. The CI step also has a separate time limit for blocking calls.
+
+Filter `services::server::manager::version_stage::handle_rename::native::tests::`
+requires **10 named tests, 18 rename observations**. One test models ABI and
+completion decisions; it does not prove a kernel request actually pended.
+The nine child tests exercise Unicode publication, late empty/populated
+directory collisions with and without an open target pin, early substitution,
+sharing conflicts, a source junction back to the original object, late source
+and root swaps, an open descendant, and late hard-link/junction collisions.
+For the NT request handles, `nt_late_source_substitution_selects_held_object`
+adds `SHARE_DELETE` only to the source; `nt_relocated_root_does_not_select_new_occupant`
+adds it only to the destination root. The other request handle retains
+`SHARE_RW` in each case. Separate observation pins share delete in both
+controls. Relocating the original object is **not** consent to update a server
+after configuration changes. Exact status expectations are strict experiment
+criteria, not promises that every filesystem will return those codes.
 
 The tests never publish metadata. A successful run would describe only
 the observed runner, architecture and filesystem, not both NTFS and ReFS;

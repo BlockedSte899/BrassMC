@@ -350,6 +350,7 @@ jobs:
             throw 'Expected all 12 Windows probe tests, none ignored'
           }
       - name: Windows FileRenameInfo handle-relative capability and buffer diagnostics
+        id: win32_rename
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -383,6 +384,40 @@ jobs:
           }
           if (@($run -cmatch '^RENAME_ABI ').Count -ne 1 -or @($run -cmatch '^RENAME_CELL ').Count -ne 20) {
             throw 'Missing FileRenameInfo ABI or matrix observations'
+          }
+      - name: Windows NT FileRenameInformation (independent isolated experiment)
+        if: ${{ !cancelled() && (steps.win32_rename.outcome == 'success' || steps.win32_rename.outcome == 'failure') }}
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $filter = 'services::server::manager::version_stage::handle_rename::native::tests::'
+          $expected = @(
+            'nt_layout_and_completion_decisions'
+            'nt_unicode_leaf_moves_original_directory'
+            'nt_late_directories_preserve_identity_and_bytes'
+            'nt_substitution_before_open_is_rejected'
+            'nt_sharing_conflict_and_exclusive_source_control'
+            'nt_junction_back_to_original_is_not_admitted'
+            'nt_late_source_substitution_selects_held_object'
+            'nt_relocated_root_does_not_select_new_occupant'
+            'nt_open_child_blocks_move_until_release'
+            'nt_late_hardlink_and_junction_are_not_replaced'
+          )
+          $run = @(& cargo test --locked --lib $filter -- --test-threads=1 --format pretty --color never --show-output)
+          $status = $LASTEXITCODE
+          $run
+          if ($status -ne 0) { exit $status }
+          foreach ($test in $expected) {
+            if ($run -cnotcontains "test ${filter}${test} ... ok") {
+              throw "Missing passing native NT test: $test"
+            }
+          }
+          $summary = '^test result: ok\. 10 passed; 0 failed; 0 ignored; 0 measured;'
+          if (@($run -cmatch $summary).Count -ne 1) {
+            throw 'Expected all 10 NT tests, none ignored'
+          }
+          if (@($run -cmatch '^NT_FIXTURE ').Count -ne 1 -or @($run -cmatch '^NT_RENAME ').Count -ne 18) {
+            throw 'Missing NT fixture or rename results'
           }
       - name: Install pinned standalone packager
         if: github.event_name != 'pull_request'
