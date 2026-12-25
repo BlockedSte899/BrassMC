@@ -349,6 +349,37 @@ jobs:
           if (@($run -cmatch $summary).Count -ne 1) {
             throw 'Expected all 12 Windows probe tests, none ignored'
           }
+      - name: Windows FileRenameInfo handle-relative capability (isolated test fixtures)
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $filter = 'services::server::manager::version_stage::handle_rename::tests::'
+          $expected = @(
+            'layout_and_relative_utf16_byte_count'
+            'unsupported_missing_or_mismatched_identity_is_rejected'
+            'verified_source_moves_to_relative_unicode_leaf'
+            'byte_identical_substitution_before_acquisition_rejects_both_endpoints'
+            'held_source_and_root_block_external_moves_not_handle_commit'
+            'existing_deny_delete_conflicts_before_commit'
+            'movable_source_control_ignores_byte_identical_last_moment_swap'
+            'movable_root_control_uses_original_not_reused_spelling'
+            'late_empty_and_occupied_targets_survive_with_pinned_ids'
+            'hardlink_is_neither_directory_endpoint_nor_replaceable_target'
+            'junction_is_neither_directory_endpoint_nor_replaceable_target'
+          )
+          $run = @(& cargo test --locked --lib $filter -- --test-threads=1 --format pretty --color never --show-output)
+          $status = $LASTEXITCODE
+          $run
+          if ($status -ne 0) { exit $status }
+          foreach ($test in $expected) {
+            if ($run -cnotcontains "test ${filter}${test} ... ok") {
+              throw "Missing passing native FileRenameInfo test: $test"
+            }
+          }
+          $summary = '^test result: ok\. 11 passed; 0 failed; 0 ignored; 0 measured;'
+          if (@($run -cmatch $summary).Count -ne 1) {
+            throw 'Expected all 11 FileRenameInfo tests, none ignored'
+          }
       - name: Install pinned standalone packager
         if: github.event_name != 'pull_request'
         run: cargo install cargo-packager --version 0.11.8 --locked

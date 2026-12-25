@@ -29,7 +29,9 @@ rejecting reparse points on the checked directories. This does not establish
 protection of every ancestor, mount, tree member or configuration epoch.
 
 The Windows CI filter `services::server::manager::version_stage::tests::`
-requires twelve named tests. These are hypotheses to check, not results:
+requires twelve named tests. The user verified that this **MoveFileExW**
+suite passed in run `51657286598` (`dc9fdbb`), including the counterexample
+below. That run predates the handle-relative experiment.
 
 - Move to a free name and check identity, bytes and callback order. Inject
   empty and occupied destinations after the last absence check and verify
@@ -49,12 +51,57 @@ with absolute `/proc/self/fd/<wrapper>/<id>` and
 and `RENAME_NOREPLACE`, not the pinned handles as dirfd arguments. It does
 not condition the move on an expected source inode.
 
-Documentation alone proves neither a test result, full atomicity nor
-hardening. A separate candidate for review is a rename on the verified
-source handle using [FILE_RENAME_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
-with `ReplaceIfExists = FALSE`. Verify the Win32 entry point's actual
-root-relative behavior, required access, sharing, supported volumes and
-reparse handling before any implementation. Never substitute delete-first.
+### Windows handle-relative candidate — test only, no result yet
+
+`manager/version_stage/handle_rename.rs` probes
+[SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
+with `FileRenameInfo` (3), **not** `FileRenameInfoEx`. The
+[FILE_RENAME_INFO documentation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
+describes `ReplaceIfExists = FALSE` as an error for an existing target and
+`RootDirectory` as a directory handle for a relative name. These statements
+are not native test results or a proof of atomicity or race resistance.
+
+The test keeps the initial observation handles alive, then opens the actual
+source with `DELETE | FILE_READ_ATTRIBUTES` and the destination directory
+with list, traverse, add-subdirectory and read-attributes access. Both
+normally share read/write but not delete. It checks the opened objects,
+not just the spelling: directory, non-reparse leaf, NTFS/ReFS name, nonzero
+128-bit ID and matching volume/ID against each pin. It rechecks those same
+handles before the call. The bounded `repr(C)` request has a zeroed union,
+a borrowed root and one relative component. Length is in UTF-16 **bytes**
+excluding NUL; the buffer extends from the start through the terminator
+using the actual `FileName` offset. No path fallback, delete-first, retry
+with replacement, or close of a borrowed handle.
+
+Separate Windows CI filter:
+`services::server::manager::version_stage::handle_rename::tests::`.
+It requires **11 named tests**, none ignored. The expected observations are:
+
+- Correct layout, bounded names (including a surrogate pair), capability
+  refusals and a real move to a free name with the original directory ID.
+  Native rename calls run in a child test process with an empty disposable
+  CWD so an unexpected CWD-relative move cannot pass as root-relative.
+- Reject a byte-identical substitution before acquiring either endpoint,
+  exercise conflicting source access, and try competing path renames while
+  the handles are held. Two diagnostic controls deliberately allow delete
+  sharing on **one** endpoint: substitute the source after the final check,
+  or move the root and recreate its old name. Require the original objects,
+  not their replacements, to participate. These controls test object
+  selection, **not** permission to commit to a relocated server.
+- Inject an empty directory, populated directory, hard-linked file or
+  junction after observing absence. Require preservation of IDs and bytes,
+  then a free-name move on the same handles. Reject junctions and regular
+  files as directory endpoints. A blanket failure, missing junction support
+  or failure of a positive control is **not** accepted as no-replace evidence.
+
+The tests never publish metadata. A successful run would describe only
+the observed runner, architecture and filesystem, not both NTFS and ReFS;
+the name allowlist is not a locality or capability guarantee. There is no
+coverage claim for all ancestor reparse points, remote volumes, links or
+concurrent edits inside installer output, or the kernel's interleavings.
+The original server path/epoch, metadata CAS, cancellation, backup and
+recovery gates remain mandatory before production use. The existing version
+operation is neither redirected to this experiment nor disabled.
 
 **Resource gate:** the fixture alone owns its entire temporary tree. Its
 inner probe tries only checked empty-directory removal; even this is not a

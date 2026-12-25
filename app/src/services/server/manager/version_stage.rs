@@ -289,5 +289,8 @@ impl<'a> Stage<'a> {
     }
 }
 
+#[cfg(windows)]
+mod handle_rename;
+
 #[cfg(test)]
 mod tests;
