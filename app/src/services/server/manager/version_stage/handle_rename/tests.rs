@@ -139,6 +139,11 @@ impl Fixture {
 fn layout_and_relative_utf16_byte_count() {
     let pointer = size_of::<*mut c_void>();
     assert_eq!(size_of::<Key>(), 24);
+    assert_eq!(std::mem::align_of::<SdkRenameInfo>(), pointer);
+    assert_eq!(size_of::<SdkRenameInfo>(), 2 * pointer + 8);
+    assert_eq!(offset_of!(SdkRenameInfo, root), pointer);
+    assert_eq!(offset_of!(SdkRenameInfo, name_bytes), 2 * pointer);
+    assert_eq!(offset_of!(SdkRenameInfo, name), 2 * pointer + 4);
     assert_eq!(std::mem::align_of::<RenameInfo>(), pointer);
     assert_eq!(offset_of!(RenameInfo, root), pointer);
     assert_eq!(offset_of!(RenameInfo, name_bytes), 2 * pointer);
@@ -153,9 +158,10 @@ fn layout_and_relative_utf16_byte_count() {
         assert_eq!(request.name[units.len()], 0);
         assert_eq!(
             request.request_size() as usize,
-            2 * pointer + 4 + 2 * (units.len() + 1)
+            size_of::<SdkRenameInfo>() + 2 * units.len()
         );
-        assert!(request.request_size() as usize <= size_of::<RenameInfo>());
+        assert!(request.name[units.len()..].iter().all(|&unit| unit == 0));
+        assert!(request.request_size() as usize + 2 <= size_of::<RenameInfo>());
     }
     for bad in [
         "",
@@ -175,6 +181,12 @@ fn layout_and_relative_utf16_byte_count() {
         assert!(RenameInfo::encode(bad).is_err(), "{bad:?}");
     }
 }
+
+mod diagnostics;
+
+isolated!(win32_size_and_root_matrix_requires_verified_moves, {
+    diagnostics::run();
+});
 
 #[test]
 fn unsupported_missing_or_mismatched_identity_is_rejected() {

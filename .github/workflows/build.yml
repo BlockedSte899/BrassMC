@@ -349,13 +349,14 @@ jobs:
           if (@($run -cmatch $summary).Count -ne 1) {
             throw 'Expected all 12 Windows probe tests, none ignored'
           }
-      - name: Windows FileRenameInfo handle-relative capability (isolated test fixtures)
+      - name: Windows FileRenameInfo handle-relative capability and buffer diagnostics
         shell: pwsh
         timeout-minutes: 10
         run: |
           $filter = 'services::server::manager::version_stage::handle_rename::tests::'
           $expected = @(
             'layout_and_relative_utf16_byte_count'
+            'win32_size_and_root_matrix_requires_verified_moves'
             'unsupported_missing_or_mismatched_identity_is_rejected'
             'verified_source_moves_to_relative_unicode_leaf'
             'byte_identical_substitution_before_acquisition_rejects_both_endpoints'
@@ -376,9 +377,12 @@ jobs:
               throw "Missing passing native FileRenameInfo test: $test"
             }
           }
-          $summary = '^test result: ok\. 11 passed; 0 failed; 0 ignored; 0 measured;'
+          $summary = '^test result: ok\. 12 passed; 0 failed; 0 ignored; 0 measured;'
           if (@($run -cmatch $summary).Count -ne 1) {
-            throw 'Expected all 11 FileRenameInfo tests, none ignored'
+            throw 'Expected all 12 FileRenameInfo tests, none ignored'
+          }
+          if (@($run -cmatch '^RENAME_ABI ').Count -ne 1 -or @($run -cmatch '^RENAME_CELL ').Count -ne 20) {
+            throw 'Missing FileRenameInfo ABI or matrix observations'
           }
       - name: Install pinned standalone packager
         if: github.event_name != 'pull_request'

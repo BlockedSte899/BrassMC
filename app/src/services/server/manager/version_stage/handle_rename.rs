@@ -153,6 +153,19 @@ impl Pin {
     }
 }
 
+// Layout model only: windows 0.62.2 FILE_RENAME_INFO, with the four-byte
+// union represented by its Flags arm. sizeof includes FileName[1] and ABI
+// padding. Never pass this one-element type as a variable-length buffer.
+#[repr(C)]
+struct SdkRenameInfo {
+    replace_or_flags: u32,
+    root: *mut c_void,
+    name_bytes: u32,
+    name: [u16; 1],
+}
+
+const MAX_NAME_UNITS: usize = 255;
+
 // https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info
 // Use an inline bounded tail rather than casting an unaligned Vec<u8> or
 // indexing beyond a [u16; 1]. Zero the entire union, including Flags. Make
@@ -164,7 +177,8 @@ struct RenameInfo {
     reserved: u32,
     root: *mut c_void,
     name_bytes: u32,
-    name: [u16; 256],
+    // Space for all size controls, even sizeof(SDK) + bytes + one WCHAR.
+    name: [u16; MAX_NAME_UNITS + 3],
 }
 
 impl RenameInfo {
@@ -177,27 +191,36 @@ impl RenameInfo {
         if suffix.is_empty() || !suffix.chars().all(|c| c.is_alphanumeric() || c == '-') {
             return Err(ErrorKind::InvalidInput.into());
         }
+        Self::from_units(leaf.encode_utf16())
+    }
+
+    fn from_units(units: impl Iterator<Item = u16>) -> io::Result<Self> {
         let mut info = Self {
             replace_or_flags: 0,
             #[cfg(target_pointer_width = "64")]
             reserved: 0,
             root: null_mut(),
             name_bytes: 0,
-            name: [0; 256],
+            name: [0; MAX_NAME_UNITS + 3],
         };
-        for (index, unit) in leaf.encode_utf16().enumerate() {
-            if index >= info.name.len() - 1 {
+        for (index, unit) in units.enumerate() {
+            if unit == 0 || index >= MAX_NAME_UNITS {
                 return Err(ErrorKind::InvalidInput.into());
             }
             info.name[index] = unit;
             info.name_bytes += 2;
         }
+        if info.name_bytes == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         Ok(info)
     }
 
     fn request_size(&self) -> u32 {
-        // FileNameLength excludes the NUL; the input buffer includes it.
-        offset_of!(Self, name) as u32 + self.name_bytes + 2
+        // Diagnostic hypothesis, not an assertion about Win32's minimum.
+        // FileNameLength still excludes NUL. Supply two more initialized
+        // bytes than the db5ec2f offset + name_bytes + WCHAR request.
+        size_of::<SdkRenameInfo>() as u32 + self.name_bytes
     }
 }
 
@@ -226,7 +249,27 @@ impl Request {
     }
 
     fn rename_after_check(&self, leaf: &str, before_call: impl FnOnce()) -> io::Result<()> {
-        let mut info = RenameInfo::encode(leaf)?;
+        let info = RenameInfo::encode(leaf)?;
+        let size = info.request_size();
+        self.issue(info, size, true, before_call)
+    }
+
+    // Only the independent diagnostic matrix uses a null root. Never retry
+    // a failed handle-relative request with a different destination mode.
+    fn issue(
+        &self,
+        mut info: RenameInfo,
+        size: u32,
+        use_root: bool,
+        before_call: impl FnOnce(),
+    ) -> io::Result<()> {
+        let offset = offset_of!(RenameInfo, name);
+        let bytes = info.name_bytes as usize;
+        assert_eq!(info.replace_or_flags, 0);
+        assert!(bytes > 0 && bytes <= MAX_NAME_UNITS * 2 && bytes & 1 == 0);
+        assert_eq!(info.name[bytes / 2], 0);
+        assert!((offset + bytes..=offset + info.name.len() * 2).contains(&(size as usize)));
+        assert!(size as usize <= size_of::<RenameInfo>());
         let source = directory_key(&self.source.file)?;
         let root = directory_key(&self.root.file)?;
         distinct_same_volume(source, root)?;
@@ -234,17 +277,22 @@ impl Request {
             return Err(Error::other("handle identity changed"));
         }
         before_call();
-        info.root = self.root.file.as_raw_handle();
+        info.root = if use_root {
+            self.root.file.as_raw_handle()
+        } else {
+            null_mut()
+        };
         // SAFETY: both Files remain owned by &self through the synchronous
         // call. The raw root never escapes this stack frame. The aligned
         // repr(C) record contains the full initialized, terminated UTF-16
-        // tail covered by request_size. No ownership transfer or close.
+        // tail. Even the counted-only control has a physical trailing NUL.
+        // The checked size never reads tail padding. No ownership transfer.
         if unsafe {
             SetFileInformationByHandle(
                 self.source.file.as_raw_handle(),
                 FILE_RENAME_INFO,
                 (&info as *const RenameInfo).cast(),
-                info.request_size(),
+                size,
             )
         } == 0
         {

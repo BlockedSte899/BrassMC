@@ -51,7 +51,7 @@ with absolute `/proc/self/fd/<wrapper>/<id>` and
 and `RENAME_NOREPLACE`, not the pinned handles as dirfd arguments. It does
 not condition the move on an expected source inode.
 
-### Windows handle-relative candidate — test only, no result yet
+### Windows handle-relative candidate — test only, NTFS error 87
 
 `manager/version_stage/handle_rename.rs` probes
 [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
@@ -61,21 +61,80 @@ describes `ReplaceIfExists = FALSE` as an error for an existing target and
 `RootDirectory` as a directory handle for a relative name. These statements
 are not native test results or a proof of atomicity or race resistance.
 
+**Observed baseline (`db5ec2f`, user-supplied Windows CI logs):** 3 of 11
+tests passed and 8 failed. The layout model passed. Positive calls with a
+non-null root on NTFS returned `ERROR_INVALID_PARAMETER` (87), including
+the free-name controls. Failure on an occupied name in this run is **not**
+evidence of no-replace. This does not identify which parameter was rejected,
+which layer rejected it, or whether handle-relative rename is impossible.
+
+**ABI audit, not a fresh documentation lookup.** The locally cached
+`windows` 0.62.2 `Win32::Storage::FileSystem` binding declares `kernel32`
+`SetFileInformationByHandle(HANDLE, FILE_INFO_BY_HANDLE_CLASS, const void*,
+u32) -> BOOL` with system calling convention. The class and BOOL wrappers
+are i32; HANDLE wraps a pointer. The binding's `FILE_RENAME_INFO` starts
+with a union (`ReplaceIfExists` / 32-bit `Flags`), then HANDLE, a u32 byte
+count and `WCHAR[1]`. The probe zeroes the entire union. Expected `repr(C)`
+offsets and sizes, in bytes (only the runner's layout is tested):
+
+| Pointer / alignment | Root | Length | FileName offset O | One-WCHAR struct S |
+| --- | --- | --- | --- | --- |
+| 8 | 8 | 16 | 20 | 24 |
+| 4 | 4 | 8 | 12 | 16 |
+
+The cached `Wdk::Storage::FileSystem` declaration is **different**:
+`ntdll!NtSetInformationFile(HANDLE, IO_STATUS_BLOCK*, const void*, u32,
+FILE_INFORMATION_CLASS) -> NTSTATUS`, `FileRenameInformation` **10**, not
+Win32 class **3**. Its `FILE_RENAME_INFORMATION` has a similar field layout.
+This does **not** establish that the Win32 wrapper forwards a non-null
+root unchanged, that either API accepts the same length, or that a Win32
+error is a native status. No native NT call or class substitution here.
+The current official wrapper/native semantics, including completion and
+buffer lifetime, have not been independently verified offline. Review those
+before considering any separate native comparison.
+
 The test keeps the initial observation handles alive, then opens the actual
 source with `DELETE | FILE_READ_ATTRIBUTES` and the destination directory
 with list, traverse, add-subdirectory and read-attributes access. Both
 normally share read/write but not delete. It checks the opened objects,
 not just the spelling: directory, non-reparse leaf, NTFS/ReFS name, nonzero
 128-bit ID and matching volume/ID against each pin. It rechecks those same
-handles before the call. The bounded `repr(C)` request has a zeroed union,
-a borrowed root and one relative component. Length is in UTF-16 **bytes**
-excluding NUL; the buffer extends from the start through the terminator
-using the actual `FileName` offset. No path fallback, delete-first, retry
-with replacement, or close of a borrowed handle.
+handles before the call. The strict tests still use a borrowed root and a
+single relative component. `FileNameLength` **N** counts UTF-16 **bytes**
+excluding NUL, including both units in a surrogate pair. The independent
+fourth argument `dwBufferSize` now uses **S + N**, two initialized bytes
+more than the original **O + N + 2**. This tests a possible size check,
+not a claim about the minimum. No path fallback, delete-first, replacement
+retry, or close of a borrowed handle.
+
+**New diagnostics, not yet run.** `RENAME_ABI` reports the measured layout.
+`RENAME_CELL` reports one of **20** independent calls, each with fresh
+temporary fixtures, a verified source handle, zero replacement flags,
+byte count, supplied buffer size and raw Win32 error (`None` on success).
+The four sizes are `O + N`, `O + N + 2`, `S + N`, `S + N + 2`. All have
+initialized storage through a physical NUL even in the counted-only case.
+The five cells at each size are:
+
+- Held root + relative leaf, free and occupied (pinned empty directory).
+- Null root + absolute local temporary destination, free and occupied.
+  This is a Win32 source-handle control, **never** a substitute for an
+  anchored destination or a retry on the same fixture.
+- Null root + the same bare leaf, with a pinned CWD decoy. This distinguishes
+  possible bare-name handling from the non-null root case. A same-parent
+  move here is diagnostic only. The decoy must remain intact in every cell.
+
+Both free-name `S + N` controls must move the original object. Occupied
+controls must preserve both objects and reject the move; 87 is not accepted
+for these `S + N` cells. Other errors are logged, not classified as proof
+of collision semantics. A size-dependent change suggests length validation.
+Success only for absolute destinations points toward name/root handling;
+failure across all shapes leaves common request/access issues open. Neither
+outcome by itself distinguishes Win32 preprocessing from filesystem rejection.
 
 Separate Windows CI filter:
 `services::server::manager::version_stage::handle_rename::tests::`.
-It requires **11 named tests**, none ignored. The expected observations are:
+It requires **12 named tests**, none ignored: the matrix above plus the
+original 11, retaining their positive handle-relative requirements:
 
 - Correct layout, bounded names (including a surrogate pair), capability
   refusals and a real move to a free name with the original directory ID.
