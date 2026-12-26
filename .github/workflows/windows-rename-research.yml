@@ -1,0 +1,125 @@
+name: Windows rename research
+
+on:
+  push:
+    branches: [ui-motion-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rename-research:
+    # Also restrict manual dispatch: no main, tags or release builds.
+    if: github.ref == 'refs/heads/ui-motion-ci'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the library test harness without running tests
+        run: cargo test --locked --lib --no-run
+
+      - name: Windows FileRenameInfo handle-relative capability and buffer diagnostics
+        id: win32_rename
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $filter = 'services::server::manager::version_stage::handle_rename::tests::'
+          $expected = @(
+            'layout_and_relative_utf16_byte_count'
+            'win32_size_and_root_matrix_requires_verified_moves'
+            'unsupported_missing_or_mismatched_identity_is_rejected'
+            'verified_source_moves_to_relative_unicode_leaf'
+            'byte_identical_substitution_before_acquisition_rejects_both_endpoints'
+            'held_source_and_root_block_external_moves_not_handle_commit'
+            'existing_deny_delete_conflicts_before_commit'
+            'movable_source_control_ignores_byte_identical_last_moment_swap'
+            'movable_root_control_uses_original_not_reused_spelling'
+            'late_empty_and_occupied_targets_survive_with_pinned_ids'
+            'hardlink_is_neither_directory_endpoint_nor_replaceable_target'
+            'junction_is_neither_directory_endpoint_nor_replaceable_target'
+          )
+          $log = "$env:RUNNER_TEMP/win32-rename.log"
+          try {
+            & cargo test --locked --lib $filter -- --ignored --test-threads=1 --format pretty --color never --show-output > $log 2>&1
+            $status = $LASTEXITCODE
+          } finally {
+            $run = @(Get-Content -LiteralPath $log)
+            $run
+          }
+          if ($status -ne 0) { exit $status }
+          foreach ($test in $expected) {
+            if ($run -cnotcontains "test ${filter}${test} ... ok") {
+              throw "Missing passing native FileRenameInfo test: $test"
+            }
+          }
+          $summary = '^test result: ok\. 12 passed; 0 failed; 0 ignored; 0 measured;'
+          if (@($run -cmatch $summary).Count -ne 1) {
+            throw 'Expected all 12 FileRenameInfo tests, none ignored'
+          }
+          if (@($run -cmatch '^RENAME_ABI ').Count -ne 1 -or @($run -cmatch '^RENAME_CELL ').Count -ne 20) {
+            throw 'Missing FileRenameInfo ABI or matrix observations'
+          }
+
+      - name: Windows rename source and destination access comparison (isolated fixtures)
+        id: rename_comparison
+        if: ${{ !cancelled() && (steps.win32_rename.outcome == 'success' || steps.win32_rename.outcome == 'failure') }}
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $filter = 'services::server::manager::version_stage::handle_rename::native::comparison::'
+          $expected = @(
+            'free_requires_original_directory_move'
+            'late_empty_requires_collision'
+            'late_populated_requires_collision'
+          )
+          $log = "$env:RUNNER_TEMP/rename-comparison.log"
+          try {
+            & cargo test --locked --lib $filter -- --ignored --test-threads=1 --format pretty --color never --show-output > $log 2>&1
+            $status = $LASTEXITCODE
+          } finally {
+            $run = @(Get-Content -LiteralPath $log)
+            $run
+          }
+          if ($status -ne 0) { exit $status }
+          foreach ($test in $expected) {
+            if ($run -cnotcontains "test ${filter}${test} ... ok") {
+              throw "Missing passing rename comparison test: $test"
+            }
+          }
+          $summary = '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured;'
+          if (@($run -cmatch $summary).Count -ne 1) {
+            throw 'Expected all 3 rename comparison tests, none ignored'
+          }
+          $cells = @($run -cmatch '^RENAME_COMPARE ')
+          if ($cells.Count -ne 60) { throw "Expected 60 rename results, got $($cells.Count)" }
+          $profiles = 'PathWin32','PathSynchronizeWin32','RelativeSyncWin32','RelativeSyncNt','RelativeAsyncNt'
+          foreach ($profileName in $profiles) {
+            foreach ($mask in '0xa0','0xa1','0xa4','0xa5') {
+              foreach ($destination in 'Free','Empty','Populated') {
+                $key = " profile=$profileName root=$mask destination=$destination "
+                if (@($cells -cmatch $key).Count -ne 1) {
+                  throw "Missing or duplicate rename result:$key"
+                }
+              }
+            }
+          }
+
+      - name: Preserve Win32 diagnostics
+        if: ${{ !cancelled() && (steps.win32_rename.outcome == 'success' || steps.win32_rename.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: brassmc-windows-win32-rename
+          path: ${{ runner.temp }}/win32-rename.log
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve comparison diagnostics
+        if: ${{ !cancelled() && (steps.rename_comparison.outcome == 'success' || steps.rename_comparison.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: brassmc-windows-rename-comparison
+          path: ${{ runner.temp }}/rename-comparison.log
+          if-no-files-found: error
+          retention-days: 7

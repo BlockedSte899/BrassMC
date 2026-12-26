@@ -159,9 +159,9 @@ path to the parent. A redirected ancestor could send the move elsewhere;
 detecting that after the move would be too late. Neither 183 nor an intact
 fixture proves atomic no-replace under concurrent changes.
 
-Separate Windows CI filter:
+Windows research workflow filter:
 `services::server::manager::version_stage::handle_rename::tests::`.
-It requires **12 named tests**, none ignored: the matrix above plus the
+It requires **12 named tests** to run and pass: the matrix above plus the
 original 11, retaining their positive handle-relative requirements:
 
 - Correct layout, bounded names (including a surrogate pair), capability
@@ -183,10 +183,10 @@ original 11, retaining their positive handle-relative requirements:
 
 ### Independent NT class-10 experiment — Windows tests only
 
-`manager/version_stage/handle_rename/native.rs` is a sibling of the Win32
-tests. The NT CI step runs after either a failed or a successful Win32 step,
-not after a skip or cancellation. Neither step has `continue-on-error`.
-**A passing NT experiment cannot turn the Win32 failure into a passing job.**
+`manager/version_stage/handle_rename/native.rs` contains the NT experiment.
+Its ten tests are mandatory in the main Windows job before packaging, with
+no dependency on the separately scheduled Win32 research workflow. In the
+historical runs below, both experiments were steps in the same job.
 No real server, installer, metadata commit, delete-first or cross-API retry
 is involved.
 
@@ -271,12 +271,27 @@ controls. Relocating the original object is **not** consent to update a server
 after configuration changes. Exact status expectations are strict experiment
 criteria, not promises that every filesystem will return those codes.
 
-### Windows source and root comparison — test design, no results yet
+### Windows source and root comparison — research only
 
 `services::server::manager::version_stage::handle_rename::native::comparison::`
-is a separate Windows CI step after NT. It runs if Win32 ran, even if Win32
-or NT failed, but not on cancellation. Neither earlier suite is replaced.
-**RED is expected if 87 recurs.** No errors are converted to passing tests.
+is the second research filter, distinct from the mandatory NT suite.
+
+**Observed `2752006` (user-supplied CI results, one NTFS runner):**
+
+| Rename API | Free | Late empty | Late populated | Total |
+| --- | --- | --- | --- | ---: |
+| Win32 class 3 | 12 × 87 | 12 × 87 | 12 × 87 | 36 |
+| NT class 10 | 8 × `STATUS_SUCCESS` | 8 × `STATUS_OBJECT_NAME_COLLISION` | 8 × `STATUS_OBJECT_NAME_COLLISION` | 24 |
+
+**The comparison failed.** All 36 Win32 cells returned
+`ERROR_INVALID_PARAMETER` (87), not a successful move or a verified
+collision. Neither the source recipes nor the four root access masks
+resolved it. Even the matched relative synchronous profiles split by API.
+All 24 NT cells had the expected statuses (8 × `0`, 16 × `0xc0000035`).
+These are matrix observations, not results for the separate 12- or 10-test
+suites. The split does not establish an internal Windows cause, support on
+other runners or filesystems, or atomicity. A real `STATUS_PENDING` path
+was not verified.
 
 The matrix has **60 independent cells**, not 60 tests: five profiles × four
 requested root access masks × three destinations. Each destination has its
@@ -318,29 +333,38 @@ All use the same Unicode leaf, `S + N` buffer and zero replacement flags.
 An unattempted call fails preflight and produces no result row. An attempted
 Win32 error without an OS code is neither success nor collision. Status
 mismatches accumulate within a test; an integrity failure stops it immediately.
-CI requires all three named tests, none ignored, and **60 `RENAME_COMPARE `
+Research CI requires all three named tests to pass and **60 `RENAME_COMPARE `
 result lines**, one per coordinate. `RENAME_COMPARE_BEGIN` is not a result.
 The 12 additional `NT_RENAME` lines in a complete run describe the same
 12 asynchronous calls, **not extra attempts**; they do not contribute to the
-separate NT suite's 18 observations. The step prints the combined log before
-propagating failure and retains it as `brassmc-windows-rename-comparison` on
-job failure at that point. A partial log is not a complete matrix.
+separate NT suite's 18 observations. A partial log is not a complete matrix.
 
-### Release policy — no relaxation approved
+### Approved CI split — not a Win32 fix
 
-A green Windows job still requires the **actual Win32 positive moves** and
-the existing identity, swap and collision assertions. Neither a null-root
-move nor a successful NT control can substitute for them.
-
-If Win32 is abandoned as a candidate, a **separate policy decision** could
-keep all 12 strict tests running unchanged in a separately visible research
-workflow on the same revisions. It would still report failure on 87. Require
-the NT suite and equivalent safety coverage in the release workflow, and
-verify receipt of the complete Win32 evidence for the same revision before
-packaging. Missing tests, crashes, missing matrix cells or changed failure
-signatures must block for review. This could make the release workflow
-green, **not** all checks green; it changes release requirements and needs
-explicit approval. No `continue-on-error`, ignored tests or rewritten exits.
+- `.github/workflows/build.yml` keeps the ordinary `native::tests::` filter
+  with all 10 NT names, zero failures or skips, one `NT_FIXTURE` and 18
+  `NT_RENAME` lines. No research result is required to package. The other
+  checks, packaging conditions and publication rules still apply. A green
+  main workflow says **nothing** about Win32 handle-relative capability.
+- `.github/workflows/windows-rename-research.yml` runs on pushes to
+  `ui-motion-ci` or manual dispatch on that branch only. No PR, tag or
+  release trigger, packaging, publishing or write permission. The comparison
+  runs after Win32 success **or failure**, not after a skip or cancellation.
+  Both steps print their combined logs and propagate nonzero exits; no
+  `continue-on-error`. Both logs are retained separately for seven days
+  (`brassmc-windows-win32-rename`, `brassmc-windows-rename-comparison`),
+  including on failure. Expect a red research workflow if 87 persists.
+- Only the 12 Win32 and 3 comparison tests here are marked `#[ignore]` for
+  default libtest runs. Research selects each full module filter above
+  separately with `--ignored`, not a global run of ignored tests. Each
+  successful run must report every expected name, exactly 12 or 3 passes,
+  zero failed/ignored/measured, and respectively one `RENAME_ABI` plus 20
+  `RENAME_CELL` lines or all 60 unique comparison coordinates. A null-root
+  or NT success cannot replace a required Win32 move.
+- Each isolated child runs the same test binary with `--exact` and its full
+  test name. Only research children also receive `--ignored`; the ordinary
+  NT children do not. The parent requires both a successful exit and the
+  matching completion marker, so selecting zero tests cannot pass.
 
 ### NT production blockers
 

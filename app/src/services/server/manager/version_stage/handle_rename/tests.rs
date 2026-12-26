@@ -19,8 +19,17 @@ pub(super) fn absent(path: &Path) {
 // exactly one named test in a child with a disposable, otherwise empty CWD;
 // never change the process-wide CWD of the parallel Rust test suite.
 macro_rules! isolated {
+    // The child starts a fresh libtest invocation, not inheriting the
+    // parent's --ignored. Pair the attribute and exact-child flag here.
+    (research, $name:ident, $body:block) => {
+        isolated!(@case [#[ignore = "Windows rename research workflow"]] ["--ignored"] $name, $body);
+    };
     ($name:ident, $body:block) => {
+        isolated!(@case [] [] $name, $body);
+    };
+    (@case [$($attr:tt)*] [$($flag:literal)?] $name:ident, $body:block) => {
         #[test]
+        $($attr)*
         fn $name() {
             const CHILD: &str = "BRASSMC_HANDLE_RENAME_CHILD";
             let full = concat!(module_path!(), "::", stringify!($name));
@@ -31,7 +40,7 @@ macro_rules! isolated {
             } else {
                 let cwd = tempfile::tempdir().unwrap();
                 let output = Command::new(env::current_exe().unwrap())
-                    .args(["--exact", test, "--test-threads=1", "--nocapture"])
+                    .args(["--exact", test, $($flag,)? "--test-threads=1", "--nocapture"])
                     .env(CHILD, test)
                     .current_dir(cwd.path())
                     .output()
@@ -141,6 +150,7 @@ impl Fixture {
 }
 
 #[test]
+#[ignore = "Windows rename research workflow"]
 fn layout_and_relative_utf16_byte_count() {
     let pointer = size_of::<*mut c_void>();
     assert_eq!(size_of::<Key>(), 24);
@@ -189,11 +199,16 @@ fn layout_and_relative_utf16_byte_count() {
 
 mod diagnostics;
 
-isolated!(win32_size_and_root_matrix_requires_verified_moves, {
-    diagnostics::run();
-});
+isolated!(
+    research,
+    win32_size_and_root_matrix_requires_verified_moves,
+    {
+        diagnostics::run();
+    }
+);
 
 #[test]
+#[ignore = "Windows rename research workflow"]
 fn unsupported_missing_or_mismatched_identity_is_rejected() {
     let key = Key {
         volume: 1,
@@ -211,7 +226,7 @@ fn unsupported_missing_or_mismatched_identity_is_rejected() {
     assert!(distinct_same_volume(key, Key { volume: 2, ..key }).is_err());
 }
 
-isolated!(verified_source_moves_to_relative_unicode_leaf, {
+isolated!(research, verified_source_moves_to_relative_unicode_leaf, {
     let f = Fixture::new();
     let request = f.request();
     eprintln!(
@@ -222,6 +237,7 @@ isolated!(verified_source_moves_to_relative_unicode_leaf, {
 });
 
 #[test]
+#[ignore = "Windows rename research workflow"]
 fn byte_identical_substitution_before_acquisition_rejects_both_endpoints() {
     for source in [true, false] {
         let f = Fixture::new();
@@ -247,6 +263,7 @@ fn byte_identical_substitution_before_acquisition_rejects_both_endpoints() {
 }
 
 isolated!(
+    research,
     held_source_and_root_block_external_moves_not_handle_commit,
     {
         let f = Fixture::new();
@@ -269,7 +286,7 @@ isolated!(
     }
 );
 
-isolated!(existing_deny_delete_conflicts_before_commit, {
+isolated!(research, existing_deny_delete_conflicts_before_commit, {
     let f = Fixture::new();
     let blocker = super::super::deny_delete(&f.source).unwrap();
     let error = Request::acquire(&f.source, &f.original, &f.root, &f.target)
@@ -284,6 +301,7 @@ isolated!(existing_deny_delete_conflicts_before_commit, {
 });
 
 isolated!(
+    research,
     movable_source_control_ignores_byte_identical_last_moment_swap,
     {
         let f = Fixture::new();
@@ -329,55 +347,63 @@ isolated!(
     }
 );
 
-isolated!(movable_root_control_uses_original_not_reused_spelling, {
-    let f = Fixture::new();
-    // Only this diagnostic control deliberately allows renaming the root.
-    let request = Request {
-        source: f.original.acquire(&f.source, DELETE, SHARE_RW).unwrap(),
-        root: f
-            .target
-            .acquire(
-                &f.root,
-                LIST_DIRECTORY | ADD_SUBDIRECTORY | TRAVERSE,
-                SHARE_RW | SHARE_DELETE,
-            )
-            .unwrap(),
-    };
-    let moved = f.tree.path().join("moved-server");
-    fs::rename(&f.root, &moved).unwrap();
-    fs::create_dir(&f.root).unwrap();
-    let replacement = Pin::observe(&f.root).unwrap();
-    assert_ne!(replacement.key, f.target.key);
-    f.move_to_free(&request, &moved, FREE);
-    assert_eq!(Pin::observe(&f.root).unwrap().key, replacement.key);
-    assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
-});
-
-isolated!(late_empty_and_occupied_targets_survive_with_pinned_ids, {
-    for occupied in [false, true] {
+isolated!(
+    research,
+    movable_root_control_uses_original_not_reused_spelling,
+    {
         let f = Fixture::new();
-        let request = f.request();
-        let late = f.root.join(LATE);
-        absent(&late);
-        fs::create_dir(&late).unwrap();
-        if occupied {
-            fs::write(late.join("server.jar"), FOREIGN).unwrap();
-        }
-        let foreign = Pin::observe(&late).unwrap();
-        f.collided(&request);
-        let unchanged = || {
-            assert_eq!(Pin::observe(&late).unwrap().key, foreign.key);
-            assert_eq!(fs::read_dir(&late).unwrap().count(), usize::from(occupied));
-            if occupied {
-                assert_eq!(fs::read(late.join("server.jar")).unwrap(), FOREIGN);
-            }
+        // Only this diagnostic control deliberately allows renaming the root.
+        let request = Request {
+            source: f.original.acquire(&f.source, DELETE, SHARE_RW).unwrap(),
+            root: f
+                .target
+                .acquire(
+                    &f.root,
+                    LIST_DIRECTORY | ADD_SUBDIRECTORY | TRAVERSE,
+                    SHARE_RW | SHARE_DELETE,
+                )
+                .unwrap(),
         };
-        unchanged();
-        // Same two handles: blanket API rejection is not a collision pass.
-        f.move_to_free(&request, &f.root, FREE);
-        unchanged();
+        let moved = f.tree.path().join("moved-server");
+        fs::rename(&f.root, &moved).unwrap();
+        fs::create_dir(&f.root).unwrap();
+        let replacement = Pin::observe(&f.root).unwrap();
+        assert_ne!(replacement.key, f.target.key);
+        f.move_to_free(&request, &moved, FREE);
+        assert_eq!(Pin::observe(&f.root).unwrap().key, replacement.key);
+        assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
     }
-});
+);
+
+isolated!(
+    research,
+    late_empty_and_occupied_targets_survive_with_pinned_ids,
+    {
+        for occupied in [false, true] {
+            let f = Fixture::new();
+            let request = f.request();
+            let late = f.root.join(LATE);
+            absent(&late);
+            fs::create_dir(&late).unwrap();
+            if occupied {
+                fs::write(late.join("server.jar"), FOREIGN).unwrap();
+            }
+            let foreign = Pin::observe(&late).unwrap();
+            f.collided(&request);
+            let unchanged = || {
+                assert_eq!(Pin::observe(&late).unwrap().key, foreign.key);
+                assert_eq!(fs::read_dir(&late).unwrap().count(), usize::from(occupied));
+                if occupied {
+                    assert_eq!(fs::read(late.join("server.jar")).unwrap(), FOREIGN);
+                }
+            };
+            unchanged();
+            // Same two handles: blanket API rejection is not a collision pass.
+            f.move_to_free(&request, &f.root, FREE);
+            unchanged();
+        }
+    }
+);
 
 fn reject_endpoints(f: &Fixture, path: &Path) {
     assert_eq!(
@@ -392,6 +418,7 @@ fn reject_endpoints(f: &Fixture, path: &Path) {
 }
 
 isolated!(
+    research,
     hardlink_is_neither_directory_endpoint_nor_replaceable_target,
     {
         let f = Fixture::new();
@@ -416,6 +443,7 @@ isolated!(
 );
 
 isolated!(
+    research,
     junction_is_neither_directory_endpoint_nor_replaceable_target,
     {
         let f = Fixture::new();

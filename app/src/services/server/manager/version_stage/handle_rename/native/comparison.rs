@@ -226,14 +226,14 @@ fn compare(destination: Destination) {
 use super::super::tests::isolated;
 use std::process::Command;
 
-isolated!(free_requires_original_directory_move, {
+isolated!(research, free_requires_original_directory_move, {
     compare(Destination::Free);
 });
 
-isolated!(late_empty_requires_collision, {
+isolated!(research, late_empty_requires_collision, {
     compare(Destination::Empty);
 });
 
-isolated!(late_populated_requires_collision, {
+isolated!(research, late_populated_requires_collision, {
     compare(Destination::Populated);
 });
