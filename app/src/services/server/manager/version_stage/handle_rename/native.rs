@@ -10,6 +10,7 @@ const SUCCESS: i32 = 0;
 const PENDING: i32 = 0x103;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_DIRECTORY_FILE: u32 = 1;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const OBJ_DONT_REPARSE: u32 = 0x1000;
 const FILE_RENAME_INFORMATION: i32 = 10;
 const WAIT_OBJECT_0: u32 = 0;
@@ -112,9 +113,14 @@ fn completion(
     (status != PENDING).then_some(status)
 }
 
+enum CandidateIo {
+    Async,
+    Sync,
+}
+
 // Use only a single simple name beneath the fixture's open staging parent.
 // No DOS-to-NT path conversion, create disposition or inherited handle.
-fn open_candidate(parent: &File, sharing: u32) -> Result<OwnedHandle, String> {
+fn open_candidate(parent: &File, sharing: u32, mode: CandidateIo) -> Result<OwnedHandle, String> {
     let units: Vec<_> = CANDIDATE_LEAF.encode_utf16().collect();
     let name = UnicodeString::from_terminated(&units).ok_or("invalid NT source name buffer")?;
     let attributes = ObjectAttributes {
@@ -127,10 +133,14 @@ fn open_candidate(parent: &File, sharing: u32) -> Result<OwnedHandle, String> {
     };
     let mut iosb = IoStatusBlock::new();
     let mut raw = null_mut();
+    let options = match mode {
+        CandidateIo::Async => FILE_DIRECTORY_FILE,
+        CandidateIo::Sync => FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+    };
     // SAFETY: the borrowed directory, counted UTF-16, all input records
     // and both distinct writable outputs remain live for NtOpenFile.
-    // Neither FILE_SYNCHRONOUS_IO flag: the returned file object is
-    // asynchronous, private and waitable (SYNCHRONIZE).
+    // Both modes request SYNCHRONIZE. Only the private async source
+    // may enter NativeRequest's file-object wait.
     let status = unsafe {
         NtOpenFile(
             &raw mut raw,
@@ -138,7 +148,7 @@ fn open_candidate(parent: &File, sharing: u32) -> Result<OwnedHandle, String> {
             &attributes,
             &raw mut iosb,
             sharing,
-            FILE_DIRECTORY_FILE,
+            options,
         )
     };
     if status == PENDING {
@@ -205,7 +215,7 @@ impl NativeRequest {
         let parent =
             open(f.source.parent().unwrap(), TRAVERSE, SHARE_RW).map_err(|e| e.to_string())?;
         directory_key(&parent).map_err(|e| e.to_string())?;
-        let source = open_candidate(&parent, source_share)?;
+        let source = open_candidate(&parent, source_share, CandidateIo::Async)?;
         check_source(&source, f.original.key)?;
         // FILE_RENAME_INFORMATION's sharing example: traverse + read
         // attributes. The target ACL must still permit creating the entry.
@@ -275,4 +285,5 @@ impl NativeRequest {
     }
 }
 
+mod comparison;
 mod tests;

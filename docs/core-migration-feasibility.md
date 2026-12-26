@@ -51,7 +51,7 @@ with absolute `/proc/self/fd/<wrapper>/<id>` and
 and `RENAME_NOREPLACE`, not the pinned handles as dirfd arguments. It does
 not condition the move on an expected source inode.
 
-### Windows handle-relative candidate — test only, NTFS error 87
+### Win32 class-3 candidate — test only, NTFS error 87
 
 `manager/version_stage/handle_rename.rs` probes
 [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
@@ -123,6 +123,10 @@ both `HeldRoot` cells failed its `S + N` requirement. The other three sizes
 were recorded, not counted as additional tests. The two `S + N` failures
 do not mean the other sizes worked.
 
+**Repeat (`5e52b57`, user-reported CI): Win32 still failed, 3/12 passed,
+9 failed.** The non-null `RootDirectory` requests again returned 87. The
+separate NT result below does not satisfy any Win32 positive control.
+
 **Matrix design.** `RENAME_ABI` reports the measured layout.
 `RENAME_CELL` reports one of **20** independent calls, each with fresh
 temporary fixtures, a verified source handle, zero replacement flags,
@@ -177,7 +181,7 @@ original 11, retaining their positive handle-relative requirements:
   files as directory endpoints. A blanket failure, missing junction support
   or failure of a positive control is **not** accepted as no-replace evidence.
 
-### Independent NT class-10 experiment — Windows tests only, not yet run
+### Independent NT class-10 experiment — Windows tests only
 
 `manager/version_stage/handle_rename/native.rs` is a sibling of the Win32
 tests. The NT CI step runs after either a failed or a successful Win32 step,
@@ -185,6 +189,26 @@ not after a skip or cancellation. Neither step has `continue-on-error`.
 **A passing NT experiment cannot turn the Win32 failure into a passing job.**
 No real server, installer, metadata commit, delete-first or cross-API retry
 is involved.
+
+**Observed `5e52b57` (user-supplied CI results): NT step passed 10/10**,
+`NT_FIXTURE fs=NTFS pointer=8`. The identity and content assertions passed.
+There were **18 `NT_RENAME` observations**, not 18 tests:
+
+| Count | Returned and final NTSTATUS | Fixture outcome |
+| ---: | --- | --- |
+| 11 | `0x00000000 STATUS_SUCCESS` | Moves to free names, including positive controls |
+| 6 | `0xc0000035 STATUS_OBJECT_NAME_COLLISION` | Four late directory cases (empty/populated × pin held/released), one hard link and one junction |
+| 1 | `0xc0000022 STATUS_ACCESS_DENIED` | Open child file; the move after closing it succeeded |
+
+All 18 calls returned immediately with `returned == final`. **No
+`STATUS_PENDING` was observed.** On this branch `final` is the return value,
+not a second measurement from the status block. The model test exercised
+completion decisions; the run did not exercise a real pending wait, timeout
+or failed wait. Errors during open are not rename observations.
+
+**Overall Windows job: failed.** GitHub reported the other jobs successful
+and Windows packaging skipped. No packaging or release result can be inferred
+from the NT step.
 
 Microsoft Learn contracts reviewed for this experiment:
 
@@ -247,14 +271,103 @@ controls. Relocating the original object is **not** consent to update a server
 after configuration changes. Exact status expectations are strict experiment
 criteria, not promises that every filesystem will return those codes.
 
-The tests never publish metadata. A successful run would describe only
-the observed runner, architecture and filesystem, not both NTFS and ReFS;
-the name allowlist is not a locality or capability guarantee. There is no
-coverage claim for all ancestor reparse points, remote volumes, links or
-concurrent edits inside installer output, or the kernel's interleavings.
-The original server path/epoch, metadata CAS, cancellation, backup and
-recovery gates remain mandatory before production use. The existing version
-operation is neither redirected to this experiment nor disabled.
+### Windows source and root comparison — test design, no results yet
+
+`services::server::manager::version_stage::handle_rename::native::comparison::`
+is a separate Windows CI step after NT. It runs if Win32 ran, even if Win32
+or NT failed, but not on cancellation. Neither earlier suite is replaced.
+**RED is expected if 87 recurs.** No errors are converted to passing tests.
+
+The matrix has **60 independent cells**, not 60 tests: five profiles × four
+requested root access masks × three destinations. Each destination has its
+own child process; each cell has a fresh temporary tree, source and handles
+and makes one rename attempt after preflight. No retry or cross-API fallback.
+
+| Profile | Source open | Rename |
+| --- | --- | --- |
+| `PathWin32` | Original path open, delete + read attributes | Win32 class 3 |
+| `PathSynchronizeWin32` | Same, explicitly request `SYNCHRONIZE` too | Win32 class 3 |
+| `RelativeSyncWin32` | Relative `NtOpenFile`, synchronous non-alertable | Win32 class 3 |
+| `RelativeSyncNt` | Same synchronous relative recipe | NT class 10 |
+| `RelativeAsyncNt` | Relative `NtOpenFile`, asynchronous | NT class 10 |
+
+The relative opens request delete, read attributes and `SYNCHRONIZE`.
+Changing from path to relative open changes **multiple parameters**: API,
+parent-relative lookup, directory and reparse options. This is not a test
+of one flag. Requested masks do not measure granted access. The matched
+synchronous rows compare rename APIs on equivalent fixtures, not the same
+objects. A split cannot identify the internal layer rejecting a request.
+Only the asynchronous row uses the NT wait protocol above. Unexpected pending
+on synchronous NT rename aborts the child without waiting or unwinding.
+
+Within a profile, vary only the verified non-null destination root's requested
+access: traverse + read attributes (`0xa0`), plus list (`0xa1`), add-subdirectory
+(`0xa4`) or both (`0xa5`). Both request handles share read/write, not delete.
+All use the same Unicode leaf, `S + N` buffer and zero replacement flags.
+
+- `free_requires_original_directory_move`: require success and the original
+  directory ID and bytes at the intended destination, not the CWD or sibling.
+- `late_empty_requires_collision` and `late_populated_requires_collision`:
+  create the target after preflight. Record its ID but **release its pin
+  before rename** to avoid an open target handle blocking replacement. The
+  source and root pins remain live. Require Win32 183 or NT `0xc0000035`
+  respectively by API, plus unchanged source, target ID, contents and server
+  data. A sampled target ID is not a continuous identity guarantee or proof
+  of atomicity. These exact codes are experiment criteria, not universal.
+
+An unattempted call fails preflight and produces no result row. An attempted
+Win32 error without an OS code is neither success nor collision. Status
+mismatches accumulate within a test; an integrity failure stops it immediately.
+CI requires all three named tests, none ignored, and **60 `RENAME_COMPARE `
+result lines**, one per coordinate. `RENAME_COMPARE_BEGIN` is not a result.
+The 12 additional `NT_RENAME` lines in a complete run describe the same
+12 asynchronous calls, **not extra attempts**; they do not contribute to the
+separate NT suite's 18 observations. The step prints the combined log before
+propagating failure and retains it as `brassmc-windows-rename-comparison` on
+job failure at that point. A partial log is not a complete matrix.
+
+### Release policy — no relaxation approved
+
+A green Windows job still requires the **actual Win32 positive moves** and
+the existing identity, swap and collision assertions. Neither a null-root
+move nor a successful NT control can substitute for them.
+
+If Win32 is abandoned as a candidate, a **separate policy decision** could
+keep all 12 strict tests running unchanged in a separately visible research
+workflow on the same revisions. It would still report failure on 87. Require
+the NT suite and equivalent safety coverage in the release workflow, and
+verify receipt of the complete Win32 evidence for the same revision before
+packaging. Missing tests, crashes, missing matrix cells or changed failure
+signatures must block for review. This could make the release workflow
+green, **not** all checks green; it changes release requirements and needs
+explicit approval. No `continue-on-error`, ignored tests or rewritten exits.
+
+### NT production blockers
+
+- **Completion and ownership:** the disposable child's abort policy is not
+  an application error path. Before integration, demonstrate a real pending
+  completion or establish a separately reviewed synchronous protocol. For
+  asynchronous I/O, keep one exclusive operation owner off the UI thread,
+  with stable buffers, both handles and the server lease until definitive
+  completion. Exercise delayed success/error, timeout, failed wait, shutdown
+  and cancellation. A timeout or cancellation request is not completion.
+  Never free or reuse outstanding storage, start a second operation on that
+  file object, release admission or retry publication on an unknown result.
+  Provide a way to drain the operation and reconcile uncertain outcomes
+  without aborting the application, including an unresolved open.
+- **Scope of evidence:** one NTFS runner with 8-byte pointers, not ReFS,
+  remote storage, every Windows version or all kernel interleavings. Verify
+  supported local volumes, ancestor/reparse handling and external writers.
+  Validate the installer tree and close conflicting descendant handles
+  without losing the ability to detect substitution. The observed collisions
+  are not proof of atomicity under arbitrary races.
+- **Transaction:** the probe never publishes metadata. Bind the confirmed
+  source, server path and configuration epoch to the stopped lease; a moved
+  root must not silently authorize a commit. Require the backup policy,
+  conditional metadata commit, cancellation boundary and durable recovery
+  across a crash between directory publication and metadata selection.
+  Reconcile by identity and receipt, not by deleting the runtime pathname.
+  The existing version operation is neither redirected nor disabled.
 
 **Resource gate:** the fixture alone owns its entire temporary tree. Its
 inner probe tries only checked empty-directory removal; even this is not a
