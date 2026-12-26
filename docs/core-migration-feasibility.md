@@ -366,6 +366,68 @@ separate NT suite's 18 observations. A partial log is not a complete matrix.
   NT children do not. The parent requires both a successful exit and the
   matching completion marker, so selecting zero tests cannot pass.
 
+**Observed `29cbff6` (user-reported CI):** main workflow green, mandatory
+NT suite 10/10; separate Win32 research red. This run predates the lifetime
+model below. It is not a result for that model or evidence of a pending wait.
+
+### Completion ownership and same-ID admission — synthetic model only
+
+`manager/version_stage/nt_completion.rs` shares the existing `completion`
+decision with the isolated NT probe, not the wait implementation. It follows
+the `IO_STATUS_BLOCK` and file-object signaling rules cited above. No new
+FFI or changes to the native child's deadline, wait or abort policy. The
+model uses a private `ProcessManager`, a real `runtime::Reservation` acquired
+with `reserve(..., true)`, directory pins and disposable sentinel files.
+The request records, open, rename, signal, failure and loss of a worker are
+**simulated**. No rename, installer, server process, metadata update or
+cleanup by runtime name.
+
+**Admission scope (committed `29cbff6`):** on Linux and Windows, `true`
+requires the ID to be absent from this manager's `running` map at admission.
+Only Linux retains `stopped` on the reservation and exposes
+`authorizes_replacement`; the model does not call it. Windows retains the
+same-ID reservation and exact directory, not a stopped flag. The fixture's
+running map starts empty and stays empty. Competing calls with `false` and
+`true` hit the same `busy` check **before** the running-map check. This tests
+process-local exclusion while the reservation is held, not rejection of a
+running server, real Start/Stop behavior or the absence of external processes.
+
+The supervisor owns the resources before submission. A stop request models
+withdrawn interest (cancel or shutdown), not kernel cancellation. While
+opening, wait for the open outcome; before submission a stop prevents rename.
+Record `Submitted` **before** the call. After that point a stop cannot turn
+an eventual success or error into “not submitted”. Only a definitive result
+can transfer the records, pins and lease once to a hypothetical reconciler.
+An NT success is not a metadata commit and the transfer does not release
+admission. The model does not implement the reconciler.
+
+`exercise_lifetime` specifies 27 deterministic scenarios:
+
+- Three before submission: stop during open, stop after open and denied open.
+- Eighteen combinations of success, collision or access denial × immediate
+  or delayed return × no stop, stop during the call or stop after return.
+  Inject stale and duplicate notifications. Two modeled timeout slices must
+  not load even a final-looking status or permit another submission. Only a
+  matching signaled wait reads the simulated status once; direct returns
+  bypass the wait and load. Check the allocation address through handoff.
+- Six unresolved cases: pending open, lost worker before return or after
+  pending, failed wait, unexpected wait and a signaled but still-pending
+  status. Quarantine is terminal in this model. Late success, another signal
+  or cancellation cannot authorize a retry, transfer or release.
+
+The model rechecks the server and candidate directory identities and compares
+sentinel bytes. Completed cases drop the handoff and check that the ID is
+no longer busy.
+Quarantined cases only end by discarding their entire synthetic fixture.
+**No OS request borrows this memory.** A `Box`, a process-local ticket or
+dropping a fixture does not establish native lifetime safety, worker survival
+on unwind, shutdown drainage, crash recovery or protection from other writers.
+
+The existing Linux workspace test run discovers `version_stage::nt_completion::exercise_lifetime`.
+On Windows the mandatory `nt_layout_and_completion_decisions` invokes the
+same scenarios without adding a test or emitting `NT_RENAME` observations.
+They are not counted as native calls. A real pending wait remains unverified.
+
 ### NT production blockers
 
 - **Completion and ownership:** the disposable child's abort policy is not

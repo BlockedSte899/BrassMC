@@ -1,5 +1,6 @@
 //! Windows test child only. A separate NT request, never a Win32 retry.
 //! See docs/core-migration-feasibility.md for the Microsoft Learn contracts.
+use super::super::nt_completion::{completion, PENDING, WAIT_OBJECT_0};
 use super::*;
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle, RawHandle},
@@ -7,13 +8,11 @@ use std::{
 };
 
 const SUCCESS: i32 = 0;
-const PENDING: i32 = 0x103;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_DIRECTORY_FILE: u32 = 1;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const OBJ_DONT_REPARSE: u32 = 0x1000;
 const FILE_RENAME_INFORMATION: i32 = 10;
-const WAIT_OBJECT_0: u32 = 0;
 const CANDIDATE_LEAF: &str = "candidate\0";
 
 #[repr(C)]
@@ -93,24 +92,6 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
-}
-
-// The two callbacks in the real call below are only the non-alertable
-// OS wait and a post-wait load. No Rust I/O, assertions or unwinding while
-// pending. None means the child MUST NOT resume or release any storage.
-fn completion(
-    returned: i32,
-    wait: impl FnOnce() -> u32,
-    load: impl FnOnce() -> i32,
-) -> Option<i32> {
-    if returned != PENDING {
-        return Some(returned);
-    }
-    if wait() != WAIT_OBJECT_0 {
-        return None;
-    }
-    let status = load();
-    (status != PENDING).then_some(status)
 }
 
 enum CandidateIo {
