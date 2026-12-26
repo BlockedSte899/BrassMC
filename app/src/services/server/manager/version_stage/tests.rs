@@ -2,6 +2,8 @@ use super::*;
 use crate::services::server::manager;
 use std::sync::atomic::Ordering;
 
+mod recovery;
+
 const ID: &str = "fixture";
 
 struct Fixture {
@@ -442,6 +444,11 @@ fn metadata_failure_does_not_roll_back_by_runtime_path() {
     assert_eq!(fs::read(dest.join("user")).unwrap(), b"foreign");
     assert_eq!(fs::read(moved.join("server.jar")).unwrap(), b"candidate");
     f.unchanged(&before);
+
+    // This named test is mandatory in the Windows 12-test staging gate.
+    // Linux discovers the same counted model as a separate workspace test.
+    #[cfg(windows)]
+    recovery::recovery_matrix();
 }
 
 #[test]

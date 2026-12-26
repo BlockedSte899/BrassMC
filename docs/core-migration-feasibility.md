@@ -428,6 +428,78 @@ On Windows the mandatory `nt_layout_and_completion_decisions` invokes the
 same scenarios without adding a test or emitting `NT_RENAME` observations.
 They are not counted as native calls. A real pending wait remains unverified.
 
+**Observed `734a5f5` (user report,
+[main run 51966606408](https://github.com/BlockedSte899/BrassMC/actions/runs/51966606408)):**
+Linux, Nix and Windows green; separate Win32 research red. This revision
+includes the completion model, not the recovery model below. No native
+pending completion or fix for Win32 error 87 follows from these results.
+
+### Recovery between generation publication and metadata selection — model only
+
+`manager/version_stage/tests/recovery.rs` models a read-only inspection of
+**one independently known transaction**. There is no recovery code in Start
+or the version publisher. A synthetic binding supplies the expected operation,
+parent and server identities, previous and candidate generations and exact
+before/after metadata objects. The receipt must agree with it, not supply its
+own authority. Runtime bytes are stand-ins for complete verified manifests;
+metadata bytes are small raw examples, not parsed `ServerMeta` values. No disk
+format, receipt authentication or source of durable identities is implemented.
+Neither a `VersionIntent`, a consumed `ConfirmedVersion`, an epoch owner nor
+an open handle is treated as a token that survives restart.
+
+The model takes quiescence and durability as **independent assumptions**.
+If an operation might still complete or a sync outcome is unknown, neither
+generation is admitted, even if `server.json` looks committed. Neither a
+timeout nor a lost acknowledgement establishes a settled state. Inspection
+never authorizes retry of the old request, metadata repair, rollback or
+deletion. For settled images, both generation identities and contents must
+match. The candidate must appear at exactly one expected location with
+verified absence at the other. The only positive **model** decisions are:
+
+| Receipt phase | Candidate | Exact metadata | Hypothetical selection |
+| --- | --- | --- | --- |
+| Prepared | Staging | Before | Old only |
+| Published | Runtime | Before | Old only; retain the unselected runtime |
+| Committed | Runtime | After | New only; retain the previous runtime |
+
+Two plausible crash gaps are held for reconciliation: publication visible
+with only a prepared receipt, or switched metadata visible with only a
+published receipt. They are not proof of failure or permission to repeat
+the write. Other phase/order contradictions, missing evidence, foreign
+occupants, changed identities or raw metadata conflicts also block both
+launch choices. A missing receipt for a known transaction is not a clean
+server. Discovery of unrecorded transactions is outside this model.
+
+**Counted coverage: 128 scenarios, not 128 libtest tests.**
+
+- 36 boundary images: 3 receipt phases × 2 candidate locations × 2 metadata
+  selections × 3 barriers (outstanding, durability unknown, settled). Includes
+  both sides of the publication and pointer switch, and impossible orderings.
+- 87 conflicts: 29 per coherent phase. Missing or mismatched receipt binding,
+  server/parent drift, absent or unreadable entries, unavailable identity,
+  identical bytes under another ID, changed bytes under the same ID, duplicate
+  placement, foreign data and an edit to the synthetic nested `extra` field. Each boundary and
+  conflict image is inspected twice, without counting repeats as new cases.
+- 5 process-local controls: matching lease, lagging receipt, different
+  directory, different manager and changed settings root. Temporary fixtures
+  use the committed `734a5f5` `runtime::reserve(..., true)`, `authorizes_control`,
+  `directory` and `recheck` interfaces. Both same-ID reservation modes must
+  refuse competition while held. Check the original metadata, JAR, world
+  marker and foreign directory identity and bytes. Only the fixture owns
+  teardown. As above, the running map is empty on both platforms; only Linux
+  retains the stopped flag. The real lease protects this test's admission
+  interval only. The synthetic image is **not** read from the temporary
+  tree, and dropping the lease does not establish safe post-crash admission.
+
+The matrix asserts the three counts in Rust. Linux discovers
+`version_stage::tests::recovery::recovery_matrix` in the workspace run.
+Windows invokes it inside the existing required
+`metadata_failure_does_not_roll_back_by_runtime_path` test after its original
+assertions. The Windows staging filter still requires exactly 12 named tests;
+NT and Win32 research filters are unchanged. There is no separate workflow
+count for the model. No process is crashed, no real durability barrier or
+filesystem CAS is tested, and no decision is a production launch permit.
+
 ### NT production blockers
 
 - **Completion and ownership:** the disposable child's abort policy is not
