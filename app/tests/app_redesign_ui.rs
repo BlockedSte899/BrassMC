@@ -587,12 +587,17 @@ fn scene(app: &AppWindow, preset: &str, w: f32, h: f32) {
         ],
         _ => &[],
     };
-    if matches!(preset, "backups" | "restore") {
-        button(app, "BackupsPage::save-auto", w, h);
-    }
-    if matches!(preset, "backups" | "restore" | "worlds-reference-restore") {
-        // History follows both world lists and can start below the fold.
-        element(app, "BackupsPage::content").scroll(0., -10000.);
+    let backups = matches!(preset, "backups" | "restore" | "worlds-reference-restore")
+        .then(|| element(app, "BackupsPage::content"));
+    if let Some(viewport) = &backups {
+        // Consecutive gallery scenes can reuse the scrolled page. Fully clipped
+        // controls are absent from lookup, so reveal each section before probing.
+        viewport.scroll(0., 10000.);
+        if matches!(preset, "backups" | "restore") {
+            button(app, "BackupsPage::save-auto", w, h);
+            inside(&element(app, "BackupsPage::save-auto"), viewport);
+        }
+        viewport.scroll(0., -10000.);
     }
     for id in targets {
         button(app, id, w, h);
@@ -612,6 +617,9 @@ fn scene(app: &AppWindow, preset: &str, w: f32, h: f32) {
             element(app, "BackupsPage::restore-target").accessible_enabled(),
             Some(false)
         );
+    }
+    if let Some(viewport) = backups {
+        viewport.scroll(0., 10000.);
     }
     for id in match preset {
         "launch-version" | "launch-applying" => {
