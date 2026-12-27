@@ -442,8 +442,8 @@ or the version publisher. A synthetic binding supplies the expected operation,
 parent and server identities, previous and candidate generations and exact
 before/after metadata objects. The receipt must agree with it, not supply its
 own authority. Runtime bytes are stand-ins for complete verified manifests;
-metadata bytes are small raw examples, not parsed `ServerMeta` values. No disk
-format, receipt authentication or source of durable identities is implemented.
+metadata bytes are small raw examples, not parsed `ServerMeta` values. This
+model alone defines no disk format, authentication or durable identity source.
 Neither a `VersionIntent`, a consumed `ConfirmedVersion`, an epoch owner nor
 an open handle is treated as a token that survives restart.
 
@@ -499,6 +499,85 @@ assertions. The Windows staging filter still requires exactly 12 named tests;
 NT and Win32 research filters are unchanged. There is no separate workflow
 count for the model. No process is crashed, no real durability barrier or
 filesystem CAS is tested, and no decision is a production launch permit.
+
+**Observed `2b3793c` (user report):** Linux, Nix and Windows passed in
+[main run 51985228135](https://github.com/BlockedSte899/BrassMC/actions/runs/51985228135);
+[research run 51985228104](https://github.com/BlockedSte899/BrassMC/actions/runs/51985228104)
+remained red on Win32. This covers the recovery model, **not** the journal
+fixture below.
+
+### Journal bytes and live ownership — test fixture only
+
+`manager/version_stage/tests/recovery/journal.rs` adds one synthetic writer
+per fresh temporary tree. The attempt is spent **before** exclusive creation
+of `fixture.journal`. A collision does not open or adopt the occupant, even
+if its bytes are canonical. After creation all journal I/O uses that same
+open file, not a new path lookup. The witness is the live writer's last
+acknowledged phase for the independently supplied `EXPECTED` binding. It is
+not read from the journal. Dropping the writer loses the witness; there is
+no reopen, discovery or replay API.
+
+The fixture format is an exact prefix of Prepared → Published → Committed,
+one 320-byte frame per phase, no optional fields or paths:
+
+| Offset | Contents |
+| --- | --- |
+| 0 | `ZMCJ`, version byte `1`, phase byte `1`/`2`/`3`, two zero bytes |
+| 8 | Three little-endian `u64`s: operation, parent and server IDs |
+| 32, 104, 176, 248 | Previous runtime, candidate, before and after metadata respectively: little-endian `u64` ID and 64 lowercase ASCII hex bytes of SHA-256 over the synthetic object bytes |
+
+Read at most 961 bytes, rejecting anything over 960. Compare **all** bytes
+against the canonical sequence through the witnessed phase. No last-good
+prefix fallback, including after truncation at a frame boundary. A digest
+does not authenticate the writer or establish a file identity.
+
+Once a transition begins, it disables writes and clears the prior witness,
+checks the exact old prefix, writes the next frame at EOF, calls file
+`sync_all` and checks the full readback before acknowledging. Failure during
+that transition leaves the writer sealed and without a witness. Refusing a
+write on an **already sealed** writer starts no transition and does not
+change its witness. Inspection retires the writer even on success. A verified
+receipt feeds the existing read-only model; it cannot override an uncertain
+barrier, conflicting evidence or mismatched image. An inspection hold
+invalidates the witness. Only a coherent positive observation can be
+repeated, never the transaction.
+
+`journal/cases.rs` is invoked by the same Linux `recovery_matrix` and
+Windows mandatory staging test above. It adds no libtest names, workflow
+counts or native rename observations. Separate from the 128 model scenarios:
+
+- 27 **synthetic** fault outcomes (9 per phase), not observed OS failures:
+  report write failure after 0, 1, 160, 319 or 320 real bytes, substitute
+  an error for sync, lose the acknowledgement after successful file sync,
+  or, after successful sync, simulate a final read error or flip a bit in
+  the readback buffer only. Both readback cases leave a complete canonical
+  file but no witness. Check exact remaining bytes, no retry or launch
+  selection, and unchanged fixture metadata, original JAR and world marker.
+  Unexpected OS errors are not injected hits.
+- Check the v1 digest fields at offsets 40, 112, 184 and 256 in every frame
+  against four fixed literals calculated independently of `core_change::hash`
+  with `printf '%s' "$raw" | sha256sum` on the exact `EXPECTED` object bytes
+  (23, 24, 58 and 58 bytes respectively, no newline or JSON reserialization).
+- In memory: all 960 strict truncations and a one-bit change at each of
+  960 byte positions against a committed witness, trailing data, layout,
+  missing and mismatched witnesses. On disk: pre-existing occupants,
+  corrupt/short/oversized, reordered, duplicate, skipped, foreign-operation
+  and ahead-of-witness sequences, for inspection and before further writes.
+  Also exercise illegal transitions, repeated inspection, independent
+  barriers, conflicts and the two receipt gaps.
+
+**Blocker for restart:** a successful sync with a lost acknowledgement can
+leave exactly the same bytes as an acknowledged write. A zero-byte failure
+can leave exactly the previous valid prefix. File contents alone cannot
+resolve either case. All IDs and the observed runtime/metadata images are
+symbolic and reused across isolated fixtures. The handle does not establish
+continued ownership of a name, detect byte-identical replay or exclude other
+writers. No real runtime or metadata switch, directory sync, process crash,
+power loss, filesystem CAS, rollback or cleanup is exercised here. Production
+still needs independent durable transaction discovery and freshness, trusted
+ownership and manifest evidence, writer exclusion, backup policy, conditional
+metadata commit and a reviewed crash protocol. Only fixture teardown discards
+the temporary tree.
 
 ### NT production blockers
 

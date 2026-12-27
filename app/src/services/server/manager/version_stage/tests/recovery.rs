@@ -1,8 +1,10 @@
-//! Read-only recovery model for ONE known outstanding transaction. No disk
-//! format, journal discovery, CAS, durability probe or production authority.
+//! Read-only recovery model for ONE known outstanding transaction. The
+//! separate journal fixture exercises bytes, not restart discovery or CAS.
 use super::{Fixture, ID};
 use crate::services::server::{process::ProcessManager, runtime};
 use std::fs;
+
+mod journal;
 
 // Symbolic, independently trusted facts. For a runtime, bytes stand for the
 // entire verified tree manifest. For metadata they are the exact raw image.
@@ -462,4 +464,5 @@ pub(super) fn recovery_matrix() {
         .build()
         .unwrap()
         .block_on(admission());
+    journal::exercise();
 }
