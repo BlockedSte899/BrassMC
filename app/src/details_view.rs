@@ -679,10 +679,7 @@ impl DetailsController {
             && !app.global::<VelocityModel>().get_add_dialog()
             && !app.global::<crate::WorldsModel>().get_backup_dialog()
             && !app.global::<crate::WorldsModel>().get_mr_dialog()
-            && app
-                .global::<crate::WorldsModel>()
-                .get_confirm_kind()
-                .is_empty()
+            && !app.global::<crate::WorldsModel>().get_confirm_open()
             && !app.global::<crate::ModsModel>().get_delete_confirm()
             && app.global::<crate::ModsModel>().get_viewer_index() < 0
     }

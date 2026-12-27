@@ -52,6 +52,54 @@ fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
     out.sort();
     out
 }
+
+fn assert_restore_hold(entry: impl Fn(&Path, &str) -> Result<(), String>) {
+    let t = fixture();
+    let root = t.path();
+    let archive = backup(root, "world").unwrap();
+    for world in ["world", "world_nether", "world_the_end"] {
+        fs::write(root.join(world).join("level.dat"), format!("live {world}")).unwrap();
+    }
+    let paths = || {
+        let mut paths = tree(root).unwrap(); // Includes empty directories and hidden siblings.
+        paths.sort();
+        paths
+    };
+    let before = (paths(), snapshot(root));
+    assert_eq!(entry(root, &archive).unwrap_err(), ZIP_RESTORE_HOLD);
+    assert_eq!((paths(), snapshot(root)), before);
+    // A missing root must not trigger discovery, creation or an unrelated I/O error.
+    assert_eq!(
+        entry(&root.join("absent"), "missing.zip").unwrap_err(),
+        ZIP_RESTORE_HOLD
+    );
+    assert_eq!((paths(), snapshot(root)), before);
+}
+
+#[test]
+fn world_zip_hold_restore() {
+    assert_restore_hold(restore);
+}
+
+#[test]
+fn world_zip_hold_restore_to() {
+    assert_restore_hold(|root, name| restore_to(root, name, "world"));
+}
+
+#[test]
+fn world_zip_hold_restore_guarded() {
+    assert_restore_hold(|root, name| {
+        restore_guarded(root, name, "world", |_| {
+            panic!("must refuse before admission")
+        })
+    });
+}
+
+// Keep exercising the historical format and its failure modes on fixtures.
+fn legacy_roundtrip(root: &Path, name: &str, target: &str) -> Result<(), String> {
+    archive::restore_test_limit(root, name, target, MAX_WORLD_BYTES, false)
+}
+
 #[test]
 fn detection_and_backup_roundtrip_flattened_main_and_dimensions() {
     let t = fixture();
@@ -81,7 +129,7 @@ fn detection_and_backup_roundtrip_flattened_main_and_dimensions() {
     fs::write(root.join("world_nether/level.dat"), "changed nether").unwrap();
     let props = fs::read(root.join("server.properties")).unwrap();
     let other = fs::read(root.join("other/level.dat")).unwrap();
-    restore_to(root, "human rename.zip", "world").unwrap();
+    legacy_roundtrip(root, "human rename.zip", "world").unwrap();
     assert_eq!(fs::read(root.join("world/level.dat")).unwrap(), b"world");
     assert_eq!(
         fs::read(root.join("world_nether/level.dat")).unwrap(),
@@ -128,7 +176,7 @@ fn own_backup_roundtrip_keeps_suffix_names_and_mod_worlds_inside_main() {
     let name = rename_backup(root, &name, "human rename").unwrap();
     for target in ["world", "other"] {
         fs::write(root.join(target).join("level.dat"), b"changed").unwrap();
-        restore_to(root, &name, target).unwrap();
+        legacy_roundtrip(root, &name, target).unwrap();
         assert_eq!(snapshot(&root.join(target)), original);
         for suffix in ["_nether", "_the_end"] {
             assert_eq!(
@@ -178,7 +226,7 @@ fn legacy_flat_and_prefixed_bukkit_evidence_not_suffix_names_drives_mapping() {
         );
         let renamed = rename_backup(t.path(), name, "human").unwrap();
         for target in ["world", "other"] {
-            restore_to(t.path(), &renamed, target).unwrap();
+            legacy_roundtrip(t.path(), &renamed, target).unwrap();
             for (path, body) in &entries {
                 let mapped = if let Some(path) = path.strip_prefix("old_nether/") {
                     format!("{target}_nether/{path}")
@@ -217,7 +265,7 @@ fn ambiguous_dimension_evidence_and_member_collisions_never_publish() {
         let name = format!("ambiguous{i}.zip");
         zip(t.path(), &name, entries);
         let before = snapshot(t.path());
-        assert!(restore_to(t.path(), &name, "world").is_err());
+        assert!(legacy_roundtrip(t.path(), &name, "world").is_err());
         assert_eq!(snapshot(t.path()), before);
     }
     fs::create_dir_all(t.path().join("world/world_nether")).unwrap();
@@ -249,7 +297,7 @@ fn optional_layout_comment_is_validated_without_touching_existing_worlds() {
         archive.write_all(b"new main").unwrap();
         archive.finish().unwrap();
         let before = snapshot(t.path());
-        assert!(restore_to(t.path(), &name, "world").is_err());
+        assert!(legacy_roundtrip(t.path(), &name, "world").is_err());
         assert_eq!(snapshot(t.path()), before);
     }
 }
@@ -303,9 +351,9 @@ async fn relative_settings_root_matches_absolute_bukkit_backup_and_restore() {
     assert_eq!(read_members(&direct_relative), read_members(&absolute));
     let original = snapshot(&root.join("world"));
     fs::write(root.join("world/level.dat"), b"changed").unwrap();
-    restore_to(&relative.join("alpha"), &from_relative, "world").unwrap();
+    legacy_roundtrip(&relative.join("alpha"), &from_relative, "world").unwrap();
     assert_eq!(snapshot(&root.join("world")), original);
-    restore_to(&root, &absolute, "other").unwrap();
+    legacy_roundtrip(&root, &absolute, "other").unwrap();
     assert_eq!(snapshot(&root.join("other")), original);
     assert_eq!(
         fs::read(root.join("other_nether/level.dat")).unwrap(),
@@ -324,7 +372,7 @@ fn prefixed_layout_maps_to_explicit_target_and_removes_old_dimensions() {
             ("old_nether/DIM-1/a", b"nether"),
         ],
     );
-    restore_to(t.path(), "renamed.zip", "world").unwrap();
+    legacy_roundtrip(t.path(), "renamed.zip", "world").unwrap();
     assert_eq!(
         fs::read(t.path().join("world/level.dat")).unwrap(),
         b"prefix"
@@ -359,7 +407,7 @@ fn corrupt_unsafe_ambiguous_restore_preserves_every_existing_byte() {
         let name = format!("bad{i}.zip");
         zip(t.path(), &name, &entries);
         let before = snapshot(t.path());
-        assert!(restore_to(t.path(), &name, "world").is_err(), "{i}");
+        assert!(legacy_roundtrip(t.path(), &name, "world").is_err(), "{i}");
         assert_eq!(snapshot(t.path()), before);
     }
     zip(t.path(), "crc.zip", &[("level.dat", b"unique-body")]);
@@ -369,7 +417,7 @@ fn corrupt_unsafe_ambiguous_restore_preserves_every_existing_byte() {
     bytes[at] ^= 1;
     fs::write(&p, &bytes).unwrap();
     let before = snapshot(t.path());
-    assert!(restore_to(t.path(), "crc.zip", "world").is_err());
+    assert!(legacy_roundtrip(t.path(), "crc.zip", "world").is_err());
     assert_eq!(snapshot(t.path()), before);
     zip(t.path(), "codec.zip", &[("level.dat", b"unchanged")]);
     let path = t.path().join("backups/codec.zip");
@@ -378,14 +426,14 @@ fn corrupt_unsafe_ambiguous_restore_preserves_every_existing_byte() {
     raw[central + 10..central + 12].copy_from_slice(&93u16.to_le_bytes());
     fs::write(path, raw).unwrap();
     let before = snapshot(t.path());
-    assert!(restore_to(t.path(), "codec.zip", "world")
+    assert!(legacy_roundtrip(t.path(), "codec.zip", "world")
         .unwrap_err()
         .contains("compression"));
     assert_eq!(snapshot(t.path()), before);
     bytes.truncate(bytes.len() - 12);
     fs::write(&p, bytes).unwrap();
     let before = snapshot(t.path());
-    assert!(restore_to(t.path(), "crc.zip", "world").is_err());
+    assert!(legacy_roundtrip(t.path(), "crc.zip", "world").is_err());
     assert_eq!(snapshot(t.path()), before);
 }
 #[test]

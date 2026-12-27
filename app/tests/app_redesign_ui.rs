@@ -548,14 +548,13 @@ fn scene(app: &AppWindow, preset: &str, w: f32, h: f32) {
         ],
         "image" | "image-error" => &["ImageViewerDialog::close-image"],
         p if p.starts_with("worlds") => &["ServerScreen::worlds-tab", "ServerScreen::backups-tab"],
-        "backups" => &[
+        "backups" | "restore" => &[
             "ServerScreen::worlds-tab",
-            "BackupsPage::save-auto",
             "BackupsPage::rename-backup",
             "BackupsPage::restore-backup",
             "BackupsPage::delete-backup",
         ],
-        "restore" | "rename-backup" | "delete-world" => {
+        "rename-backup" | "delete-world" => {
             &["WorldConfirmDialog::cancel", "WorldConfirmDialog::confirm"]
         }
         "datapack-search" | "datapack-searching" => &[
@@ -588,8 +587,31 @@ fn scene(app: &AppWindow, preset: &str, w: f32, h: f32) {
         ],
         _ => &[],
     };
+    if matches!(preset, "backups" | "restore") {
+        button(app, "BackupsPage::save-auto", w, h);
+    }
+    if matches!(preset, "backups" | "restore" | "worlds-reference-restore") {
+        // History follows both world lists and can start below the fold.
+        element(app, "BackupsPage::content").scroll(0., -10000.);
+    }
     for id in targets {
         button(app, id, w, h);
+    }
+    if matches!(preset, "restore" | "worlds-reference-restore") {
+        assert!(app.global::<WorldsModel>().get_confirm_kind().is_empty());
+        assert!(app
+            .global::<mc_server_manager_lib::ServerBackupsModel>()
+            .get_confirm_kind()
+            .is_empty());
+        assert!(
+            ElementHandle::find_by_element_id(app, "WorldConfirmDialog::confirm")
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            element(app, "BackupsPage::restore-target").accessible_enabled(),
+            Some(false)
+        );
     }
     for id in match preset {
         "launch-version" | "launch-applying" => {

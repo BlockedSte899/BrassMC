@@ -209,7 +209,6 @@ struct AutoDraft {
 impl Confirmation {
     fn archive_target(&self) -> Option<&str> {
         match self.kind.as_str() {
-            "restore" => Some(&self.target_world),
             "delete-world" => Some(&self.name),
             _ => None,
         }
@@ -219,7 +218,6 @@ impl Confirmation {
 enum SelectionUpdate {
     Keep,
     Clear,
-    Reread,
 }
 const DRAFT_GUARD: &str = "Save or discard the draft in Worlds first";
 const ARCHIVE_RETRY: &str =
@@ -314,7 +312,7 @@ impl WorldsController {
             && !m.get_picking()
             && !m.get_installing()
             && !m.get_saving_auto()
-            && m.get_confirm_kind().is_empty()
+            && !m.get_confirm_open()
             && self.scope().is_some_and(|s| self.accepted(app, &s, false))
     }
     fn active(&self, app: &AppWindow) -> bool {
@@ -674,7 +672,7 @@ impl WorldsController {
                 && !m.get_busy()
                 && !m.get_picking()
                 && !m.get_installing()
-                && m.get_confirm_kind().is_empty()
+                && !m.get_confirm_open()
                 && !m.get_mr_dialog()
             {
                 let id = app.global::<ServerView>().get_server_id();
@@ -732,7 +730,7 @@ impl WorldsController {
                 match result {
                     Ok((items, backups)) => {
                         m.set_error("".into());
-                        if m.get_confirm_kind().is_empty()
+                        if !m.get_confirm_open()
                             && !items.iter().any(|w| m.get_restore_target() == w.name)
                         {
                             m.set_restore_target("".into());
@@ -944,13 +942,7 @@ impl WorldsController {
                 }
                 self.refresh_after_write(app);
                 if self.accepted(app, s, true) && selection != SelectionUpdate::Clear {
-                    if selection == SelectionUpdate::Reread {
-                        // The previous baseline is not an editable snapshot of
-                        // the restored world, even if its new NBT cannot be read.
-                        self.session().settings = None;
-                        self.reset_settings_state(app);
-                    }
-                    self.load_selected(app, selection == SelectionUpdate::Reread);
+                    self.load_selected(app, false);
                 }
             }
             Err(e) => {
@@ -959,7 +951,7 @@ impl WorldsController {
                 {
                     self.refresh_after_write(app);
                 }
-                if !m.get_confirm_kind().is_empty() {
+                if m.get_confirm_open() {
                     m.set_confirm_error(crate::settings_view::translate(app, &e).into());
                 }
                 if m.get_mr_dialog() {
@@ -1105,18 +1097,17 @@ impl WorldsController {
         let Some(s) = self.scope() else {
             return;
         };
-        let target_world = if kind == "restore" {
-            app.global::<WorldsModel>().get_restore_target().to_string()
-        } else {
-            s.world.clone()
-        };
+        if kind == "restore" {
+            self.toast(app, worlds::ZIP_RESTORE_HOLD, "info");
+            return;
+        }
         let valid = match kind {
             "delete-world" => app
                 .global::<WorldsModel>()
                 .get_worlds()
                 .iter()
                 .any(|w| w.name == name),
-            "restore" | "rename-backup" | "delete-backup" => app
+            "rename-backup" | "delete-backup" => app
                 .global::<WorldsModel>()
                 .get_backups()
                 .iter()
@@ -1132,22 +1123,16 @@ impl WorldsController {
             return;
         }
         let m = app.global::<WorldsModel>();
-        if matches!(kind, "restore" | "delete-world")
-            && app.global::<ServerView>().get_status() != "stopped"
-        {
-            error(app, "Stop the server before backup, restore or deletion");
-            return;
-        }
-        if kind == "restore" && !m.get_worlds().iter().any(|w| w.name == target_world) {
-            error(app, "Choose an existing target world explicitly");
+        if kind == "delete-world" && app.global::<ServerView>().get_status() != "stopped" {
+            error(app, "Stop the server before backup or deletion");
             return;
         }
         let mut confirmation = Confirmation {
+            target_world: s.world.clone(),
             scope: s,
             kind: kind.into(),
             name: name.into(),
             enabled,
-            target_world: target_world.clone(),
             archive_paths: None,
             archive_identity: self
                 .session()
@@ -1180,7 +1165,7 @@ impl WorldsController {
                     }
                     if !this.active(&app)
                         || Self::backups_route(&app) != backups
-                        || !m.get_confirm_kind().is_empty()
+                        || m.get_confirm_open()
                     {
                         return;
                     }
@@ -1210,6 +1195,10 @@ impl WorldsController {
             .is_none_or(|loaded| paths.selected.as_ref() == Some(&loaded.directory))
     }
     fn show_confirmation(&self, app: &AppWindow, confirmation: Confirmation) {
+        if confirmation.kind == "restore" {
+            self.toast(app, worlds::ZIP_RESTORE_HOLD, "info");
+            return;
+        }
         let m = app.global::<WorldsModel>();
         let Confirmation {
             kind,
@@ -1218,9 +1207,7 @@ impl WorldsController {
             target_world,
             ..
         } = &confirmation;
-        m.set_confirm_target(if kind == "restore" {
-            format!("{name} → {target_world} [{}]", confirmation.scope.id).into()
-        } else if kind == "delete-pack" {
+        m.set_confirm_target(if kind == "delete-pack" {
             format!(
                 "{name} · {} · {target_world}",
                 crate::settings_view::translate(app, if *enabled { "Enabled" } else { "Disabled" })
@@ -1264,6 +1251,10 @@ impl WorldsController {
         .await
     }
     fn confirm_archive(&self, app: &AppWindow, c: Confirmation, outcome: &'static str) {
+        if c.kind == "restore" {
+            self.toast(app, worlds::ZIP_RESTORE_HOLD, "info");
+            return;
+        }
         let m = app.global::<WorldsModel>();
         let protected = protect_draft(&m);
         self.session().archive_read = Some(None);
@@ -1316,6 +1307,12 @@ impl WorldsController {
         c: &Confirmation,
         protected: bool,
     ) -> Result<SelectionUpdate, String> {
+        // A stale job must never fall through to Delete or even start preflight.
+        match c.kind.as_str() {
+            "delete-world" => {}
+            "restore" => return Err(worlds::ZIP_RESTORE_HOLD.into()),
+            _ => return Err("Unknown archive operation".into()),
+        }
         let expected = c.archive_paths.as_ref().ok_or(ARCHIVE_RETRY)?;
         if &self.capture_archive_paths(c).await? != expected.as_ref()
             || !self.matches_loaded_directory(expected)
@@ -1342,21 +1339,12 @@ impl WorldsController {
                 }
                 s.check_write_scope(core)
             };
-            if job.kind == "restore" {
-                worlds::restore_guarded(&s.root, &job.name, &job.target_world, guard)?;
-                Ok(if affected {
-                    SelectionUpdate::Reread
-                } else {
-                    SelectionUpdate::Keep
-                })
+            worlds::delete_guarded(&s.root, &job.name, guard)?;
+            Ok(if affected {
+                SelectionUpdate::Clear
             } else {
-                worlds::delete_guarded(&s.root, &job.name, guard)?;
-                Ok(if affected {
-                    SelectionUpdate::Clear
-                } else {
-                    SelectionUpdate::Keep
-                })
-            }
+                SelectionUpdate::Keep
+            })
         })
         .await
     }
@@ -1367,6 +1355,18 @@ impl WorldsController {
             || crate::backups_view::blocked(app)
             || app.global::<ServerView>().get_action_open()
         {
+            return;
+        }
+        if m.get_confirm_kind() == "restore"
+            || self
+                .session()
+                .confirm
+                .as_ref()
+                .is_some_and(|c| c.kind == "restore")
+        {
+            m.invoke_cancel();
+            m.set_confirm_target("".into());
+            self.toast(app, worlds::ZIP_RESTORE_HOLD, "info");
             return;
         }
         if m.get_confirm_kind() == "retention" {
@@ -1384,10 +1384,7 @@ impl WorldsController {
         };
         if !self.accepted(app, &c.scope, true)
             || Self::backups_route(app)
-                != matches!(
-                    c.kind.as_str(),
-                    "restore" | "rename-backup" | "delete-backup"
-                )
+                != matches!(c.kind.as_str(), "rename-backup" | "delete-backup")
             || (Self::backups_route(app) && !Self::world_backups(app))
         {
             return;
@@ -1397,7 +1394,6 @@ impl WorldsController {
             return;
         }
         let outcome = match c.kind.as_str() {
-            "restore" => "Backup restored",
             "rename-backup" => "Backup renamed",
             "delete-backup" => "Backup deleted",
             "delete-world" => "World deleted",

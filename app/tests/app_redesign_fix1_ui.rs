@@ -69,10 +69,7 @@ fn checkpoint_fixes_real_tree_regressions() {
             files_short_open_glyphs_fit_list_and_grid(app.clone_strong()).await;
             velocity_full_wrapped_caption_keeps_secret_compact_and_masked(app.clone_strong()).await;
             settings_shell_stays_fixed_while_loading_destroys_drafts(app.clone_strong()).await;
-            restore_picker_full_focus_explicit_multiworld_navigation_and_busy_guard(
-                app.clone_strong(),
-            )
-            .await;
+            restore_picker_disabled_for_multiple_worlds_and_stale_targets(app.clone_strong()).await;
             config_actual_bundled_hint_is_localized(app).await;
         })
     });
@@ -282,7 +279,7 @@ async fn settings_shell_stays_fixed_while_loading_destroys_drafts(app: AppWindow
     }
 }
 
-async fn restore_picker_full_focus_explicit_multiworld_navigation_and_busy_guard(app: AppWindow) {
+async fn restore_picker_disabled_for_multiple_worlds_and_stale_targets(app: AppWindow) {
     for lang in ["ru", "en"] {
         for light in [false, true] {
             for (w, h) in [(940., 620.), (1280., 820.)] {
@@ -291,27 +288,10 @@ async fn restore_picker_full_focus_explicit_multiworld_navigation_and_busy_guard
                 let worlds = app.global::<WorldsModel>().get_worlds();
                 assert!(worlds.row_count() >= 2);
                 app.global::<WorldsModel>().set_restore_target("".into());
+                element(&app, "BackupsPage::content").scroll(0., -10000.);
                 let picker = element(&app, "BackupsPage::restore-target");
-                let source = include_str!("../ui/worlds-tab.slint");
-                let picker_source = source
-                    .split("component RestoreWorldPicker")
-                    .nth(1)
-                    .unwrap()
-                    .split("export component BackupsPage")
-                    .next()
-                    .unwrap();
-                assert!(
-                    picker_source.contains(
-                        "border-color: focus.has-focus ? Theme.accent : Theme.control-border"
-                    ),
-                    "focus ring follows the actual picker scope"
-                );
-                let focus = picker
-                    .query_descendants()
-                    .match_id("RestoreWorldPicker::focus")
-                    .find_first()
-                    .unwrap();
-                assert_eq!(focus.size(), picker.size(), "full34px focus frame");
+                assert_eq!(picker.accessible_enabled(), Some(false));
+                assert_eq!(picker.size().height, 34.);
                 assert_eq!(
                     app.global::<WorldsModel>().get_restore_target(),
                     "",
@@ -327,22 +307,23 @@ async fn restore_picker_full_focus_explicit_multiworld_navigation_and_busy_guard
                 picker.single_click(PointerEventButton::Left).await;
                 key(&app, Key::Escape);
                 assert_eq!(app.global::<WorldsModel>().get_restore_target(), "");
-                for (k, index) in [
-                    (Key::Home, 0),
-                    (Key::End, 1),
-                    (Key::UpArrow, 0),
-                    (Key::DownArrow, 1),
-                ] {
+                for k in [Key::Home, Key::End, Key::UpArrow, Key::DownArrow] {
                     key(&app, k);
-                    assert_eq!(
-                        picker.accessible_value().unwrap(),
-                        worlds.row_data(index).unwrap().name
-                    );
-                    inside(&focus, &picker);
+                    assert_eq!(app.global::<WorldsModel>().get_restore_target(), "");
                 }
                 key(&app, Key::Return);
+                assert!(
+                    ElementHandle::find_by_element_id(&app, "RestoreWorldPicker::choice")
+                        .next()
+                        .is_none()
+                );
                 key(&app, Key::Escape);
-                assert_eq!(*restores.borrow(), 0, "opening/choosing is not restore");
+                app.global::<WorldsModel>()
+                    .set_restore_target(worlds.row_data(1).unwrap().name);
+                let restore = element(&app, "BackupsPage::restore-backup");
+                assert_eq!(restore.accessible_enabled(), Some(false));
+                restore.invoke_accessible_default_action();
+                assert_eq!(*restores.borrow(), 0);
                 let before = picker.accessible_value().unwrap();
                 app.global::<WorldsModel>().set_busy(true);
                 picker.single_click(PointerEventButton::Left).await;

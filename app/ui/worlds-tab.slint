@@ -100,6 +100,7 @@ component RestoreWorldPicker inherits Rectangle {
 
 export component BackupsPage inherits Rectangle {
     in property <bool> enabled;
+    private property <string> restore-hold: @tr("World ZIP restore is temporarily disabled to prevent data loss.");
     private property <bool> editable: root.enabled && WorldsModel.auto-ready && !WorldsModel.auto-loading;
     private property <bool> can-create: root.enabled && ServerView.status == "stopped" && WorldsModel.manual-count > 0;
     content := ScrollView { width: 100%; height: 100%; content-width: self.visible-width; horizontal-scrollbar-policy: always-off;
@@ -110,7 +111,7 @@ export component BackupsPage inherits Rectangle {
                         SectionTitle { text: @tr("World backup"); vertical-alignment: center; horizontal-stretch: 1; }
                         create-manual := FileAction { label: @tr("Create backup"); icon: Icons.archive; primary: true; control-height: 32px; enabled: root.can-create; clicked => { WorldsModel.create-manual(); } }
                     }
-                    if ServerView.status != "stopped" : Hint { text: @tr("Stop the server before creating or restoring a backup."); }
+                    if ServerView.status != "stopped" : Hint { text: @tr("Stop the server before creating a backup."); }
                     if WorldsModel.manual-worlds.length != 0 : manual-selection := Rectangle {
                         height: WorldsModel.manual-worlds.length * 34px; vertical-stretch: 0;
                         for world[index] in WorldsModel.manual-worlds : choice := Rectangle {
@@ -159,17 +160,17 @@ export component BackupsPage inherits Rectangle {
                     SectionTitle { text: @tr("Backups ({0})",WorldsModel.backup-count); }
                     HorizontalLayout { spacing: 8px;
                         Text { text: @tr("Restore into world:"); color: Theme.fg; font-size: 13px; vertical-alignment: center; }
-                        restore-target := RestoreWorldPicker { enabled: root.enabled; }
+                        restore-target := RestoreWorldPicker { enabled: false; accessible-description: root.restore-hold; }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    Hint { text: @tr("Restore replaces the chosen world and its separated dimensions, never server files. Stop the server first."); }
+                    restore-notice := Hint { text: root.restore-hold; color: Theme.fg; accessible-label: self.text; }
                     if WorldsModel.backups.length == 0 : Hint { text: @tr("No backups yet"); }
                     for backup in WorldsModel.backups : backup-row := VerticalLayout { spacing: 3px;
                         Divider {}
                         HorizontalLayout { spacing: 8px; height: 34px;
                             backup-name := WorldLabel { text: backup.name; horizontal-stretch: 1; }
                             rename-backup := FileAction { label: @tr("Rename {0}",backup.name); hint: @tr("Rename {0}",backup.name); icon: Icons.pencil; icon-only: true; control-height: 30px; enabled: root.enabled; clicked => { WorldsModel.rename-backup(backup.name); } }
-                            restore-backup := FileAction { label: @tr("Restore {0}",backup.name); hint: @tr("Restore"); icon: Icons.undo; icon-only: true; control-height: 30px; enabled: root.enabled && ServerView.status == "stopped" && WorldsModel.restore-target != ""; clicked => { WorldsModel.restore-backup(backup.name); } }
+                            restore-backup := FileAction { label: @tr("Restore {0}",backup.name); hint: root.restore-hold; icon: Icons.undo; icon-only: true; control-height: 30px; enabled: false; }
                             delete-backup := FileAction {
                                 label: @tr("Delete backup {0}",backup.name); hint: @tr("Delete");
                                 icon: Icons.trash; icon-only: true; control-height: 30px; danger: true; enabled: root.enabled;
@@ -203,8 +204,8 @@ export component WorldsTab inherits Rectangle {
     in property <bool> backups-page;
     in property <bool> dashboard-enabled: true;
     private property <bool> pack-toggling: WorldsModel.pack-toggle-name != "";
-    private property <bool> draft-available: !DesktopModel.quitting && WorldsModel.ready && !WorldsModel.loading && (!WorldsModel.busy || root.pack-toggling) && !WorldsModel.picking && !WorldsModel.installing && !WorldsModel.mr-dialog && WorldsModel.confirm-kind == "";
-    private property <bool> unblocked: !DesktopModel.quitting && !WorldsModel.loading && !WorldsModel.busy && !WorldsModel.picking && !WorldsModel.installing && !WorldsModel.mr-dialog && WorldsModel.confirm-kind == "";
+    private property <bool> draft-available: !DesktopModel.quitting && WorldsModel.ready && !WorldsModel.loading && (!WorldsModel.busy || root.pack-toggling) && !WorldsModel.picking && !WorldsModel.installing && !WorldsModel.mr-dialog && !WorldsModel.confirm-open;
+    private property <bool> unblocked: !DesktopModel.quitting && !WorldsModel.loading && !WorldsModel.busy && !WorldsModel.picking && !WorldsModel.installing && !WorldsModel.mr-dialog && !WorldsModel.confirm-open;
     private property <bool> available: WorldsModel.ready && root.unblocked;
     private property <bool> stopped: ServerView.status == "stopped";
     private property <bool> settings-editable: root.draft-available && root.stopped && !WorldsModel.settings-loading;
@@ -233,7 +234,7 @@ export component WorldsTab inherits Rectangle {
                     for world[i] in WorldsModel.worlds : world-row := WorldRow { x: mod(i, world-grid.columns) * (world-grid.card-width + world-grid.gap); y: floor(i / world-grid.columns) * (world-grid.card-height + world-grid.gap); width: world-grid.card-width; height: world-grid.card-height; entry: world; enabled: root.available; }
                 }
                 if WorldsModel.ready && WorldsModel.worlds.length == 0 : Hint { text: @tr("No worlds found"); }
-                if WorldsModel.ready && ServerView.status != "stopped" && WorldsModel.selected-world == "" : Hint { text: @tr("Stop the server before backup, restore or deletion"); }
+                if WorldsModel.ready && ServerView.status != "stopped" && WorldsModel.selected-world == "" : Hint { text: @tr("Stop the server before backup or deletion"); }
                 if WorldsModel.selected-world != "" : pack-panel := WorldPanel {
                     VerticalLayout { padding: 12px; spacing: 7px;
                         HorizontalLayout { spacing: 8px; height: 30px;
@@ -332,10 +333,10 @@ export component WorldConfirmDialog inherits Rectangle {
         focus-first => { cancel.focus(); } focus-last => { confirm.focus(); }
         key-pressed(event) => { if event.text == Key.Escape && !WorldsModel.busy { WorldsModel.cancel(); return accept; } reject }
         VerticalLayout { padding: 20px; spacing: 12px;
-            Text { text: WorldsModel.confirm-kind == "retention" ? @tr("Change automatic deletion?") : WorldsModel.confirm-kind == "rename-backup" ? @tr("Rename backup") : WorldsModel.confirm-kind == "restore" ? @tr("Restore backup?") : @tr("Confirm deletion"); color: Theme.fg; font-size: 20px; font-weight: 700; }
+            Text { text: WorldsModel.confirm-kind == "retention" ? @tr("Change automatic deletion?") : WorldsModel.confirm-kind == "rename-backup" ? @tr("Rename backup") : @tr("Confirm deletion"); color: Theme.fg; font-size: 20px; font-weight: 700; }
             Notice { text: WorldsModel.confirm-target; limit: 48px; }
             if WorldsModel.confirm-kind == "rename-backup" : rename-name := ThemedLineEdit { text <=> WorldsModel.rename-name; enabled: !WorldsModel.busy; }
-            if WorldsModel.confirm-kind != "rename-backup" : Hint { text: WorldsModel.confirm-kind == "restore" ? @tr("Restore replaces the chosen world and its separated dimensions, never server files. Stop the server first.") : WorldsModel.confirm-kind == "retention" ? @tr("All world ZIPs older than {0} days, manual or automatic, become eligible on a later stopped-server pass, even if only one remains. Saving does not delete anything.", WorldsModel.confirm-age) : WorldsModel.confirm-kind == "delete-backup" ? @tr("Only the named backup will be permanently deleted. Server files are unchanged.") : WorldsModel.confirm-kind == "delete-world" ? @tr("Permanently deletes this world, its separated dimensions and its matching timestamped world backups.") : @tr("This affects only the target captured above. Cancel makes no changes."); }
+            if WorldsModel.confirm-kind != "rename-backup" : Hint { text: WorldsModel.confirm-kind == "retention" ? @tr("All world ZIPs older than {0} days, manual or automatic, become eligible on a later stopped-server pass, even if only one remains. Saving does not delete anything.", WorldsModel.confirm-age) : WorldsModel.confirm-kind == "delete-backup" ? @tr("Only the named backup will be permanently deleted. Server files are unchanged.") : WorldsModel.confirm-kind == "delete-world" ? @tr("Permanently deletes this world, its separated dimensions and its matching timestamped world backups.") : @tr("This affects only the target captured above. Cancel makes no changes."); }
             if WorldsModel.confirm-error != "" : Notice { text: WorldsModel.confirm-error; limit: 48px; }
             if WorldsModel.busy : Hint { text: @tr("Working…"); }
             Rectangle { vertical-stretch: 1; }

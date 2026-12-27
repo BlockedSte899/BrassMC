@@ -281,6 +281,32 @@ jobs:
           prefix-key: v1-packaging-cargo-only
       - name: Check native Windows configuration
         run: cargo check --workspace --all-targets --locked
+      - name: Windows world ZIP restore hold (headless, temporary fixtures)
+        shell: pwsh
+        run: |
+          $filter = 'world_zip_hold_'
+          $expected = @(
+            'services::server::worlds::tests::world_zip_hold_restore'
+            'services::server::worlds::tests::world_zip_hold_restore_to'
+            'services::server::worlds::tests::world_zip_hold_restore_guarded'
+            'worlds_view::tests::world_zip_hold_request_stale_confirm_and_worker'
+          )
+          $listed = @(& cargo test --locked --lib $filter -- --list --format terse --color never)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $listed
+          if (@($listed -cmatch ': test$').Count -ne 4) { throw 'Expected exactly four world ZIP hold tests' }
+          foreach ($case in $expected) {
+            if ($listed -cnotcontains "${case}: test") { throw "Missing world ZIP hold test: $case" }
+          }
+          $run = @(& cargo test --locked --lib $filter -- --test-threads=1 --format pretty --color never)
+          $status = $LASTEXITCODE
+          $run
+          if ($status -ne 0) { exit $status }
+          foreach ($case in $expected) {
+            if ($run -cnotcontains "test $case ... ok") { throw "Missing passing world ZIP hold test: $case" }
+          }
+          $summary = '^test result: ok\. 4 passed; 0 failed; 0 ignored; 0 measured;'
+          if (@($run -cmatch $summary).Count -ne 1) { throw 'Unexpected world ZIP hold test summary' }
       - name: Windows icon directory pin regressions (no GUI)
         shell: pwsh
         run: |

@@ -930,8 +930,14 @@ pub(crate) mod tests {
                 f.write_all(&[255; 4]).unwrap();
                 f.write_all(&[255; 8]).unwrap();
                 f.write_all(&[0; 2]).unwrap();
-                let e =
-                    super::super::worlds::restore_to(t.path(), "evil.zip", "world").unwrap_err();
+                let e = super::super::worlds::restore_test_limit(
+                    t.path(),
+                    "evil.zip",
+                    "world",
+                    super::super::worlds::MAX_WORLD_BYTES,
+                    false,
+                )
+                .unwrap_err();
                 assert!(e.contains("extensible"), "{e}");
                 e
             }

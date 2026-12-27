@@ -440,22 +440,178 @@ fn fixture_world(root: &Path, name: &str, seed: i64) -> Vec<u8> {
     bytes
 }
 
+#[tokio::test]
+async fn world_zip_hold_request_stale_confirm_and_worker() {
+    // Isolate the testing platform from the Unix production bridge test.
+    #[cfg(unix)]
+    if std::env::var_os("MCSM_WORLD_HOLD_CHILD").is_none() {
+        let case = "worlds_view::tests::world_zip_hold_request_stale_confirm_and_worker";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", case, "--format", "pretty", "--color", "never"])
+            .env("MCSM_WORLD_HOLD_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("1 passed; 0 failed; 0 ignored;"),
+            "{output:?}"
+        );
+        return;
+    }
+    i_slint_backend_testing::init_integration_test_with_mock_time();
+    let app = AppWindow::new().unwrap();
+    let t = tempfile::tempdir().unwrap();
+    metadata(t.path(), "alpha");
+    let settings = Settings {
+        servers_dir: t.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let root = settings.server_folder("alpha");
+    let name = worlds::backup(&root, "world").unwrap();
+    fixture_world(&root, "world", 999);
+    let snapshot = || {
+        let mut paths = worlds::tree(t.path()).unwrap();
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|p| {
+                let bytes = p.is_file().then(|| fs::read(&p).unwrap());
+                (p, bytes)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let core = Arc::new(CoreState::new(settings.clone()));
+    let (controller, _timer) = connect(
+        &app,
+        core.clone(),
+        WorldsDependencies {
+            before_work: Arc::new(|| panic!("unexpected archive work")),
+            ..Default::default()
+        },
+    );
+    let m = app.global::<WorldsModel>();
+    m.set_confirm_kind("restore".into());
+    app.global::<Nav>().set_current_screen("server".into());
+    app.global::<ServerView>().set_active_tab("backups".into());
+    app.global::<ServerView>().set_status("stopped".into());
+    m.set_ready(true);
+    m.set_server_id("alpha".into());
+    m.set_restore_target("world".into());
+    m.set_worlds(ModelRc::new(VecModel::from(vec![WorldItem {
+        name: "world".into(),
+        ..Default::default()
+    }])));
+    m.set_backups(ModelRc::new(VecModel::from(vec![BackupItem {
+        name: name.as_str().into(),
+    }])));
+    let scope = Scope {
+        generation: 0,
+        world_epoch: 0,
+        epoch: 0,
+        id: "alpha".into(),
+        root: root.clone(),
+        settings,
+        world: "world".into(),
+        mc: "1.20.4".into(),
+        cancel: Arc::default(),
+        catalog_ticket: None,
+    };
+    controller.session().scope = Some(scope.clone());
+    let id = worlds::archive_identity(&root, &name).unwrap();
+    controller
+        .session()
+        .archive_inventory
+        .insert(name.clone(), id.clone());
+    let stale = Confirmation {
+        scope,
+        kind: "restore".into(),
+        name: name.clone(),
+        enabled: false,
+        target_world: "world".into(),
+        archive_paths: Some(Arc::new(
+            worlds::WorldTargets::resolve(&root, "world")
+                .unwrap()
+                .snapshot("world", worlds::directory_id)
+                .unwrap(),
+        )),
+        archive_identity: Some(id),
+    };
+    let messages = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = messages.clone();
+    app.global::<crate::ToastsModel>()
+        .on_push(move |text, _| seen.borrow_mut().push(text.to_string()));
+    let unchanged = || {
+        assert!(!m.get_busy() && m.get_confirm_kind().is_empty());
+        assert!(controller.session().confirm.is_none());
+        assert!(!core.process.busy("alpha"));
+        assert_eq!(snapshot(), before);
+    };
+    assert!(controller.available(&app));
+    assert!(!crate::backups_view::worlds_blocked(&app));
+    m.invoke_restore_backup(name.as_str().into());
+    assert_eq!(m.get_confirm_kind(), "restore");
+    assert!(!m.get_confirm_open() && !m.get_busy());
+    assert!(controller.session().confirm.is_none());
+    assert_eq!(snapshot(), before);
+    m.invoke_confirm();
+    unchanged();
+    let reason = crate::settings_view::translate(&app, worlds::ZIP_RESTORE_HOLD);
+    assert_eq!(*messages.borrow(), [reason.clone(), reason]);
+    messages.borrow_mut().clear();
+    for lang in ["en", "ru"] {
+        app.global::<crate::SettingsModel>().set_lang(lang.into());
+        let reason = crate::settings_view::translate(&app, worlds::ZIP_RESTORE_HOLD);
+        assert_eq!(reason == worlds::ZIP_RESTORE_HOLD, lang == "en");
+        m.invoke_restore_backup(name.as_str().into());
+        unchanged();
+        assert_eq!(messages.borrow_mut().pop(), Some(reason.clone()));
+        controller.show_confirmation(&app, stale.clone());
+        unchanged();
+        assert_eq!(messages.borrow_mut().pop(), Some(reason.clone()));
+        controller.confirm_archive(&app, stale.clone(), "unexpected success");
+        unchanged();
+        assert_eq!(messages.borrow_mut().pop(), Some(reason.clone()));
+        controller.session().confirm = Some(stale.clone());
+        m.set_confirm_kind(
+            if lang == "en" {
+                "restore"
+            } else {
+                "delete-backup"
+            }
+            .into(),
+        );
+        m.invoke_confirm();
+        unchanged();
+        assert_eq!(messages.borrow_mut().pop(), Some(reason));
+    }
+    assert_eq!(
+        controller
+            .apply_archive(&stale, false)
+            .await
+            .err()
+            .as_deref(),
+        Some(worlds::ZIP_RESTORE_HOLD)
+    );
+    unchanged();
+}
+
 async fn refresh_fixture_worlds(app: &AppWindow) {
     app.global::<WorldsModel>().invoke_refresh();
     settled(app).await;
 }
 
-async fn settings_restore_read_orders(
+async fn settings_refresh_read_orders(
     app: &AppWindow,
+    controller: &WorldsController,
     alpha: &Path,
     snapshot_gate: &Mutex<Option<Arc<Gate>>>,
     completed: &AtomicUsize,
 ) {
     let m = app.global::<WorldsModel>();
-    let view = app.global::<ServerView>();
     let target = "read-order";
-    let restored = fixture_world(alpha, target, 710);
-    let archive = worlds::backup(alpha, target).unwrap();
+    fixture_world(alpha, target, 710);
     refresh_fixture_worlds(app).await;
     for old_first in [true, false] {
         let old = Arc::new(Gate::default());
@@ -469,23 +625,14 @@ async fn settings_restore_read_orders(
         })
         .await;
         assert!(m.get_settings_loading() && !m.get_settings_ready());
-        view.invoke_select_tab("backups".into());
-        until("backup scheduler ready", || m.get_auto_ready()).await;
-        m.set_restore_target(target.into());
-        m.invoke_restore_backup(archive.as_str().into());
-        until("same-world Restore warning", || !m.get_busy()).await;
-        assert_eq!(m.get_confirm_kind(), "restore");
+        // A newer same-scope NBT read must still retire the held snapshot.
+        fixture_world(alpha, target, 710);
         *snapshot_gate.lock().unwrap() = Some(new.clone());
-        m.invoke_confirm();
-        until("new read captured restored NBT", || {
+        controller.load_selected(app, true);
+        until("new read captured updated NBT", || {
             new.entered.load(Ordering::Acquire)
         })
         .await;
-        assert_eq!(
-            fs::read(alpha.join(target).join("level.dat")).unwrap(),
-            restored
-        );
-        view.invoke_select_tab("worlds".into());
         if old_first {
             old.release();
             until("old result delivered before fresh read", || {
@@ -539,9 +686,9 @@ async fn archive_draft_guard(app: &AppWindow, alpha: &Path) {
     let view = app.global::<ServerView>();
     let parent = "draft-parent";
     let unrelated = "draft-parent-other";
-    let archived = fixture_world(alpha, parent, 170);
+    fixture_world(alpha, parent, 170);
     let changed = fixture_world(alpha, unrelated, 172);
-    // Archive with no separated dimensions still removes applicable siblings.
+    // A ZIP without separated dimensions must not affect either sibling.
     let archive = worlds::backup(alpha, parent).unwrap();
     for dimension in ["draft-parent_nether", "draft-parent_the_end"] {
         let draft_bytes = fixture_world(alpha, dimension, 171);
@@ -572,14 +719,13 @@ async fn archive_draft_guard(app: &AppWindow, alpha: &Path) {
         // the service's exact write set. Preserve the real selected draft.
         m.set_restore_target(unrelated.into());
         m.invoke_restore_backup(archive.as_str().into());
-        until("unrelated restore warning", || !m.get_busy()).await;
-        assert_eq!(m.get_confirm_kind(), "restore");
+        assert!(!m.get_busy() && m.get_confirm_kind().is_empty());
         m.set_restore_target(parent.into());
         m.invoke_confirm();
         settled(app).await;
         assert_eq!(
             fs::read(alpha.join(unrelated).join("level.dat")).unwrap(),
-            archived
+            changed
         );
         view.invoke_select_tab("worlds".into());
         m.invoke_delete_world(unrelated.into());
@@ -610,45 +756,19 @@ async fn archive_draft_guard(app: &AppWindow, alpha: &Path) {
         m.invoke_cancel();
         m.invoke_discard_settings();
         settled(app).await;
-        view.invoke_select_tab("backups".into());
-        m.set_restore_target(parent.into());
-        m.invoke_restore_backup(archive.as_str().into());
-        until("affected Restore warning", || !m.get_busy()).await;
-        assert_eq!(m.get_confirm_kind(), "restore");
-        fs::write(alpha.join(dimension).join("level.dat"), &changed).unwrap();
-        m.set_restore_target(unrelated.into());
-        m.set_settings_dirty(true);
-        m.invoke_confirm();
-        until("affected Restore Confirm check", || !m.get_busy()).await;
-        assert!(m.get_confirm_error().contains("discard"));
-        assert_eq!(
-            fs::read(alpha.join(dimension).join("level.dat")).unwrap(),
-            changed
-        );
-        m.invoke_cancel();
-        view.invoke_select_tab("worlds".into());
-        m.invoke_discard_settings();
-        settled(app).await;
-
-        if dimension.ends_with("_nether") {
-            view.invoke_select_tab("backups".into());
-            m.set_restore_target(parent.into());
-            m.invoke_restore_backup(archive.as_str().into());
-            until("clean affected Restore warning", || !m.get_busy()).await;
-            m.invoke_confirm();
-            settled(app).await;
-            view.invoke_select_tab("worlds".into());
-            // Polling can clear the now-missing selected dimension. Either
-            // way it cannot keep the old snapshot as an editable draft.
-            assert!(!m.get_settings_dirty());
+        // Explicit Delete remains available for a dimension or its parent.
+        let target = if dimension.ends_with("_nether") {
+            dimension
         } else {
-            m.invoke_delete_world(parent.into());
-            until("clean affected Delete warning", || !m.get_busy()).await;
-            m.invoke_confirm();
-            settled(app).await;
-            assert!(!alpha.join(parent).exists());
-            assert!(m.get_selected_world().is_empty());
-        }
+            parent
+        };
+        m.invoke_delete_world(target.into());
+        until("clean affected Delete warning", || !m.get_busy()).await;
+        assert_eq!(m.get_confirm_kind(), "delete-world");
+        m.invoke_confirm();
+        settled(app).await;
+        assert!(!alpha.join(target).exists());
+        assert!(m.get_selected_world().is_empty());
         assert!(!alpha.join(dimension).exists());
         fixture_world(alpha, unrelated, 172);
     }
@@ -722,8 +842,7 @@ async fn archive_resolved_draft_guard(
     assert!(m.get_confirm_kind().is_empty());
     assert_untouched();
 
-    // Dirty alias is rejected before either warning even though the archive
-    // contains only the main world and the sibling is not the selected label.
+    // Dirty alias is rejected before Delete; restore is held regardless of alias.
     probe.store(1, Ordering::Release);
     m.invoke_delete_world(target.into());
     until("alias Delete request checked", || !m.get_busy()).await;
@@ -736,24 +855,23 @@ async fn archive_resolved_draft_guard(
     assert!(m.get_confirm_kind().is_empty());
     assert_untouched();
 
-    // Confirm doesn't trust the earlier non-overlap or a changed public field.
+    // Delete Confirm doesn't trust the earlier non-overlap.
+    view.invoke_select_tab("worlds".into());
     probe.store(0, Ordering::Release);
-    m.invoke_restore_backup(archive.as_str().into());
-    until("distinct Restore warning", || !m.get_busy()).await;
-    assert_eq!(m.get_confirm_kind(), "restore");
-    m.set_restore_target("second".into());
+    m.invoke_delete_world(target.into());
+    until("distinct Delete warning", || !m.get_busy()).await;
+    assert_eq!(m.get_confirm_kind(), "delete-world");
     for (mode, message) in [
         (1, "request the operation again"),
         (2, "Cannot verify world paths"),
     ] {
         probe.store(mode, Ordering::Release);
         m.invoke_confirm();
-        until("Restore Confirm protection", || !m.get_busy()).await;
+        until("Delete Confirm protection", || !m.get_busy()).await;
         assert!(m.get_confirm_error().contains(message));
         assert_untouched();
     }
     m.invoke_cancel();
-    view.invoke_select_tab("worlds".into());
 
     // Stop at the two workers deterministically. Only the second is already
     // under reservation; change overlap there to exercise the authoritative
@@ -910,20 +1028,12 @@ async fn archive_confirmed_swap(
     undo_swap();
     refresh_fixture_worlds(app).await;
 
-    // A real swap with unchanged non-overlap, first before Confirm, then
-    // while the actual Restore worker holds the stopped reservation.
-    for restore in [false, true] {
-        if restore {
-            view.invoke_select_tab("backups".into());
-            until("swap fixture backups", || m.get_auto_ready()).await;
-            m.set_restore_target(a.into());
-            m.invoke_restore_backup(zip.as_str().into());
-        } else {
-            m.invoke_delete_world(a.into());
-        }
+    // A real swap before Confirm and under the stopped Delete reservation.
+    for under_reservation in [false, true] {
+        m.invoke_delete_world(a.into());
         until("immutable warning captured", || !m.get_busy()).await;
         assert!(!m.get_confirm_kind().is_empty());
-        let new_b = if restore {
+        let new_b = if under_reservation {
             let confirm = Arc::new(Gate::default());
             let reserved = Arc::new(Gate::default());
             *gates.lock().unwrap() = Some(confirm.clone());
@@ -935,7 +1045,7 @@ async fn archive_confirmed_swap(
             assert!(!core.process.busy("alpha"));
             *gates.lock().unwrap() = Some(reserved.clone());
             confirm.release();
-            until("swap Restore worker under reservation", || {
+            until("swap Delete worker under reservation", || {
                 reserved.entered.load(Ordering::Acquire)
             })
             .await;
@@ -1395,24 +1505,26 @@ pub(crate) async fn checks() {
     );
     assert_eq!(fs::read(&managed_jar).unwrap(), b"inert runtime fixture");
     assert_eq!(fs::read(alpha.join("server.json")).unwrap(), managed_meta);
+    m.set_confirm_kind("restore".into());
     click_element(&app, label(&app, "Backup world"));
     settled(&app).await;
     assert_eq!(app.get_worlds_backup_count(), 1);
+    m.set_confirm_kind("restore".into());
     click(&app, "ServerScreen::backups-tab");
     until("backup metadata", || !app.get_worlds_auto_loading()).await;
     assert_eq!(app.get_worlds_active_page(), "backups");
-    assert_eq!(app.global::<WorldsModel>().get_restore_target(), "");
+    assert_eq!(m.get_restore_target(), "");
+    assert_eq!(
+        element(&app, "BackupsPage::restore-target").accessible_enabled(),
+        Some(false)
+    );
     click(&app, "BackupsPage::restore-target");
-    let choice = ElementHandle::find_by_element_id(&app, "RestoreWorldPicker::choice")
-        .find(|e| e.accessible_label().as_deref() == Some("second"))
-        .expect("second world choice");
-    choice.single_click(PointerEventButton::Left).await;
-    assert_eq!(app.global::<WorldsModel>().get_restore_target(), "second");
-    click(&app, "BackupsPage::restore-target");
-    let choice = ElementHandle::find_by_element_id(&app, "RestoreWorldPicker::choice")
-        .find(|e| e.accessible_label().as_deref() == Some("world"))
-        .expect("world choice");
-    choice.single_click(PointerEventButton::Left).await;
+    assert!(
+        ElementHandle::find_by_element_id(&app, "RestoreWorldPicker::choice")
+            .next()
+            .is_none()
+    );
+    assert_eq!(m.get_restore_target(), "");
     let original = fs::read(root.join("alpha/server.json")).unwrap();
     edit(&app, "BackupsPage::auto-days", "bad");
     click(&app, "BackupsPage::save-auto");
@@ -1462,32 +1574,34 @@ pub(crate) async fn checks() {
     settled(&app).await;
     assert!(root.join("alpha/backups/renamed.zip").exists());
     fs::write(root.join("alpha/world/region/a.mca"), "changed").unwrap();
-    app.global::<WorldsModel>()
-        .set_restore_target("world".into());
+    m.set_restore_target("world".into());
+    assert_eq!(
+        element(&app, "BackupsPage::restore-backup").accessible_enabled(),
+        Some(false)
+    );
     click(&app, "BackupsPage::restore-backup");
-    until("first captured restore warning", || !m.get_busy()).await;
-    assert!(app.get_worlds_confirm_target().contains("world"));
-    click(&app, "WorldConfirmDialog::cancel");
+    assert!(m.get_confirm_kind().is_empty());
+    m.invoke_restore_backup("renamed.zip".into());
+    assert!(!m.get_busy() && m.get_confirm_kind().is_empty());
+    m.invoke_confirm();
+    let reason = crate::settings_view::translate(&app, worlds::ZIP_RESTORE_HOLD);
+    assert!(app
+        .global::<crate::ToastsModel>()
+        .get_items()
+        .iter()
+        .any(|t| t.message == reason.as_str()));
     assert_eq!(
         fs::read(root.join("alpha/world/region/a.mca")).unwrap(),
         b"changed"
-    );
-    click(&app, "BackupsPage::restore-backup");
-    until("second captured restore warning", || !m.get_busy()).await;
-    app.global::<WorldsModel>()
-        .set_restore_target("second".into());
-    click(&app, "WorldConfirmDialog::confirm");
-    settled(&app).await;
-    assert_eq!(
-        fs::read(root.join("alpha/world/region/a.mca")).unwrap(),
-        b"world"
     );
     assert_eq!(
         fs::read(root.join("alpha/second/region/a.mca")).unwrap(),
         b"second"
     );
     assert!(!root.join("alpha/level.dat").exists());
+    m.set_confirm_kind("restore".into());
     click(&app, "BackupsPage::delete-backup");
+    assert_eq!(m.get_confirm_kind(), "delete-backup");
     click(&app, "WorldConfirmDialog::cancel");
     assert!(root.join("alpha/backups/renamed.zip").exists());
     click(&app, "BackupsPage::delete-backup");
@@ -2143,7 +2257,14 @@ pub(crate) async fn checks() {
     settled(&app).await;
     #[cfg(unix)]
     stopped_only_settings(&app, &core, &settings, &alpha).await;
-    settings_restore_read_orders(&app, &alpha, &snapshot_gate, &reads_completed).await;
+    settings_refresh_read_orders(
+        &app,
+        bridge.worlds_view(),
+        &alpha,
+        &snapshot_gate,
+        &reads_completed,
+    )
+    .await;
     archive_draft_guard(&app, &alpha).await;
     archive_resolved_draft_guard(
         &app,

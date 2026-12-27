@@ -16,7 +16,7 @@ pub(crate) fn navigation_blocked(app: &AppWindow) -> bool {
 
 pub(crate) fn worlds_blocked(app: &AppWindow) -> bool {
     let m = app.global::<WorldsModel>();
-    m.get_busy() || m.get_saving_auto() || !m.get_confirm_kind().is_empty() || m.get_mr_dialog()
+    m.get_busy() || m.get_saving_auto() || m.get_confirm_open() || m.get_mr_dialog()
 }
 
 pub(crate) fn blocks_server_action(app: &AppWindow, id: &str) -> bool {

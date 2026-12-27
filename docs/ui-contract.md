@@ -1204,7 +1204,7 @@ RU/probes и usable editor bounds на940×620/1280×820. Реальный GUI �
    becomes eligible on the first scheduler pass with a real, correctly typed world
    marker. Selected clocks each eligible target independently using validated ZIP
    v1 source metadata, never a guessed/renamed filename.
-  Commentless legacy backups still restore but don't postpone selected schedules.
+  Commentless legacy backups remain listed but don't postpone selected schedules.
    A selected parent and its selected, currently eligible Bukkit siblings form
   one target. A validated layout for that parent postpones the group only when
   each selected sibling has archived world markers: exact `level.dat[_old]`
@@ -1305,8 +1305,8 @@ RU/probes и usable editor bounds на940×620/1280×820. Реальный GUI �
   `BackupsPage::content` owns wheel/keyboard scrolling for the complete list;
   checkbox/name columns, model selection and disabled/a11y state are unchanged.
   Automatic scope's separate bounded selection list is intentionally unchanged.
-  History warnings bind the listed archive identity; Restore verifies it again
-  at the final service guard. `BackupsPage::{manual,manual-checkbox,create-manual,
+  Rename/Delete warnings bind the listed archive identity.
+  `BackupsPage::{manual,manual-checkbox,create-manual,
   interval-enabled,retention-enabled}` are new; the compact Restore icon keeps
   its exact accessible label. `WorldsModel.confirm-kind="retention"` and
   `confirm-age:string` warn on enabling/tightening legacy mtime retention.
@@ -1461,8 +1461,9 @@ seed/difficulty=`"unknown"`, auto-days/auto-keep=`"0"`.
 | gamerules | [GameruleItem] |
 | backups / backup-count / backup-dialog | [BackupItem] / int / bool |
 | auto-loading / auto-days / auto-keep / saving-auto / auto-error | bool / string / string / bool / string |
-| restore-target | string; dropdown выбирает **существующий распознанный мир**, не имя из архива |
-| confirm-kind / confirm-target / rename-name / confirm-error | strings; kind=`delete-world|rename-backup|restore|delete-backup|delete-pack` или пусто |
+| restore-target | string; сохранено для совместимости, выбор отключён, значение не даёт допуска |
+| confirm-kind / confirm-target / rename-name / confirm-error | strings; kind=`delete-world|rename-backup|delete-backup|delete-pack|retention` или пусто |
+| confirm-open | bool, out / `get_confirm_open()`; блокирует интерфейс только при непустом `confirm-kind`, кроме устаревшего `restore`, в том числе при первом показе экрана |
 | picking / installing / download-url | bool / bool / string |
 | mr-dialog / mr-query / mr-searching / mr-error / mr-results | bool / string / bool / string / [DatapackProject] |
 
@@ -1481,12 +1482,22 @@ edit-rule(int index,string value); edit-flag(string name,bool value); edit-diffi
 save-settings(); discard-settings(); copy-seed(); suspend-settings();
 ```
 
-`delete-world`, `rename-backup`, `restore-backup`, `delete-backup`, `delete-pack`
+**Временный запрет Worlds ZIP (Linux/Windows).** `restore-backup(string)` /
+`on_restore_backup` сохранён, но на вкладке миров сообщает о риске потери данных
+через локализованное уведомление без подтверждения. `BackupsPage::restore-notice`
+виден и без нажатия; `restore-target` и `restore-backup` отключены, причина
+доступна в EN/RU через accessible-description. Галерея `restore` и
+`worlds-reference-restore` показывает этот экран без модального окна. В `restore`,
+как и в `backups`, переименование и удаление меняют только данные демонстрации.
+Устаревшие подтверждения и задания отвергаются; `worlds::{restore,restore_to,
+restore_guarded}` отказывают до поиска мира, вызова guard, staging и записи.
+Это не касается `ServerBackupsModel` и полного восстановления сервера.
+
+`delete-world`, `rename-backup`, `delete-backup`, `delete-pack`
 только открывают подтверждение. В Rust отдельно сохраняется immutable
 `Confirmation {scope,kind,name,enabled,target_world,archive_paths}`. Смена restore-target или
 других публичных UI-полей **после** открытия не перенаправляет Confirm. Cancel
-не запускает filesystem work. Restore target всегда явный, поэтому человеческое
-переименование ZIP не мешает восстановлению. Header/tab controls не работают
+не запускает filesystem work. Header/tab controls не работают
 сквозь модальные окна. Worlds и Backups проходят Files/Config dirty guards.
 Back/смена сервера закрывают session; уход на соседнюю вкладку сохраняет
 world draft только в текущем server scope и инвалидирует прежние completions.
@@ -1509,9 +1520,9 @@ Hide отменяет ещё не допущенное сохранение, н�
   `refreshing` / `packs-refreshing` are nonblocking job state. Errors are
   inline; initial contextual Retry opens a fresh session.
   Selected NBT reads have their own revision, separate from packs; a newer read
-  or an admitted affected Restore/Delete retires the old read before it may
+  or an admitted affected Delete retires the old read before it may
   change loading, feedback, the snapshot or the draft.
-- Backup, Restore и Delete world — **stopped-only**, runtime reservation
+- Backup и Delete world — **stopped-only**, runtime reservation
   проверяет running map независимо от UI. Start (включая scheduler/watchdog),
   version, Files mutations и другие ручные/auto операции разделяют admission.
   Reservation перемещается внутрь non-cancellable blocking closure и живёт до
@@ -1539,6 +1550,8 @@ Hide отменяет ещё не допущенное сохранение, н�
   неизвестная версия/повреждённые metadata отвергаются до publish. Коллизия
   main-relative пути с настоящим sibling prefix отклоняет Backup до публикации
   ZIP вместо записи двух одинаковых members.
+- **Только историческая логика ZIP Restore на тестовых фикстурах** (включая
+  описание staging/rollback ниже, не действующая гарантия сохранности):
   Restore также понимает старый root-prefixed `<oldworld>/...` layout.
   Vanilla `DIM-1`, `DIM1`, custom files остаются **внутри** выбранного мира.
   Recognized separated dimensions перенаправляются в chosen-world siblings.
@@ -1565,7 +1578,7 @@ Hide отменяет ещё не допущенное сохранение, н�
   Worlds/datapacks принимают Stored/Deflated (все старые generated backups);
   другие codecs явно отвергаются через raw metadata inspection до создания
   potentially unbounded dictionary decoder. Files policy не изменена.
-  CRC/truncation/limits проверяются в staging **до** изменения real worlds.
+  В тестовой реализации Restore CRC/truncation/limits проверяются в staging.
   Затем rename old directories в owned rollback container и publish всех
   новых; при I/O failure оба этапа откатываются. Если rollback сам невозможен,
   recovery directories сохраняются, путь возвращается в error. Это не
@@ -1574,7 +1587,7 @@ Hide отменяет ещё не допущенное сохранение, н�
   и только точно совпавшие timestamp backups, не `foo-bar` при удалении `foo`.
   Человечески переименованные архивы без узнаваемого timestamp остаются (нет
   неявной/новой metadata для привязки).
-  Before warning, Restore/Delete capture the server root, required main,
+  Before warning, Delete captures the server root, required main,
   `_nether` and `_the_end` (including absence), and the selected directory if
   any. At Confirm, under the stopped reservation, and at the final archive
   service write guard, every original identity and presence must still match,
@@ -1586,7 +1599,7 @@ Hide отменяет ещё не допущенное сохранение, н�
   a stale dirty settings baseline must be explicitly discarded/reloaded.
   Unrelated/rejected work preserves the draft, selection and settings read
   revision. Pending NBT results wait for the write outcome; a successful
-  affected write invalidates them before Clear (Delete) or Reread (Restore).
+  affected write invalidates them before Clear (Delete).
   The reservation serializes manager operations; external filesystem changes
   can still race the last identity check and subsequent path-based renames.
 - Datapacks: local ZIP или folder с root pack.mcmeta, collision suffix; source
@@ -1641,9 +1654,8 @@ Ids (labels localized, ids immutable):
 - `WorldsTab::difficulty|rule-row|rule-value|rule-switch`; rules repeated,
   labels announce modified state.
 - `WorldsTab::install-zip|install-folder|modrinth|download-url|download|pack-row|toggle-pack|delete-pack`.
-- `BackupsDialog::close|auto-days|auto-keep|save-auto|restore-target|backup-row|backup-name|rename-backup|restore-backup|delete-backup`.
-  restore-target — combobox; repeated popup items `RestoreWorldPicker::choice`,
-  accessible label каждого — имя мира.
+- `BackupsPage::auto-days|auto-keep|save-auto|restore-target|restore-notice|backup-row|backup-name|rename-backup|restore-backup|delete-backup`.
+  `restore-target` — disabled combobox, popup не открывается.
 - `WorldConfirmDialog::rename-name|cancel|confirm`.
 - `DatapackSearchDialog::close|query|search|cancel-work|project-row|install`.
 
@@ -3605,8 +3617,8 @@ caption wraps without enlarging the34px masked input.
 Settings loading destroys the same draft ScrollView/controls as before; a new
 noninteractive growing loading-body owns the remaining space so header/search/
 category y positions stay stable across ready/error/saving/loading. Restore
-picker's real34px scope and Theme.accent focused border follow shared controls;
-Home/End/arrows still assign only an explicit target, never restore on selection.
+picker retains its 34px frame but is disabled during the Worlds ZIP hold;
+Home/End/arrows do not assign a target.
 Config's current restart/64×64 hint has a matching bundled RU entry (the old key
 including “Export arrives later.” is no longer its translation lookup).
 

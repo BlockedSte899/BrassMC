@@ -51,6 +51,8 @@ export global WorldsModel {
     in-out property <string> auto-error;
     in-out property <string> restore-target;
     in-out property <string> confirm-kind;
+    // A legacy ZIP restore ticket is rejected by Rust, never a visible modal.
+    out property <bool> confirm-open: confirm-kind != "" && confirm-kind != "restore";
     in-out property <string> confirm-target;
     in-out property <string> rename-name;
     in-out property <string> confirm-error;

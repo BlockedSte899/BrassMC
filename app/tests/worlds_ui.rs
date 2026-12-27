@@ -185,11 +185,13 @@ fn key(app: &AppWindow, text: impl Into<slint::SharedString>) {
 fn worlds_probes_russian_modals_geometry_and_disabled_native_inputs() {
     i_slint_backend_testing::init_integration_test_with_mock_time();
     let app = AppWindow::new().unwrap();
+    // The retired kind predates ServerScreen: no change handler can be required.
+    let m = app.global::<WorldsModel>();
+    m.set_confirm_kind("restore".into());
     app.show().unwrap();
     app.global::<Nav>().set_current_screen("server".into());
     app.global::<ServerView>().set_active_tab("worlds".into());
     app.global::<ServerView>().set_status("stopped".into());
-    let m = app.global::<WorldsModel>();
     m.set_ready(true);
     m.set_server_id("alpha".into());
     m.set_selected_world("world".into());
@@ -212,6 +214,10 @@ fn worlds_probes_russian_modals_geometry_and_disabled_native_inputs() {
     assert_eq!(label(&app, "AppWindow::probe-worlds-selected"), "world");
     slint::select_bundled_translation("ru").unwrap();
     assert_eq!(label(&app, "ServerScreen::worlds-tab"), "Миры");
+    assert_eq!(
+        element(&app, "ServerScreen::backups-tab").accessible_enabled(),
+        Some(true)
+    );
     assert_eq!(label(&app, "WorldsTab::install-zip"), "Установить ZIP");
     assert_eq!(label(&app, "WorldsTab::save-settings"), "Сохранить");
     assert_eq!(
@@ -251,8 +257,37 @@ fn worlds_probes_russian_modals_geometry_and_disabled_native_inputs() {
         Some(false)
     );
     m.set_busy(false);
-    m.set_confirm_kind("restore".into());
-    m.set_confirm_target("world.zip → world".into());
+    assert_eq!(m.get_confirm_kind(), "restore");
+    assert!(!m.get_confirm_open());
+    m.set_manual_count(1);
+    for id in [
+        "ServerScreen::worlds-tab",
+        "BackupsPage::create-manual",
+        "BackupsPage::rename-backup",
+        "BackupsPage::delete-backup",
+    ] {
+        assert_eq!(element(&app, id).accessible_enabled(), Some(true), "{id}");
+    }
+    assert_eq!(
+        element(&app, "BackupsPage::restore-backup").accessible_enabled(),
+        Some(false)
+    );
+    assert!(
+        ElementHandle::find_by_element_id(&app, "WorldConfirmDialog::confirm")
+            .next()
+            .is_none()
+    );
+    m.set_confirm_kind("delete-backup".into());
+    m.set_confirm_target("world.zip".into());
+    assert!(m.get_confirm_open());
+    for id in [
+        "ServerScreen::worlds-tab",
+        "BackupsPage::create-manual",
+        "BackupsPage::delete-backup",
+    ] {
+        assert_eq!(element(&app, id).accessible_enabled(), Some(false), "{id}");
+    }
+    m.set_manual_count(0);
     assert_eq!(label(&app, "WorldConfirmDialog::confirm"), "Подтвердить");
     assert_eq!(
         element(&app, "BackupsPage::auto-days").accessible_enabled(),
@@ -609,14 +644,19 @@ fn worlds_probes_russian_modals_geometry_and_disabled_native_inputs() {
                 .unwrap();
             assert_eq!(glyph.size(), slint::LogicalSize::new(14., 14.));
             assert!(restore.accessible_label().unwrap().contains(&backup));
-            assert_eq!(
-                restore.accessible_description().as_deref(),
-                Some(if language == "ru" {
-                    "Восстановить"
-                } else {
-                    "Restore"
-                })
-            );
+            let reason = if language == "ru" {
+                "Восстановление миров из ZIP временно отключено из-за риска потери данных."
+            } else {
+                "World ZIP restore is temporarily disabled to prevent data loss."
+            };
+            assert_eq!(label(&app, "BackupsPage::restore-notice"), reason);
+            let picker = element(&app, "BackupsPage::restore-target");
+            for control in [&picker, &restore] {
+                assert_eq!(control.accessible_enabled(), Some(false));
+                assert_eq!(control.accessible_description().as_deref(), Some(reason));
+            }
+            assert_eq!(rename.accessible_enabled(), Some(true));
+            assert_eq!(delete.accessible_enabled(), Some(true));
             assert!(restore.size().width <= 32.);
             no_horizontal_overlap(&name, &rename);
             no_horizontal_overlap(&rename, &restore);

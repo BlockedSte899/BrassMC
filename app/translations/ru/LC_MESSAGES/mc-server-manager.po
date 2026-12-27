@@ -2892,8 +2892,11 @@ msgstr "Восстановить бэкап?"
 msgid "Restore into world:"
 msgstr "Восстановить в мир:"
 
-msgid "Restore replaces the chosen world and its separated dimensions, never server files. Stop the server first."
-msgstr "Восстановление заменяет выбранный мир и его отдельные измерения, но не файлы сервера. Сначала остановите сервер."
+msgid "World ZIP restore is temporarily disabled to prevent data loss."
+msgstr "Восстановление миров из ZIP временно отключено из-за риска потери данных."
+
+msgid "Stop the server before creating a backup."
+msgstr "Перед созданием бэкапа остановите сервер."
 
 msgid "Retention (days)"
 msgstr "Хранение (дней)"
@@ -2925,8 +2928,8 @@ msgstr "Прокси-серверы не поддерживают миры"
 msgid "Stop the server before this operation"
 msgstr "Перед этой операцией остановите сервер"
 
-msgid "Stop the server before backup, restore or deletion"
-msgstr "Перед бэкапом, восстановлением или удалением остановите сервер"
+msgid "Stop the server before backup or deletion"
+msgstr "Перед бэкапом или удалением остановите сервер"
 
 msgid "Choose an existing target world explicitly"
 msgstr "Явно выберите существующий целевой мир"

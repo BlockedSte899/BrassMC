@@ -1,8 +1,9 @@
 use super::*;
+#[cfg(test)]
+use std::io::{Read, Write};
 use std::{
     collections::{BTreeSet, HashSet},
     fs::File,
-    io::{Read, Write},
     time::{Duration, SystemTime},
 };
 use zip::write::SimpleFileOptions;
@@ -293,7 +294,7 @@ pub(super) fn delete_old_backups_at(
 
 /// Filename spelling (including an apparent legacy timestamp) is not proof
 /// of origin after Rename. Only accepted layout metadata of managed ZIPs
-/// drives the opt-in per-world due clock; legacy archives still restore normally.
+/// drives the opt-in per-world due clock; legacy archives remain listed.
 pub(super) fn attributed_backup(
     root: &Path,
     name: &str,
@@ -308,7 +309,12 @@ pub(super) fn attributed_backup(
     let members: Vec<_> = archive_members(&mut archive, MAX_WORLD_BYTES)
         .ok()?
         .into_iter()
-        .map(|(name, dir, size)| Member { name, dir, size })
+        .map(|(name, dir, _size)| Member {
+            name,
+            dir,
+            #[cfg(test)]
+            size: _size,
+        })
         .collect();
     let validated = classify_layout(&members, archive.comment()).ok()?;
     if members.is_empty()
@@ -350,9 +356,11 @@ fn archived_sibling_is_world(
 struct Member {
     name: String,
     dir: bool,
+    #[cfg(test)]
     size: u64,
 }
 struct RestoreLayout {
+    #[cfg(test)]
     base: Option<String>,
     dimensions: BTreeSet<String>,
 }
@@ -372,6 +380,7 @@ fn classify_layout(members: &[Member], comment: &[u8]) -> Result<RestoreLayout, 
             }
         }
         return Ok(RestoreLayout {
+            #[cfg(test)]
             base: None,
             dimensions: layout.dimensions,
         });
@@ -457,7 +466,11 @@ fn classify_layout(members: &[Member], comment: &[u8]) -> Result<RestoreLayout, 
         dimension_base = Some(source.to_string());
         dimensions.insert(first.to_string());
     }
-    Ok(RestoreLayout { base, dimensions })
+    Ok(RestoreLayout {
+        #[cfg(test)]
+        base,
+        dimensions,
+    })
 }
 pub(crate) fn archive_members(
     archive: &mut zip::ZipArchive<files::MetadataBudget>,
@@ -514,38 +527,28 @@ pub(crate) fn archive_members(
     }
     Ok(members)
 }
-/// Legacy entry point only infers a target from an unrenamed timestamp name.
-/// The UI always calls restore_to with an explicit selected target.
-pub fn restore(root: &Path, name: &str) -> Result<(), String> {
-    let worlds = list_checked(root, Some(&configured_level(root)?))?;
-    let candidates: Vec<_> = worlds
-        .iter()
-        .filter(|w| backup_matches(name, &w.name))
-        .collect();
-    if candidates.len() != 1 {
-        return Err("Choose an explicit target world for this backup".into());
-    }
-    restore_to(root, name, &candidates[0].name)
+pub(crate) const ZIP_RESTORE_HOLD: &str =
+    "World ZIP restore is temporarily disabled to prevent data loss.";
+
+// Refuse even before legacy target discovery. No path resolution, caller
+// guard, staging or rollback until published trees can be retained safely.
+pub fn restore(_root: &Path, _name: &str) -> Result<(), String> {
+    Err(ZIP_RESTORE_HOLD.into())
 }
 pub fn restore_to(root: &Path, name: &str, target: &str) -> Result<(), String> {
     restore_guarded(root, name, target, |_| Ok(()))
 }
 pub(crate) fn restore_guarded(
-    root: &Path,
-    name: &str,
-    target: &str,
-    guard: impl Fn(&WorldTargets) -> Result<(), String>,
+    _root: &Path,
+    _name: &str,
+    _target: &str,
+    _guard: impl Fn(&WorldTargets) -> Result<(), String>,
 ) -> Result<(), String> {
-    restore_with_limit(
-        root,
-        name,
-        target,
-        MAX_WORLD_BYTES,
-        &|_, _, _| Ok(()),
-        guard,
-    )
+    Err(ZIP_RESTORE_HOLD.into())
 }
 
+// Historical implementation for isolated archive/rollback fixtures only.
+#[cfg(test)]
 fn restore_with_limit(
     root: &Path,
     name: &str,
@@ -781,6 +784,7 @@ impl WorldTargets {
 /// Rename old directories into an owned rollback container, then publish all
 /// staged directories. I/O failure reverses BOTH phases. Rollback failures keep
 /// the owned old container and return its recovery path instead of deleting it.
+#[cfg(test)]
 fn replace_worlds(
     stage: tempfile::TempDir,
     targets: &WorldTargets,
@@ -891,7 +895,7 @@ pub(crate) fn delete_guarded(
     Ok(())
 }
 #[cfg(test)]
-pub(crate) fn restore_test_limit(
+pub(in crate::services::server) fn restore_test_limit(
     root: &Path,
     name: &str,
     target: &str,
@@ -991,7 +995,15 @@ mod identity_tests {
             }
         };
         fs::write(root.join("world/level.dat"), b"changed content").unwrap();
-        restore_guarded(root, &zip, "world", guard(before())).unwrap();
+        restore_with_limit(
+            root,
+            &zip,
+            "world",
+            MAX_WORLD_BYTES,
+            &|_, _, _| Ok(()),
+            guard(before()),
+        )
+        .unwrap();
         assert_eq!(fs::read(root.join("world/level.dat")).unwrap(), b"original");
         delete_guarded(root, "world", guard(before())).unwrap();
         assert!(!root.join("world").exists());
@@ -1055,7 +1067,7 @@ mod identity_tests {
                         .ok_or("identity or presence changed".into())
                 };
                 let result = if restore {
-                    restore_guarded(root, &zip, "A", guard)
+                    restore_with_limit(root, &zip, "A", MAX_WORLD_BYTES, &|_, _, _| Ok(()), guard)
                 } else {
                     delete_guarded(root, "A", guard)
                 };

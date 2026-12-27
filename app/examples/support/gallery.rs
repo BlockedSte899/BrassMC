@@ -2161,6 +2161,9 @@ pub fn show(app: &AppWindow, preset: &str, lang: &str, light: bool) -> Result<()
     app.global::<ServersModel>().set_rename_error("".into());
     app.global::<ServerBackupsModel>()
         .set_restore_warning("".into());
+    // Reusing the gallery after a Server preset must not mask Worlds history.
+    app.global::<ServerBackupsModel>()
+        .set_confirm_kind("".into());
     app.global::<DesktopModel>().set_quitting(false);
     app.global::<DesktopModel>().set_notifications_enabled(true);
     let view = app.global::<ServerView>();
@@ -2416,6 +2419,7 @@ pub fn show(app: &AppWindow, preset: &str, lang: &str, light: bool) -> Result<()
     worlds.set_expanded_project("".into());
     worlds.set_gallery(list(vec![]));
     worlds.set_confirm_kind("".into());
+    worlds.set_confirm_target("".into());
     worlds.set_confirm_error("".into());
     worlds.set_auto_error("".into());
     worlds.set_mr_error("".into());
@@ -2448,7 +2452,6 @@ pub fn show(app: &AppWindow, preset: &str, lang: &str, light: bool) -> Result<()
         name: "community — safe fixture backup.zip".into(),
     }]));
     worlds.set_backup_count(1);
-    worlds.set_restore_target("community_world".into());
     worlds.set_mr_results(list(vec![DatapackProject {
         project_id: "fixture-only".into(),
         title: "Community exploration".into(),
@@ -2937,12 +2940,7 @@ pub fn show(app: &AppWindow, preset: &str, lang: &str, light: bool) -> Result<()
             worlds.set_selected_world("".into());
         }
         "worlds-error" => worlds.set_settings_error(error(lang)),
-        "backups" => worlds.set_backup_dialog(true),
-        "restore" => {
-            worlds.set_backup_dialog(true);
-            worlds.set_confirm_kind("restore".into());
-            worlds.set_confirm_target("community backup.zip → community_world".into());
-        }
+        "backups" | "restore" => worlds.set_backup_dialog(true),
         "rename-backup" => {
             worlds.set_backup_dialog(true);
             worlds.set_confirm_kind("rename-backup".into());
@@ -3749,7 +3747,6 @@ fn worlds_reference(app: &AppWindow, preset: &str) {
         preset,
         "worlds-reference-backups" | "worlds-reference-restore"
     ));
-    m.set_restore_target("".into());
     m.set_backups(list(
         [
             "Cedar Valley — before expansion.zip",
@@ -3793,11 +3790,6 @@ fn worlds_reference(app: &AppWindow, preset: &str) {
     ));
     if preset == "worlds-reference-running" {
         app.global::<ServerView>().set_status("running".into());
-    }
-    if preset == "worlds-reference-restore" {
-        m.set_restore_target(names[0].into());
-        m.set_confirm_target("Cedar Valley — before expansion.zip → Cedar Valley".into());
-        m.set_confirm_kind("restore".into());
     }
     if matches!(
         preset,
@@ -3896,12 +3888,7 @@ fn fixture_backups(app: &AppWindow, preset: &str, lang: &str) {
             .collect(),
     ));
     w.set_backup_count(3);
-    w.set_restore_target(
-        w.get_worlds()
-            .row_data(0)
-            .map(|r| r.name)
-            .unwrap_or_default(),
-    );
+    w.set_restore_target("".into());
     let s = app.global::<ServerBackupsModel>();
     s.set_ready(true);
     s.set_server_track(preset.starts_with("backups-server"));
@@ -4227,22 +4214,17 @@ pub fn wire_worlds_demo(app: &AppWindow) {
             }
         }
     });
-    for kind in ["restore", "rename-backup", "delete-backup", "delete-world"] {
+    for kind in ["rename-backup", "delete-backup", "delete-world"] {
         let weak = app.as_weak();
         let show = move |name: SharedString| {
             if let Some(app) = weak.upgrade() {
                 let m = app.global::<WorldsModel>();
-                m.set_confirm_target(if kind == "restore" {
-                    format!("{name} → {}", m.get_restore_target()).into()
-                } else {
-                    name.clone()
-                });
+                m.set_confirm_target(name.clone());
                 m.set_rename_name(name);
                 m.set_confirm_kind(kind.into());
             }
         };
         match kind {
-            "restore" => m.on_restore_backup(show),
             "rename-backup" => m.on_rename_backup(show),
             "delete-world" => m.on_delete_world(show),
             _ => m.on_delete_backup(show),

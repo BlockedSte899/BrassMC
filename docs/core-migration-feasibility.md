@@ -11,6 +11,22 @@ See the current `docs/ui-contract.md` contract and its limitations.
 §§3 and 5 below was removed. A launch path is not proof of ownership. Retaining
 those files does not add a version rollback transaction.
 
+## Temporary hold: Worlds ZIP restore only
+
+The previous algorithm can delete the old world tree on **success** when
+the rollback container is dropped. On **rollback** after partial publication,
+a tree already visible to writers can be moved back into disposable staging
+and deleted there, including late changes. This need not be the original
+tree: a clean rollback normally reinstates it. A failed rollback can leave
+recovery directories. Neither outcome guarantees preservation of all variants.
+
+Refuse all Worlds ZIP restore entries before staging or filesystem changes
+on Linux and Windows. Keep ZIP creation, export, rename, deletion and the
+separate full-server restore unchanged. Before re-enabling, retain all
+displaced and published trees outside live data and both histories, verify
+identity and no-clobber moves for main/Nether/End in both directions, and
+test interrupted publication and recovery on both platforms.
+
 ## Same-core directory handoff: experiment only, not a production fix
 
 `manager/version_stage.rs` is compiled only for Linux/Windows unit tests.

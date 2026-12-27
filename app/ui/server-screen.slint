@@ -30,7 +30,7 @@ import { WorldsTab, WorldConfirmDialog, DatapackSearchDialog } from "worlds-tab.
 
 export component ServerScreen inherits FocusScope {
     focus-on-click: false; focus-on-tab-navigation: false;
-    private property <bool> file-modal: root.confirm-open || LaunchModel.version-open || LaunchModel.confirm-open || FilesModel.dialog != "" || EditorModel.open || ImageViewerModel.open || WorldsModel.mr-dialog || WorldsModel.confirm-kind != "" || ServerBackupsModel.confirm-kind != "" || ServerBackupsModel.busy || ModsModel.delete-confirm || ConfigModel.discard-open || VelocityModel.discard-open || VelocityModel.add-dialog || ConfigModel.saving || ConfigModel.picking || VelocityModel.saving;
+    private property <bool> file-modal: root.confirm-open || LaunchModel.version-open || LaunchModel.confirm-open || FilesModel.dialog != "" || EditorModel.open || ImageViewerModel.open || WorldsModel.mr-dialog || WorldsModel.confirm-open || ServerBackupsModel.confirm-kind != "" || ServerBackupsModel.busy || ModsModel.delete-confirm || ConfigModel.discard-open || VelocityModel.discard-open || VelocityModel.add-dialog || ConfigModel.saving || ConfigModel.picking || VelocityModel.saving;
     private property <bool> confirm-open <=> ServerView.action-open;
     private property <bool> launch-modal-eligible: Nav.current-screen == "server" && ServerView.active-tab == "launch" && !root.file-modal && !DesktopModel.quitting && LaunchModel.ready && !LaunchModel.loading && !LaunchModel.picking;
     private property <bool> command-eligible: root.launch-modal-eligible && LaunchModel.command != "";
@@ -306,7 +306,7 @@ export component ServerScreen inherits FocusScope {
     if EditorModel.open : EditorDialog { width: 100%; height: 100%; }
     if ImageViewerModel.open : ImageViewerDialog { width: 100%; height: 100%; }
     if WorldsModel.mr-dialog : DatapackSearchDialog { width: 100%; height: 100%; }
-    if WorldsModel.confirm-kind != "" : WorldConfirmDialog { width: 100%; height: 100%; }
+    if WorldsModel.confirm-open : WorldConfirmDialog { width: 100%; height: 100%; }
     if ServerBackupsModel.confirm-kind != "" : ServerBackupConfirm { width: 100%; height: 100%; }
     if ModsModel.delete-confirm : ModDeleteDialog { width: 100%; height: 100%; }
     if VelocityModel.add-dialog : VelocityAddDialog { width: 100%; height: 100%; }

@@ -202,7 +202,7 @@ impl ServerBridge {
                     if (worlds_route && app.global::<ServerView>().get_is_proxy())
                         || (was_worlds
                             && (worlds.get_mr_dialog()
-                                || !worlds.get_confirm_kind().is_empty()
+                                || worlds.get_confirm_open()
                                 || worlds.get_busy()
                                 || worlds.get_picking()
                                 || worlds.get_installing()))

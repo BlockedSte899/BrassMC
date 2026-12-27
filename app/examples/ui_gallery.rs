@@ -72,7 +72,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    if args[0].starts_with("worlds-reference") || args[0].starts_with("backups") {
+    if args[0].starts_with("worlds-reference")
+        || args[0].starts_with("backups")
+        || args[0] == "restore"
+    {
         gallery::wire_worlds_demo(&app);
         gallery::wire_backups_demo(&app);
     }
