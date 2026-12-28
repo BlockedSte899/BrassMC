@@ -15,6 +15,9 @@ pub mod mods;
 pub mod players;
 pub mod process;
 pub mod properties;
+// Only exercised by synthetic tests until registry and admission are wired.
+#[cfg(all(test, target_os = "linux"))]
+mod restore_hold;
 pub mod runtime;
 pub mod velocity;
 #[cfg(any(target_os = "linux", windows))]
