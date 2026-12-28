@@ -547,11 +547,11 @@ fn publish(src: &Path, dest: &Path) -> Result<(), String> {
 /// Bound central-directory allocation BEFORE ZipArchive collects metadata.
 /// ZIP64 is accepted, but multi-disk and trailing-data ZIPs are not supported.
 fn preflight_directory(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
+    length: u64,
     max_entries: usize,
     max_directory: u64,
 ) -> Result<(u64, Vec<u8>), String> {
-    let length = file.metadata().map_err(|e| e.to_string())?.len();
     let tail_len = length.min(65_557) as usize;
     file.seek(SeekFrom::End(-(tail_len as i64)))
         .map_err(|e| e.to_string())?;
@@ -681,7 +681,16 @@ pub(crate) fn safe_archive(
     max_entries: usize,
     max_directory: u64,
 ) -> Result<zip::ZipArchive<MetadataBudget>, String> {
-    let (metadata_start, metadata) = preflight_directory(&mut file, max_entries, max_directory)?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    let metadata = preflight_directory(&mut file, length, max_entries, max_directory)?;
+    open_archive(file, metadata, max_entries, max_directory)
+}
+fn open_archive<R: Read + Seek>(
+    file: R,
+    (metadata_start, metadata): (u64, Vec<u8>),
+    max_entries: usize,
+    max_directory: u64,
+) -> Result<zip::ZipArchive<MetadataBudget<R>>, String> {
     let budget = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(max_directory * 2));
     let archive = zip::ZipArchive::new(MetadataBudget {
         file,
@@ -696,8 +705,8 @@ pub(crate) fn safe_archive(
     }
     Ok(archive)
 }
-pub(crate) struct MetadataBudget {
-    file: File,
+pub(crate) struct MetadataBudget<R = File> {
+    file: R,
     budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     metadata_start: u64,
     metadata: Vec<u8>,
@@ -711,7 +720,30 @@ pub(crate) fn distinct_archive(
     max_entries: usize,
     max_directory: u64,
 ) -> Result<zip::ZipArchive<MetadataBudget>, String> {
-    let (_, metadata) = preflight_directory(&mut file, max_entries, max_directory)?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    let (_, metadata) = preflight_directory(&mut file, length, max_entries, max_directory)?;
+    let count = distinct_count(&metadata, max_entries)?;
+    check_distinct_count(safe_archive(file, max_entries, max_directory)?, count)
+}
+
+/// Restore's receipt-bound reader has a fixed length and authenticated reads.
+/// Check names and parse the directory from the same bounded metadata buffer.
+#[cfg(target_os = "linux")]
+pub(crate) fn distinct_archive_with_length<R: Read + Seek>(
+    mut file: R,
+    length: u64,
+    max_entries: usize,
+    max_directory: u64,
+) -> Result<zip::ZipArchive<MetadataBudget<R>>, String> {
+    let metadata = preflight_directory(&mut file, length, max_entries, max_directory)?;
+    let count = distinct_count(&metadata.1, max_entries)?;
+    check_distinct_count(
+        open_archive(file, metadata, max_entries, max_directory)?,
+        count,
+    )
+}
+
+fn distinct_count(metadata: &[u8], max_entries: usize) -> Result<usize, String> {
     let mut at = 0usize;
     let mut count = 0usize;
     let mut names = HashSet::new();
@@ -742,13 +774,18 @@ pub(crate) fn distinct_archive(
             return Err("Too many ZIP central entries".into());
         }
     }
-    let archive = safe_archive(file, max_entries, max_directory)?;
+    Ok(count)
+}
+fn check_distinct_count<R: Read + Seek>(
+    archive: zip::ZipArchive<MetadataBudget<R>>,
+    count: usize,
+) -> Result<zip::ZipArchive<MetadataBudget<R>>, String> {
     if archive.len() != count {
         return Err("Duplicate or inconsistent ZIP central inventory".into());
     }
     Ok(archive)
 }
-impl Read for MetadataBudget {
+impl<R: Read + Seek> Read for MetadataBudget<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let remaining = self.budget.load(std::sync::atomic::Ordering::Relaxed);
         if remaining == u64::MAX {
@@ -802,7 +839,7 @@ impl Read for MetadataBudget {
         Ok(n)
     }
 }
-impl Seek for MetadataBudget {
+impl<R: Seek> Seek for MetadataBudget<R> {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(position)
     }

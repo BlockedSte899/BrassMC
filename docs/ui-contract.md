@@ -1369,6 +1369,12 @@ RU/probes и usable editor bounds на940×620/1280×820. Реальный GUI �
   directory epoch, live and archive identity, and the dashboard scope.
   Restore validates the whole archive into a private same-mount stage, then
   publishes a durable recovery copy before atomic Linux `RENAME_EXCHANGE`.
+  The selected ZIP's receipt SHA-256 also binds the bytes used for parsing
+  and extraction: restore records block hashes during the receipt check and
+  supplies source bytes only from verified private buffers. A mismatch fails
+  before live exchange. This does not freeze the source file or exclude writers.
+  Admission is checked during receipt hashing, block refills and extraction;
+  scanning buffered ZIP directory metadata does not poll for cancellation.
   Unsupported exchange fails closed; no rename-away fallback. The reservation
   is not an OS lock against external filesystem actors. Stop external processes
   and do not modify paths out of band during the transaction. Store creation,

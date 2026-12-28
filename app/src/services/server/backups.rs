@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     ffi::{CString, OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -37,6 +37,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_PATH: usize = 1000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE: u64 = MAX_BYTES + 256 * 1024 * 1024;
+// At MAX_ARCHIVE the digest table is just over 8 MiB, plus one cached block.
+const ARCHIVE_BLOCK: u64 = 256 * 1024;
 const MAX_DIRECTORY: u64 = 64 * 1024 * 1024;
 const MAX_JSON: u64 = 2 * 1024 * 1024;
 const CHANGED: &str = "Backup or server folder changed; refresh and try again";
@@ -973,7 +975,9 @@ fn publish_with(
     if opened != state {
         return Err(CHANGED.into());
     }
-    validate(readback, &manifest, None, admit)?;
+    let zip =
+        files::distinct_archive(readback, MAX_ZIP_ENTRIES, MAX_DIRECTORY).map_err(|_| INVALID)?;
+    validate(zip, &manifest, None, admit)?;
     if stat(&path)? != state {
         return Err(CHANGED.into());
     }
@@ -1028,17 +1032,207 @@ fn verify_entry(t: &Target, store: &Store, expected: &Entry) -> Result<Dir> {
     }
     Ok(dir)
 }
-fn verify_bytes(dir: &Dir, expected: &Entry, admit: &impl Fn() -> Result<()>) -> Result<File> {
-    let (mut file, before) = regular(&dir.path().join(expected.name()))?;
+// An open descriptor pins the inode, not its contents. Authenticate blocks
+// from the same pass as the receipt digest, then copy out only from a private
+// block whose hash has matched. No raw reader is handed to the ZIP parser.
+struct VerifiedArchive<'a> {
+    file: File,
+    length: u64,
+    position: u64,
+    hashes: Vec<[u8; 32]>,
+    block: Vec<u8>,
+    cached: Option<usize>,
+    failure: Option<ArchiveReadFailure>,
+    admit: &'a dyn Fn() -> Result<()>,
+}
+
+enum ArchiveReadFailure {
+    Mismatch,
+    Io,
+    Cancelled(String),
+}
+impl ArchiveReadFailure {
+    fn from_io(error: &io::Error) -> Self {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            Self::Mismatch
+        } else {
+            Self::Io
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Mismatch => INVALID,
+            Self::Io => IO,
+            Self::Cancelled(message) => message,
+        }
+    }
+
+    fn io_error(&self) -> io::Error {
+        // Interrupted would cause read_exact (or the parser) to retry forever.
+        if matches!(self, Self::Mismatch) {
+            io::Error::new(io::ErrorKind::InvalidData, INVALID)
+        } else {
+            io::Error::other(self.message().to_owned())
+        }
+    }
+}
+
+impl<'a> VerifiedArchive<'a> {
+    fn new(
+        file: File,
+        length: u64,
+        sha256: [u8; 32],
+        admit: &'a dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        if length > MAX_ARCHIVE {
+            return Err(LIMIT.into());
+        }
+        let count = usize::try_from(length.div_ceil(ARCHIVE_BLOCK)).map_err(|_| LIMIT)?;
+        let mut hashes = Vec::new();
+        hashes.try_reserve_exact(count).map_err(|_| LIMIT)?;
+        let capacity = length.min(ARCHIVE_BLOCK) as usize;
+        let mut block = Vec::new();
+        block.try_reserve_exact(capacity).map_err(|_| LIMIT)?;
+        block.resize(capacity, 0);
+
+        let mut digest = Sha256::new();
+        let mut source = &file;
+        let mut remaining = length;
+        while remaining != 0 {
+            admit()?;
+            let n = remaining.min(ARCHIVE_BLOCK) as usize;
+            source
+                .read_exact(&mut block[..n])
+                .map_err(|error| ArchiveReadFailure::from_io(&error).message().to_owned())?;
+            let bytes = &block[..n];
+            digest.update(bytes);
+            hashes.push(Sha256::digest(bytes).into());
+            remaining -= n as u64;
+        }
+        admit()?;
+        let actual: [u8; 32] = digest.finalize().into();
+        if actual != sha256 {
+            return Err(INVALID.into());
+        }
+        Ok(Self {
+            file,
+            length,
+            position: 0,
+            hashes,
+            block,
+            cached: None,
+            failure: None,
+            admit,
+        })
+    }
+
+    fn refill(
+        &mut self,
+        index: usize,
+        start: u64,
+        n: usize,
+    ) -> std::result::Result<(), ArchiveReadFailure> {
+        (self.admit)().map_err(ArchiveReadFailure::Cancelled)?;
+        self.cached = None;
+        self.file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| self.file.read_exact(&mut self.block[..n]))
+            .map_err(|error| ArchiveReadFailure::from_io(&error))?;
+        let actual: [u8; 32] = Sha256::digest(&self.block[..n]).into();
+        if actual != self.hashes[index] {
+            return Err(ArchiveReadFailure::Mismatch);
+        }
+        self.cached = Some(index);
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        match &self.failure {
+            Some(failure) => Err(failure.message().into()),
+            None => Ok(()),
+        }
+    }
+
+    fn ready(&self) -> io::Result<()> {
+        match &self.failure {
+            Some(failure) => Err(failure.io_error()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Read for VerifiedArchive<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.ready()?;
+        if buffer.is_empty() || self.position == self.length {
+            return Ok(0);
+        }
+        let start = self.position - self.position % ARCHIVE_BLOCK;
+        // Both the index and in-block offsets are bounded by the checked
+        // allocations in new(); read returns at most the current block.
+        let index = (start / ARCHIVE_BLOCK) as usize;
+        let len = (self.length - start).min(ARCHIVE_BLOCK) as usize;
+        if self.cached != Some(index) {
+            self.refill(index, start, len)
+                .map_err(|failure| self.failure.insert(failure).io_error())?;
+        }
+        let offset = (self.position - start) as usize;
+        let n = buffer.len().min(len - offset);
+        buffer[..n].copy_from_slice(&self.block[offset..offset + n]);
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for VerifiedArchive<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.ready()?;
+        let next = match position {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(offset) => self.length.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        };
+        self.position = next.filter(|next| *next <= self.length).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Seek outside verified archive")
+        })?;
+        Ok(self.position)
+    }
+}
+
+fn open_selected_archive(dir: &Dir, expected: &Entry) -> Result<(File, Stamp)> {
+    let (file, before) = regular(&dir.path().join(expected.name()))?;
     if before != expected.archive || io(mount_id(&file))? != dir.2 {
         return Err(CHANGED.into());
     }
+    Ok((file, before))
+}
+
+// Maintenance checks the receipt for scheduling/pruning and never decodes
+// those bytes. Keep its existing streaming digest, without a block table.
+fn verify_digest(dir: &Dir, expected: &Entry, admit: &impl Fn() -> Result<()>) -> Result<()> {
+    let (file, before) = open_selected_archive(dir, expected)?;
     if digest(&file, before.len, admit)? != expected.receipt.sha256 || stamp(&file)? != before {
         return Err(INVALID.into());
     }
-    use std::io::Seek;
-    io(file.rewind())?;
-    Ok(file)
+    Ok(())
+}
+
+fn verify_restore_bytes<'a>(
+    dir: &Dir,
+    expected: &Entry,
+    admit: &'a dyn Fn() -> Result<()>,
+) -> Result<VerifiedArchive<'a>> {
+    let (file, before) = open_selected_archive(dir, expected)?;
+    if before.len != expected.receipt.bytes {
+        return Err(INVALID.into());
+    }
+    let archive =
+        VerifiedArchive::new(file, expected.receipt.bytes, expected.receipt.sha256, admit)?;
+    if stamp(&archive.file)? != before {
+        return Err(INVALID.into());
+    }
+    Ok(archive)
 }
 fn remove(
     t: &Target,
@@ -1140,13 +1334,11 @@ impl Drop for StagePayload {
 }
 
 fn validate(
-    file: File,
+    mut zip: zip::ZipArchive<impl Read + Seek>,
     expected: &Manifest,
     mut dest: Option<&mut StagePayload>,
     admit: &impl Fn() -> Result<()>,
 ) -> Result<()> {
-    let mut zip =
-        files::distinct_archive(file, MAX_ZIP_ENTRIES, MAX_DIRECTORY).map_err(|_| INVALID)?;
     if zip.offset() != 0 {
         return Err(INVALID.into());
     }
@@ -1362,6 +1554,7 @@ impl RestoreOps {
 
 #[derive(PartialEq, Eq)]
 enum RestorePhase {
+    ArchiveVerified,
     Recovery,
     Exchange,
 }
@@ -1381,7 +1574,8 @@ fn restore_with(
     // Account for the stage as well as the recovery, even if fsync fails
     // and the stage must remain. No write yet on a full history.
     history(t, &store)?.room(t.history_limits, 2)?;
-    let archive = verify_bytes(&dir, expected, &admit)?;
+    let mut archive = verify_restore_bytes(&dir, expected, &admit)?;
+    before(RestorePhase::ArchiveVerified)?;
     store.fresh(t)?;
     let mut stage = WorkDir::new(&store.dir, ".restore-", &ops.open_work)?;
     stage.fresh()?;
@@ -1390,12 +1584,16 @@ fn restore_with(
         tree: Tree::new(),
         open_work: ops.open_work,
     };
-    validate(
-        archive,
-        &expected.receipt.manifest,
-        Some(&mut restored),
-        &admit,
-    )?;
+    let length = archive.length;
+    let decoded =
+        files::distinct_archive_with_length(&mut archive, length, MAX_ZIP_ENTRIES, MAX_DIRECTORY)
+            .map_err(|_| INVALID.to_owned())
+            .and_then(|zip| validate(zip, &expected.receipt.manifest, Some(&mut restored), &admit));
+    // ZIP may swallow an I/O error while trying another end record. Even if
+    // the decoder reports success, a recorded reader failure bars exchange.
+    archive.check()?;
+    decoded?;
+    drop(archive);
     server_meta(&restored.root.dir, &t.id)?;
     // Seal the fully decoded payload, not the initial stamps of files created
     // before their contents were written. Check it once more before exchange.
@@ -1519,7 +1717,7 @@ pub(crate) fn maintain(
     let ordinary = entries.iter().filter(|e| e.kind() != Kind::Recovery);
     let newest = ordinary.clone().find(|entry| {
         verify_entry(t, &store, entry)
-            .and_then(|d| verify_bytes(&d, entry, &admit))
+            .and_then(|d| verify_digest(&d, entry, &admit))
             .is_ok()
     });
     admit()?;
@@ -1541,7 +1739,7 @@ pub(crate) fn maintain(
         }) {
             admit()?;
             if verify_entry(t, &store, candidate)
-                .and_then(|d| verify_bytes(&d, candidate, &admit))
+                .and_then(|d| verify_digest(&d, candidate, &admit))
                 .is_ok()
             {
                 remove(t, &store, candidate, &admit)?;
@@ -1567,6 +1765,131 @@ mod tests {
     }
     fn ok() -> Result<()> {
         Ok(())
+    }
+
+    #[test]
+    fn verified_archive_has_short_reads_checked_seeks_and_fixed_eof() {
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let mut original = vec![7; ARCHIVE_BLOCK as usize];
+        original.extend_from_slice(&[8, 9, 10]);
+        fs::write(path.path(), &original).unwrap();
+        let length = original.len() as u64;
+        let mut archive = VerifiedArchive::new(
+            File::open(path.path()).unwrap(),
+            length,
+            Sha256::digest(&original).into(),
+            &ok,
+        )
+        .unwrap();
+
+        // Appended data is not part of the receipt or the logical seek space.
+        OpenOptions::new()
+            .append(true)
+            .open(path.path())
+            .unwrap()
+            .write_all(b"extra")
+            .unwrap();
+        assert_eq!(archive.seek(SeekFrom::End(-5)).unwrap(), ARCHIVE_BLOCK - 2);
+        let mut bytes = [0; 5];
+        assert_eq!(archive.read(&mut bytes).unwrap(), 2);
+        assert_eq!(bytes, [7, 7, 0, 0, 0]);
+        archive.read_exact(&mut bytes[2..]).unwrap();
+        assert_eq!(bytes, [7, 7, 8, 9, 10]);
+        assert_eq!(archive.read(&mut bytes).unwrap(), 0);
+        for seek in [
+            SeekFrom::Start(length + 1),
+            SeekFrom::End(1),
+            SeekFrom::End(i64::MIN),
+            SeekFrom::Current(i64::MIN),
+        ] {
+            assert_eq!(
+                archive.seek(seek).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(archive.stream_position().unwrap(), length);
+        }
+        assert_eq!(archive.seek(SeekFrom::End(0)).unwrap(), length);
+        assert_eq!(
+            archive.seek(SeekFrom::Current(-5)).unwrap(),
+            ARCHIVE_BLOCK - 2
+        );
+        archive.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [7, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn verified_archive_rejects_changed_or_short_blocks_even_after_retry() {
+        for truncate in [false, true] {
+            let path = tempfile::NamedTempFile::new().unwrap();
+            let original = vec![7; ARCHIVE_BLOCK as usize + 3];
+            fs::write(path.path(), &original).unwrap();
+            let mut archive = VerifiedArchive::new(
+                File::open(path.path()).unwrap(),
+                original.len() as u64,
+                Sha256::digest(&original).into(),
+                &ok,
+            )
+            .unwrap();
+            let mut byte = [0];
+            archive.read_exact(&mut byte).unwrap(); // cache block zero
+            let mut replacement = original.clone();
+            replacement[0] = 11;
+            replacement[ARCHIVE_BLOCK as usize] = 12;
+            if truncate {
+                replacement.pop();
+            }
+            fs::write(path.path(), &replacement).unwrap();
+            // A cached block still provides its private, verified bytes.
+            archive.rewind().unwrap();
+            archive.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [7]);
+
+            archive.seek(SeekFrom::End(-3)).unwrap();
+            assert_eq!(
+                archive.read(&mut byte).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(byte, [7], "no unverified byte was returned");
+            fs::write(path.path(), &original).unwrap();
+            assert_eq!(
+                archive.rewind().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                archive.read(&mut byte).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(archive.check().unwrap_err(), INVALID);
+        }
+    }
+
+    #[test]
+    fn verified_archive_preserves_admission_failure_during_refill() {
+        let path = tempfile::NamedTempFile::new().unwrap();
+        fs::write(path.path(), b"bytes").unwrap();
+        let cancelled = std::cell::Cell::new(false);
+        let admit = || {
+            if cancelled.get() {
+                Err("admission lost".into())
+            } else {
+                Ok(())
+            }
+        };
+        let mut archive = VerifiedArchive::new(
+            File::open(path.path()).unwrap(),
+            5,
+            Sha256::digest(b"bytes").into(),
+            &admit,
+        )
+        .unwrap();
+        cancelled.set(true);
+        assert_eq!(
+            archive.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        cancelled.set(false);
+        assert!(archive.read(&mut [0]).is_err());
+        assert_eq!(archive.check().unwrap_err(), "admission lost");
     }
 
     #[test]
@@ -2063,6 +2386,229 @@ mod tests {
         restore(&fresh, &entries[0], time(2), ok).unwrap();
         assert_eq!(fs::read(live.join("later.txt")).unwrap(), b"later");
         assert!(!live.join("backups/legacy.zip").exists());
+    }
+
+    // Build the DEFLATE wire bytes explicitly: stored blocks align on a byte
+    // boundary and ignore the high five bits of their header byte. No bit
+    // positions depend on the ZIP writer's choice of DEFLATE representation.
+    fn deflate_fixture(
+        manifest: &Manifest,
+        meta: &[u8],
+        member: &str,
+    ) -> (Vec<u8>, Vec<u8>, u64, u64) {
+        const BLOCK_LEN: u16 = 32 * 1024;
+        const BLOCKS: usize = 40;
+        let payload = vec![b'x'; usize::from(BLOCK_LEN) * BLOCKS];
+        let mut deflate = Vec::new();
+        for (i, bytes) in payload.chunks_exact(usize::from(BLOCK_LEN)).enumerate() {
+            deflate.push(u8::from(i + 1 == BLOCKS)); // BFINAL and BTYPE=00
+            deflate.extend(BLOCK_LEN.to_le_bytes());
+            deflate.extend((!BLOCK_LEN).to_le_bytes());
+            deflate.extend_from_slice(bytes);
+        }
+        let padding_byte = 17 * (u64::from(BLOCK_LEN) + 5);
+        assert_eq!(deflate[padding_byte as usize], 0);
+
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()));
+        zip.start_file(member, opts.unix_permissions(0o600))
+            .unwrap();
+        zip.write_all(&deflate).unwrap();
+        zip.add_directory(format!("{PAYLOAD}world/"), opts.unix_permissions(0o700))
+            .unwrap();
+        zip.start_file(
+            format!("{PAYLOAD}{}", manager::META_FILE),
+            opts.unix_permissions(0o600),
+        )
+        .unwrap();
+        zip.write_all(meta).unwrap();
+        zip.start_file(INDEX, opts.unix_permissions(0o600)).unwrap();
+        zip.write_all(
+            &serde_json::to_vec(&serde_json::json!({
+                "formatVersion": 1, "game": "minecraft", "versionId": manifest.snapshot_id,
+                "files": [], "mcsm_full_server_backup": manifest
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+
+        // The first member already has the correct compressed size and
+        // offsets. Set its DEFLATE method, decoded CRC and uncompressed size
+        // in its local and central records (ZIP32, no comment/descriptor).
+        let end = bytes.len() - 22;
+        assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
+        let central = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[..4], b"PK\x03\x04");
+        assert_eq!(&bytes[central..central + 4], b"PK\x01\x02");
+        assert_eq!(&bytes[30..30 + member.len()], member.as_bytes());
+        assert_eq!(
+            &bytes[central + 46..central + 46 + member.len()],
+            member.as_bytes()
+        );
+        let mut crc = flate2::Crc::new();
+        crc.update(&payload);
+        for (method, checksum, size) in [(8, 14, 22), (central + 10, central + 16, central + 24)] {
+            bytes[method..method + 2].copy_from_slice(&8u16.to_le_bytes());
+            bytes[checksum..checksum + 4].copy_from_slice(&crc.sum().to_le_bytes());
+            bytes[size..size + 4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        }
+        (bytes, payload, padding_byte, central as u64)
+    }
+
+    #[test]
+    fn restore_rejects_in_place_deflate_change_after_receipt_verification() {
+        let (root, live) = fixture();
+        let world = live.join("world");
+        fs::create_dir(&world).unwrap();
+        let chunk = world.join("chunk.dat");
+        let target = Target::open(root.path(), "alpha").unwrap();
+        let store = target.store(true).unwrap().unwrap();
+        let manifest = Manifest {
+            version: 1,
+            server_id: target.id.clone(),
+            snapshot_id: Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
+            created: time(0).into(),
+            kind: Kind::Manual,
+        };
+        let member = format!("{PAYLOAD}world/chunk.dat");
+        let meta = live.join(manager::META_FILE);
+        let original_meta = fs::read(&meta).unwrap();
+        let (original, payload, padding_byte, central) =
+            deflate_fixture(&manifest, &original_meta, &member);
+        let bundle = bundle_path(&store, manifest.snapshot_id);
+        fs::DirBuilder::new().mode(0o700).create(&bundle).unwrap();
+        let path = bundle.join(manifest.name());
+        let receipt = serde_json::to_vec(&Receipt {
+            manifest,
+            bytes: original.len() as u64,
+            sha256: Sha256::digest(&original).into(),
+        })
+        .unwrap();
+        fs::write(&path, &original).unwrap();
+        fs::write(bundle.join(RECEIPT), &receipt).unwrap();
+        let selected = load(&target).unwrap().1.remove(0);
+        let mut zip =
+            files::distinct_archive(File::open(&path).unwrap(), MAX_ZIP_ENTRIES, MAX_DIRECTORY)
+                .unwrap();
+        let (data_start, data_end) = {
+            let file = zip.by_name(&member).unwrap();
+            assert_eq!(file.compression(), CompressionMethod::Deflated);
+            (
+                file.data_start(),
+                file.data_start() + file.compressed_size(),
+            )
+        };
+        let offset = data_start + padding_byte;
+        let block_start = offset - offset % ARCHIVE_BLOCK;
+        let block_end = block_start + ARCHIVE_BLOCK;
+        assert!(block_start < offset && offset < block_end);
+        assert!(data_start < block_start && block_end < data_end);
+        assert!(block_end <= central);
+        assert!(block_end <= selected.receipt.bytes - 65_557); // EOCD tail scan
+        for i in 0..zip.len() {
+            let entry = zip.by_index_raw(i).unwrap();
+            let header = entry.header_start();
+            assert!(header + 30 <= block_start || block_end <= header);
+        }
+        drop(zip);
+
+        fs::write(&chunk, b"live chunk").unwrap();
+        let live_meta = fs::read_to_string(&meta)
+            .unwrap()
+            .replace("\"Alpha\"", "\"Current Alpha\"");
+        fs::write(&meta, &live_meta).unwrap();
+        let target = Target::open(root.path(), "alpha").unwrap();
+        let before = inventory(&target.live, &ok).unwrap();
+        let ops = RestoreOps {
+            exchange: |_, _, _, _, _| panic!("changed ZIP must not reach live exchange"),
+            ..RestoreOps::NATIVE
+        };
+        let result = restore_with(
+            &target,
+            &selected,
+            time(1),
+            ok,
+            |phase| {
+                assert!(
+                    phase == RestorePhase::ArchiveVerified,
+                    "no recovery/exchange"
+                );
+                // An independent verified reader observes the same edit,
+                // allowing the preflight and payload-read results to be
+                // asserted separately without changing the restore path.
+                let dir = verify_entry(&target, &store, &selected).unwrap();
+                let mut checked = verify_restore_bytes(&dir, &selected, &ok).unwrap();
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                file.seek(SeekFrom::Start(offset)).unwrap();
+                let mut byte = [0];
+                file.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, [0]); // non-final DEFLATE stored block
+                file.seek(SeekFrom::Start(offset)).unwrap();
+                file.write_all(&[0x80]).unwrap(); // ignored alignment bit
+                let after = stamp(&file).unwrap();
+                assert_eq!(after.id, selected.archive.id);
+                assert_eq!(after.len, selected.receipt.bytes);
+                assert_ne!(
+                    digest(&File::open(&path).unwrap(), after.len, &ok).unwrap(),
+                    selected.receipt.sha256
+                );
+                let mut plain = files::distinct_archive(
+                    File::open(&path).unwrap(),
+                    MAX_ZIP_ENTRIES,
+                    MAX_DIRECTORY,
+                )
+                .unwrap();
+                let mut extracted = Vec::new();
+                plain
+                    .by_name(&member)
+                    .unwrap()
+                    .read_to_end(&mut extracted)
+                    .unwrap();
+                assert_eq!(extracted, payload);
+                validate(plain, &selected.receipt.manifest, None, &ok).unwrap();
+
+                let length = checked.length;
+                let preflight = files::distinct_archive_with_length(
+                    &mut checked,
+                    length,
+                    MAX_ZIP_ENTRIES,
+                    MAX_DIRECTORY,
+                )
+                .expect("tail, central and local headers stayed in unchanged blocks");
+                assert!(validate(preflight, &selected.receipt.manifest, None, &ok).is_err());
+                assert!(matches!(
+                    checked.failure,
+                    Some(ArchiveReadFailure::Mismatch)
+                ));
+                Ok(())
+            },
+            || panic!("live exchange must not be applied"),
+            &ops,
+        );
+        assert_eq!(result.unwrap_err(), INVALID);
+        assert_ne!(fs::read(&path).unwrap(), original, "mutation hook ran");
+        target.live.fresh(&live).unwrap();
+        assert_eq!(inventory(&target.live, &ok).unwrap(), before);
+        assert_eq!(fs::read(&chunk).unwrap(), b"live chunk");
+        assert_eq!(fs::read_to_string(&meta).unwrap(), live_meta);
+        assert_eq!(fs::read(bundle.join(RECEIPT)).unwrap(), receipt);
+        assert_eq!(fs::read_dir(target.store_path()).unwrap().count(), 2); // marker + selected
+
+        // Identical receipt bytes, with a fresh listing after the edit, are
+        // still restored through the normal native exchange.
+        fs::write(&path, original).unwrap();
+        let selected = load(&target).unwrap().1.remove(0);
+        assert_eq!(
+            restore(&target, &selected, time(2), ok).unwrap(),
+            RestoreOutcome::Applied
+        );
+        assert_eq!(fs::read(&chunk).unwrap(), payload);
+        assert_eq!(fs::read(&meta).unwrap(), original_meta);
     }
 
     #[test]
