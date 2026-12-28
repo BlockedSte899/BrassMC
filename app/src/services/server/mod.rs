@@ -15,7 +15,7 @@ pub mod mods;
 pub mod players;
 pub mod process;
 pub mod properties;
-// Only exercised by synthetic tests until registry and admission are wired.
+// The HOLD record and registry are exercised only by synthetic Linux tests.
 #[cfg(all(test, target_os = "linux"))]
 mod restore_hold;
 pub mod runtime;

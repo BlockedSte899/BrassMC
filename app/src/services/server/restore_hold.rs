@@ -1,7 +1,7 @@
 //! Immutable, positive-only record of intent to exchange a full server tree.
-//! The caller supplies a previously registered, durable profile directory and
-//! operation key. Neither a read nor a write acquires that authority. There
-//! is deliberately no bootstrap, "clear" state, enumeration or retry grant.
+//! The separate registry enumerates expected keys under an independently
+//! registered profile/root and generation. A HOLD read or write alone
+//! neither acquires that authority nor grants a retry.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -30,6 +30,11 @@ enum HoldError {
     InvalidIntent,
     InvalidRecord,
     WrongBinding,
+    EnrollmentState,
+    InvalidIndex,
+    UnexpectedEntry,
+    OperationConflict,
+    IndexFull,
 }
 
 impl fmt::Display for HoldError {
@@ -39,7 +44,14 @@ impl fmt::Display for HoldError {
             Self::UntrustedStorage => f.write_str("Restore HOLD storage is unsafe or changed"),
             Self::InvalidIntent => f.write_str("Invalid full restore exchange intent"),
             Self::InvalidRecord => f.write_str("Damaged or unsupported restore HOLD record"),
-            Self::WrongBinding => f.write_str("Restore HOLD does not match the expected operation"),
+            Self::WrongBinding => f.write_str("Restore HOLD does not match the expected binding"),
+            Self::EnrollmentState => {
+                f.write_str("Restore HOLD registry enrollment is not authorized")
+            }
+            Self::InvalidIndex => f.write_str("Invalid restore HOLD registry generation"),
+            Self::UnexpectedEntry => f.write_str("Unexpected object in restore HOLD storage"),
+            Self::OperationConflict => f.write_str("Conflicting restore HOLD operation or slot"),
+            Self::IndexFull => f.write_str("Restore HOLD registry reached its generation limit"),
         }
     }
 }
@@ -123,16 +135,7 @@ impl Intent {
     }
 
     fn decode(raw: &[u8], expected: &Key) -> Result<Self> {
-        let tail = raw.strip_prefix(HEADER).ok_or(HoldError::InvalidRecord)?;
-        if raw.len() > MAX_RECORD || tail.len() < DIGEST_LEN {
-            return Err(HoldError::InvalidRecord);
-        }
-        let (digest, body) = tail.split_at(DIGEST_LEN);
-        // Detects accidental corruption, not hostile edits or old valid copies.
-        let actual: [u8; DIGEST_LEN] = Sha256::digest(body).into();
-        if digest != actual.as_slice() {
-            return Err(HoldError::InvalidRecord);
-        }
+        let body = checked_body(raw, HEADER)?;
         let intent: Self = serde_json::from_slice(body).map_err(|_| HoldError::InvalidRecord)?;
         intent.validate().map_err(|_| HoldError::InvalidRecord)?;
         if &intent.key != expected {
@@ -140,6 +143,24 @@ impl Intent {
         }
         Ok(intent)
     }
+}
+
+fn checked_body<'a>(raw: &'a [u8], header: &[u8]) -> Result<&'a [u8]> {
+    let tail = raw.strip_prefix(header).ok_or(HoldError::InvalidRecord)?;
+    if raw.len() > MAX_RECORD || tail.len() < DIGEST_LEN {
+        return Err(HoldError::InvalidRecord);
+    }
+    let (digest, body) = tail.split_at(DIGEST_LEN);
+    // Detects accidental corruption, not hostile edits or old valid copies.
+    let actual: [u8; DIGEST_LEN] = Sha256::digest(body).into();
+    if digest != actual.as_slice() {
+        return Err(HoldError::InvalidRecord);
+    }
+    Ok(body)
+}
+
+fn hold_name(key: &Key) -> String {
+    format!("{}.hold", key.operation.simple())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,11 +204,11 @@ impl<'a> Store<'a> {
     }
 
     fn path(&self, key: &Key) -> PathBuf {
-        PathBuf::from(format!(
-            "/proc/self/fd/{}/{}.hold",
-            self.dir.as_raw_fd(),
-            key.operation.simple()
-        ))
+        self.anchored_dir().join(hold_name(key))
+    }
+
+    fn anchored_dir(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
     }
 
     fn persist(&self, intent: &Intent) -> Result<()> {
@@ -197,11 +218,24 @@ impl<'a> Store<'a> {
     fn persist_at(
         &self,
         intent: &Intent,
-        mut before: impl FnMut(Before) -> io::Result<()>,
+        before: impl FnMut(Before) -> io::Result<()>,
     ) -> Result<()> {
         let body = intent.body()?;
+        self.publish(&self.path(&intent.key), HEADER, &body, before)
+    }
+
+    // `path` must be an internally generated leaf beneath `anchored_dir`.
+    fn publish(
+        &self,
+        path: &Path,
+        header: &[u8],
+        body: &[u8],
+        mut before: impl FnMut(Before) -> io::Result<()>,
+    ) -> Result<()> {
+        if header.len() + DIGEST_LEN + body.len() > MAX_RECORD {
+            return Err(HoldError::InvalidRecord);
+        }
         self.check_dir()?;
-        let path = self.path(&intent.key);
         // Even an interrupted create is never retried by replacing this name.
         let mut file = at(
             "create new record",
@@ -209,24 +243,22 @@ impl<'a> Store<'a> {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(&path),
+                .open(path),
         )?;
         let made = at("stat new record", file.metadata())?;
         self.check_file(&file, &made)?;
-        at("write record header", file.write_all(HEADER))?;
-        at(
-            "write record digest",
-            file.write_all(&Sha256::digest(&body)),
-        )?;
+        let digest: [u8; DIGEST_LEN] = Sha256::digest(body).into();
+        at("write record header", file.write_all(header))?;
+        at("write record digest", file.write_all(&digest))?;
         at("write record body", before(Before::WriteBody))?;
-        at("write record body", file.write_all(&body))?;
+        at("write record body", file.write_all(body))?;
         at("sync record file", before(Before::FileSync))?;
         at("sync record file", file.sync_all())?;
         at("sync record directory", before(Before::DirectorySync))?;
         at("sync record directory", self.dir.sync_all())?;
         at("verify published record", before(Before::Readback))?;
-        let (seen, object) = self.read_entry(&intent.key)?;
-        if object != Object::from(&made) || &seen != intent {
+        let (seen, object) = self.read_bytes(path)?;
+        if object != Object::from(&made) || seen != [header, digest.as_slice(), body].concat() {
             return Err(HoldError::UntrustedStorage);
         }
         Ok(())
@@ -235,21 +267,21 @@ impl<'a> Store<'a> {
     /// Inspect a known operation. Missing is an error, never a clean state.
     /// Even a complete record after interrupted persistence means HOLD only.
     fn read(&self, expected: &Key) -> Result<Intent> {
-        self.read_entry(expected).map(|(intent, _)| intent)
+        expected.validate()?;
+        let (raw, _) = self.read_bytes(&self.path(expected))?;
+        Intent::decode(&raw, expected)
     }
 
-    fn read_entry(&self, expected: &Key) -> Result<(Intent, Object)> {
-        expected.validate()?;
+    fn read_bytes(&self, path: &Path) -> Result<(Vec<u8>, Object)> {
         self.check_dir()?;
-        let path = self.path(expected);
-        let first = at("find expected record", fs::symlink_metadata(&path))?;
+        let first = at("find expected record", fs::symlink_metadata(path))?;
         self.check_metadata(&first)?;
         let file = at(
             "open expected record",
             OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path),
+                .open(path),
         )?;
         let opened = at("stat opened record", file.metadata())?;
         self.check_file(&file, &opened)?;
@@ -273,7 +305,7 @@ impl<'a> Store<'a> {
             return Err(HoldError::UntrustedStorage);
         }
         self.check_dir()?;
-        Ok((Intent::decode(&raw, expected)?, Object::from(&opened)))
+        Ok((raw, Object::from(&opened)))
     }
 
     fn check_metadata(&self, m: &Metadata) -> Result<()> {
@@ -302,4 +334,5 @@ fn same_image(a: &Metadata, b: &Metadata) -> bool {
             == (b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
 }
 
+mod registry;
 mod tests;

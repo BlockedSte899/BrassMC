@@ -19,7 +19,7 @@ const UNACKED: &str = "unacked";
 const ACKED: &str = "acked";
 const EXITED: i32 = 87;
 
-fn fixture() -> tempfile::TempDir {
+pub(super) fn fixture() -> tempfile::TempDir {
     let base = tempfile::tempdir().unwrap();
     let p = base.path();
     fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
@@ -36,11 +36,11 @@ fn fixture() -> tempfile::TempDir {
     base
 }
 
-fn uuid(n: u8) -> Uuid {
+pub(super) fn uuid(n: u8) -> Uuid {
     Uuid::parse_str(&format!("00000000-0000-4000-8000-{n:012x}")).unwrap()
 }
 
-fn intent(p: &Path) -> Intent {
+pub(super) fn intent(p: &Path) -> Intent {
     let object = |leaf| Object::from(&fs::metadata(p.join(leaf)).unwrap());
     let digest = |leaf| Sha256::digest(fs::read(p.join(leaf)).unwrap()).into();
     Intent {
@@ -57,7 +57,7 @@ fn intent(p: &Path) -> Intent {
     }
 }
 
-fn profile(p: &Path) -> File {
+pub(super) fn profile(p: &Path) -> File {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -107,7 +107,7 @@ fn reopens_hold_by_logical_slot_despite_tree_replacement() {
     }
 }
 
-fn intent_object(p: &Path) -> Object {
+pub(super) fn intent_object(p: &Path) -> Object {
     Object::from(&fs::metadata(p.join("servers/alpha")).unwrap())
 }
 

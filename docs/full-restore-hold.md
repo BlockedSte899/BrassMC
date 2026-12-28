@@ -1,10 +1,11 @@
-# Full server Restore: durable intent record, not yet a Start gate
+# Full server Restore: Linux HOLD record and expected-operation registry
 
-This increment implements and tests a Linux record primitive in
-`app/src/services/server/restore_hold.rs`. It is compiled only in the test
-target. **The shipped manager does not write or read these records and does not
-yet bar Start after an uncertain full Restore across restarts.** Full Restore,
-its cleanup, the Windows Worlds ZIP hold, settings, CLI and UI are unchanged.
+The HOLD primitive in `app/src/services/server/restore_hold.rs` and its
+append-only registry in `restore_hold/registry.rs` are compiled only in the
+Linux test target. **The shipped manager does not open, initialize, read or
+write this registry and does not bar Start after an uncertain full Restore
+across restarts.** Full Restore, its cleanup, the Windows Worlds ZIP hold,
+settings, CLI and UI are unchanged.
 
 ## What the record proves
 
@@ -14,8 +15,8 @@ forms the filename. The v1 format has one meaning: intent to exchange the live
 and staged trees for full Restore. It records the observed device/inode of
 each role before exchange and SHA-256 digests of the source and recovery
 receipts. It does not resolve either tree or validate the receipts. Exchanging
-a directory, changing its `server.json` or reusing its slot must not change the
-key by which a future registry looks up a HOLD.
+a directory, changing its `server.json` or reusing its slot does not change
+the key by which the registry looks up a HOLD.
 
 The caller must supply an already-open, durable, app-owned directory outside
 the replaceable root and backup history. The component trusts Linux procfs:
@@ -33,28 +34,106 @@ is only HOLD evidence, not proof that sync succeeded, that an exchange ran,
 or that it is safe to retry or launch. A missing, stale, damaged or unreadable
 expected record is an error, not a clean result. There is no release operation.
 
-The check is limited to a trusted, stable profile under an exclusive writer on
-storage with suitable sync semantics. The component cannot find an expected
-operation whose key has been lost, detect a rollback of the whole profile, or
-defend against a writer that can replace trusted profile contents. The checksum
-detects corruption, not forgery or freshness. The directory handle does not
-prove that the caller opened the registered directory or that its name will
-survive a restart. The device/inode observations are not reboot-stable
-authority. Nothing treats an empty directory or legacy settings as evidence
-of a clean history.
+The HOLD primitive alone cannot find an expected operation whose key has been
+lost, detect a rollback of the whole profile, or defend against a writer that
+can replace trusted profile contents. The checksum detects corruption, not
+forgery or freshness. The directory handle alone does not prove that the caller
+opened the registered directory or that its name will survive a restart. The
+device/inode observations are not reboot-stable authority.
+
+## Expected-operation registry
+
+The registry uses that same pinned directory as a **dedicated** namespace:
+there are no unrelated files, and nothing is searched for under the live root
+or backup history. The caller supplies known profile, registered-root and
+enrollment UUIDs plus the directory's independently established device, inode
+and mount ID. The physical check only models trusted parent selection within a
+running kernel; it is not a production root registration or a reboot-stable
+identifier. Inspection and writes read the independently confirmed enrollment
+state from an authority bound to the same profile, root and enrollment.
+Neither a caller-supplied generation nor the highest filename found on disk is
+accepted as authority.
+
+- Explicit initialization requires an empty namespace **and** an independent,
+  unused provisioning grant. The grant is consumed before generation 0 (an
+  explicit empty anchor) is written. Lookup requires completed enrollment and
+  is read-only. Lack of readable authority, lack of settings, a missing
+  registry and an empty directory are not grants.
+- `restore-index-NNN.idx` is an immutable, versioned, checksummed file of at
+  most 2 KiB. Generation 0 has no operation; generations 1–128 each add one
+  exact HOLD key and a digest of its canonical validated intent. All entries
+  repeat the registration binding and their own generation. Reads require
+  every generation through the independently specified one and reject
+  duplicate operations or slots and unexpected objects (including orphan
+  HOLDs and later index entries). There is no overwrite, compaction, release
+  or automatic cleanup; a full registry cannot append.
+- Independently confirmed enrollment at generation 0 plus a validated empty
+  anchor with no other objects is distinct from an unknown registry (including
+  interrupted enrollment and missing, partial, corrupt, stale, foreign,
+  gapped, or unsafe storage). A
+  valid index enumerates expected keys even if some HOLDs are absent, invalid,
+  unsafe or inconsistent with the indexed intent. Those slots remain
+  blocked/unknown. A verified HOLD also blocks its exact logical slot,
+  irrespective of what the current live directories or `server.json` say.
+  These are test classification results, not application admission decisions.
+
+### Write boundary and independent trust
+
+The independent authority must durably compare the **binding and current
+state** before each transition. An external fixture models this contract in
+tests; it does not provide a durable authority implementation. Provisioning
+and appending have different acknowledgment rules:
+
+1. **Provisioning:** transition from an unused grant to `Provisioning`
+   before any local write. Exclusively create the anchor, sync the file and
+   directory, and verify the same object and exact bytes by readback. Only
+   after all of this succeeds may the original call ask the authority to
+   persist `Enrolled(0)`. A readable anchor after a local error does not count.
+   `Provisioning` cannot be resumed or automatically reinitialized, even if
+   the anchor disappeared. If the acknowledgment of `Enrolled(0)` is lost,
+   inspection may accept the anchor only if a fresh authority read reliably
+   confirms that enrollment actually committed. An unavailable or uncertain
+   authority must never report a grant or completed enrollment.
+2. **Appending:** durably compare-and-advance the enrolled generation before
+   writing the next index entry. Exclusively create, sync and read it back
+   under the same rules as the anchor. Only then write the HOLD under the
+   same rules. Only success of **both** writes in the original call
+   acknowledges that exact intent. The component never executes an exchange
+   or cleanup.
+
+If the reference advanced but the local index did not survive, the expected
+generation is unknown rather than silently downgraded. If the index survived
+but the HOLD did not, its slot is still expected and blocked. If both files
+are readable after an error or lost reply, they are evidence of a HOLD, not
+acknowledgment or evidence of exchange, rollback, retry safety, or release.
+Prior operations/slots cannot be reused; an inconclusive scan or missing HOLD
+also prevents another append. A stale caller cannot write using an older
+generation if the authority enforces the compare-and-advance contract.
+
+The registry assumes an exclusive writer fence and a stable directory
+namespace across the index reads, enumeration and HOLD checks, on storage
+with suitable sync semantics. The independent registration and freshness
+authority must not confirm uncertain state or reissue a consumed grant; a
+stale read cannot authorize a write because transitions compare the full
+state. It detects a local rollback to an older prefix **while the trusted
+generation remains current**. A checksum cannot defend against a writer that
+can forge valid contents or a replacement of both the profile and the
+independent reference; it does not authenticate data or prove freshness by
+itself. No production witness, witness recovery policy, reboot-stable
+physical-root registration or whole-profile rollback protection is included.
 
 ## Why production wiring remains blocked
 
 | Boundary in the current code | Required before enabling the HOLD |
 | --- | --- |
-| `lib.rs` loads `Settings::load()` and creates `servers_dir`; `save_settings` may create and activate another root. A missing/malformed settings file falls back to defaults. The profile is currently the config directory (with a working-directory fallback), not a registered root authority. | Establish explicit profile and physical-root registration outside the replaceable tree, and a durable expected-operation index that detects missing records, gaps and stale generations. Do not auto-register unknown or legacy roots as clean; resolve aliases, root replacement/remount and A→B→A before activating a root. If the whole profile can roll back, require independent trusted freshness or refuse automatic admission. |
+| `lib.rs` loads `Settings::load()` and creates `servers_dir`; `save_settings` may create and activate another root. A missing/malformed settings file falls back to defaults. The profile is currently the config directory (with a working-directory fallback), not a registered root authority. | Establish explicit, restart-stable profile and physical-root registration and an independent durable generation authority with fail-closed provisioning, advance and recovery semantics. Establish that authority before trusting the registry; do not derive it from the registry or settings. Do not auto-register unknown or legacy roots as clean; resolve aliases, root replacement/remount and A→B→A before activating a root. If independent freshness cannot be established, refuse automatic admission. |
 | `backups::restore_reserved` holds a process-local stopped lease. `restore_with` has a phase callback *before* final inventory/verification, then `ops.exchange`, parent sync and cleanup. Success or a warning is not independent reconciliation evidence. Linux CLI authority is a same-UID IPC endpoint, not physical-root ownership across profiles, launches/namespaces or other writers. | Own the physical root for the whole transition, fence all writers and live children, and durably link the pending operation to the known index before the first risky syscall. Check binding and the stopped lease at the actual boundary, after the final awaits/rechecks. Do not infer “not applied” after a lost response, sync error or worker exit. |
 | GUI Start/Restart, `boot_autostart` and the scheduler call `process::start`; the watchdog and Linux CLI Start (with its reservation) also reach `start_admitted`. Quit admission and existing directory pins do not consult durable Restore state. Backup maintenance can already begin on its first interval tick. | Start in an unscanned state. Classify before IPC readiness, UI mutations or background work; check the common Start path both before Java discovery and immediately before `spawn` under the same authority. Fence `runtime::reserve` and mutation paths outside it (including root changes, delete, import/create, files and both backup/retention paths). Identify established process instances for Stop and shutdown without depending on readable metadata or a clean registry; do not use a permanent operation reservation as HOLD. |
 | There is no verified completion/unblock path. The current Restore result and warning are not a durable release. | Keep the intent immutable. Independently verify the outcome under the writer fence (both roles, restored contents/metadata and recovery evidence) and persist a separate release tied to the exact operation and verified result, or apply an explicit review policy when proof is unavailable. A verified successful Restore must have a safe path back to ordinary Start; neither a warning dismissal nor apparent freshness clears uncertainty. No automatic Start as a side effect of release. |
 
 ## Verification
 
-The seven Linux unit tests use only fresh temporary fixtures. They cover
+The seven original Linux unit tests use only fresh temporary fixtures. They cover
 logical-slot round trips with a new leaf, missing/stale/conflicting records,
 malformed or oversized data, unsafe file objects, same-bytes substitution at
 readback, and injected errors immediately before the body write, file sync,
@@ -69,7 +148,18 @@ write is acknowledged but before any exchange. The parent opens the directory
 anew and inspects the record. This is a process-exit test, not a power-loss
 test or coverage of production Start, Java, scheduling, ownership or cleanup.
 
-Run them through the existing Linux `cargo test --workspace --locked` CI
-gate. No Windows record backend or new Windows native test is introduced;
-the existing Windows Worlds ZIP hold regressions remain applicable and
-unchanged. CI for this increment must still run.
+Thirteen Linux registry tests cover explicit empty versus lost initialization,
+readable anchors left by interrupted sync/readback, lost enrollment replies
+with and without independent confirmation, and foreign authorities and stale
+grants. They also cover
+reopen and enumeration despite live replacement, missing/corrupt/conflicting
+HOLDs, orphans, wrong parent/binding, stale/copied/gapped generations, invalid
+frames and unsafe file objects, same-bytes readback substitution, failures
+injected at each index/HOLD write boundary, and loss of the independent
+advance acknowledgment with the directory unchanged. These registry tests do
+not exercise real syscall failures, power loss, reboot or production
+admission. Run both suites through the existing Linux
+`cargo test --workspace --locked` CI gate. No Windows record backend or new
+Windows native test is introduced; the existing Windows Worlds ZIP hold
+regressions remain applicable and unchanged. CI for this increment must still
+run.
