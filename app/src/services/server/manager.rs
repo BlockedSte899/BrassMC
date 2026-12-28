@@ -682,10 +682,9 @@ fn publish_version_runtime(
     updated.loader_version = loader_version.clone();
     updated.jar = format!("{runtime}/{new_jar}");
     updated.build = None;
-    if let Err(error) = save_meta(dir, &updated) {
-        let _ = std::fs::remove_dir_all(dir.join(&runtime));
-        return Err(error);
-    }
+    // Once published, the runtime path or its children may have changed.
+    // Propagate a metadata failure without deleting anything by that path.
+    save_meta(dir, &updated)?;
     Ok(updated)
 }
 

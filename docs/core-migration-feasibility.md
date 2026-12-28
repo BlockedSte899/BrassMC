@@ -30,10 +30,11 @@ test interrupted publication and recovery on both platforms.
 ## Same-core directory handoff: experiment only, not a production fix
 
 `manager/version_stage.rs` is compiled only for Linux/Windows unit tests.
-The native version switch retains its existing behavior on both platforms.
-There are no new version-history limits or automatic GC. The existing
-path-based rename, recursive staging cleanup and path-based deletion of a
-new runtime on metadata failure remain **risks**, not approved safety mechanisms.
+In production, if `save_meta` fails after the same-core switch publishes
+`.runtime-<uuid>`, the switch returns the error and leaves that directory
+in place. Its name no longer proves ownership of the tree. This does not
+add metadata compare-and-swap, crash recovery or automatic GC. The existing
+path-based rename and recursive staging cleanup remain **risks**.
 
 The Windows probe uses the documented same-drive directory form of
 [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw)

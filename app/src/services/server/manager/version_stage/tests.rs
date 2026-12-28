@@ -445,10 +445,62 @@ fn metadata_failure_does_not_roll_back_by_runtime_path() {
     assert_eq!(fs::read(moved.join("server.jar")).unwrap(), b"candidate");
     f.unchanged(&before);
 
+    production_retains_runtime_on_metadata_failure();
+
     // This named test is mandatory in the Windows 12-test staging gate.
     // Linux discovers the same counted model as a separate workspace test.
     #[cfg(windows)]
     recovery::recovery_matrix();
+}
+
+fn production_retains_runtime_on_metadata_failure() {
+    let f = Fixture::new();
+    let meta = manager::load_meta(&f.dir).unwrap();
+    let before = f.metadata();
+    let work = f.dir.join("staged");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("server.jar"), b"candidate").unwrap();
+    let candidate = pin(&work).unwrap();
+
+    // Block the real persist, not the runtime rename. Obtain the platform's
+    // error from save_meta itself rather than matching a localized OS message.
+    let path = manager::meta_path(&f.dir);
+    let saved = f.dir.join("saved.json");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("user"), b"foreign").unwrap();
+    let expected = manager::save_meta(&f.dir, &meta).unwrap_err();
+    let error = manager::publish_version_runtime(
+        &f.dir,
+        &work,
+        &meta,
+        "1.21.1".into(),
+        &None,
+        "server.jar",
+    )
+    .unwrap_err();
+    assert_eq!(error, expected);
+    assert_eq!(
+        fs::symlink_metadata(&work).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let mut runtimes = fs::read_dir(&f.dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(RUNTIME_PREFIX)
+        });
+    let dest = runtimes.next().expect("published runtime missing").path();
+    assert!(runtimes.next().is_none());
+    assert_eq!(pin(&dest).unwrap(), candidate);
+    assert_eq!(fs::read(dest.join("server.jar")).unwrap(), b"candidate");
+    assert_eq!(fs::read(path.join("user")).unwrap(), b"foreign");
+    assert_eq!(fs::read(saved).unwrap(), before);
+    assert_eq!(fs::read(f.dir.join("server.jar")).unwrap(), b"original");
+    assert_eq!(fs::read(f.dir.join("world-marker")).unwrap(), b"world");
 }
 
 #[test]
