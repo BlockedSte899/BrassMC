@@ -3,16 +3,19 @@ use super::super::super::tests::{
     CHILD_TOKEN,
 };
 use super::super::{index_name, Intent, Registry, Target};
+use super::root::ROOT_MARKER;
 use super::*;
 use std::{
+    collections::BTreeMap,
     env,
-    os::unix::fs::symlink,
+    os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{self, Command},
 };
 
 const AUTHORITY_DIR: &str = "authority";
 const INDEX_DIR: &str = "profile";
+const ROOT_DIR: &str = "servers";
 
 struct Fixture {
     base: tempfile::TempDir,
@@ -25,8 +28,15 @@ impl Fixture {
         let base = fixture();
         let parent = base.path().join(AUTHORITY_DIR);
         fs::DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        fs::set_permissions(
+            base.path().join(ROOT_DIR),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         File::open(base.path()).unwrap().sync_all().unwrap();
-        let witness = FileAuthority::provision(&open_dir(&parent), uuid(1), uuid(2)).unwrap();
+        let witness =
+            FileAuthority::provision(&open_dir(&parent), uuid(1), uuid(2), root(base.path()))
+                .unwrap();
         let dir = profile(base.path());
         let index = Registration {
             binding: witness.binding,
@@ -45,7 +55,7 @@ impl Fixture {
     }
 
     fn witness<'a>(&self, dir: &'a File) -> FileAuthority<'a> {
-        FileAuthority::open(dir, self.witness, self.index).unwrap()
+        FileAuthority::open(dir, self.witness, self.index, root(self.base.path())).unwrap()
     }
 
     fn registry<'a>(&self, dir: &'a File) -> Registry<'a> {
@@ -59,6 +69,61 @@ impl Fixture {
             br#"{"id":"alpha"}"#
         );
     }
+
+    fn prepare_first(&self) -> Intent {
+        let p = self.base.path();
+        let first = intent(p);
+        let local = profile(p);
+        let witness = open_dir(&self.witness_path());
+        let mut authority = self.witness(&witness);
+        let registry = self.registry(&local);
+        registry.initialize(&mut authority).unwrap();
+        registry.prepare(&mut authority, &first).unwrap();
+        first
+    }
+
+    fn assert_first_pending(&self, first: &Intent) {
+        let local = profile(self.base.path());
+        let witness = open_dir(&self.witness_path());
+        let pending = self
+            .registry(&local)
+            .inspect(&self.witness(&witness))
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let pending = pending.into_iter().next().unwrap();
+        assert_eq!(pending.key, first.key);
+        assert_eq!(&pending.verified.unwrap(), first);
+        self.assert_live_unchanged(first);
+    }
+
+    fn assert_root_refused(&self, candidate: RootPin, first: &Intent) {
+        let index_path = self.base.path().join(INDEX_DIR);
+        let witness_path = self.witness_path();
+        let snapshot = || (leaves(&index_path), leaves(&witness_path));
+        let before = snapshot();
+        let local = open_dir(&index_path);
+        let independent = open_dir(&witness_path);
+        let mut authority =
+            FileAuthority::open(&independent, self.witness, self.index, candidate).unwrap();
+        let registry = self.registry(&local);
+        assert!(authority.current().is_err());
+        assert!(registry.inspect(&authority).is_err());
+        assert!(registry.initialize(&mut authority).is_err());
+        assert!(registry
+            .prepare(&mut authority, &second_intent(first))
+            .is_err());
+        assert_eq!(snapshot(), before);
+    }
+}
+
+fn leaves(dir: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), fs::read(entry.path()).unwrap())
+        })
+        .collect()
 }
 
 fn witness_path(base: &Path, binding: Binding) -> PathBuf {
@@ -73,27 +138,8 @@ fn open_dir(path: &Path) -> File {
         .unwrap()
 }
 
-/// Only walk single fixture-owned components, relative to a verified pin.
-fn pin_fixture_child(parent: &Store<'_>, leaf: &str) -> Result<File> {
-    if leaf.is_empty()
-        || !leaf
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(HoldError::UntrustedStorage);
-    }
-    parent.check_dir()?;
-    let dir = at(
-        "pin restore witness fixture directory",
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent.anchored_dir().join(leaf)),
-    )?;
-    if Store::new(&dir)?.mount != parent.mount {
-        return Err(HoldError::UntrustedStorage);
-    }
-    Ok(dir)
+fn root(base: &Path) -> RootPin {
+    RootPin::open(&open_dir(base), ROOT_DIR).unwrap()
 }
 
 fn second_intent(first: &Intent) -> Intent {
@@ -155,17 +201,17 @@ fn witness_survives_writer_process_exit() {
             mount: witness_mount,
         };
         let fixture = Store::new(&cwd).expect("restore witness fixture root rejected");
-        let local =
-            pin_fixture_child(&fixture, INDEX_DIR).expect("restore witness fixture index rejected");
-        let parent = pin_fixture_child(&fixture, AUTHORITY_DIR)
+        let local = pin_child(&fixture, INDEX_DIR).expect("restore witness fixture index rejected");
+        let parent = pin_child(&fixture, AUTHORITY_DIR)
             .expect("restore witness fixture authority parent rejected");
         let parent =
             Store::new(&parent).expect("restore witness fixture authority parent rejected");
-        let independent = pin_fixture_child(&parent, &namespace_name(binding))
+        let independent = pin_child(&parent, &namespace_name(binding))
             .expect("restore witness fixture namespace rejected");
+        let root = RootPin::open(&cwd, ROOT_DIR).expect("restore witness fixture root rejected");
         let registry = Registry::new(&local, index)
             .expect("restore witness fixture index registration rejected");
-        let mut authority = FileAuthority::open(&independent, witness, index)
+        let mut authority = FileAuthority::open(&independent, witness, index, root)
             .expect("restore witness fixture registration rejected");
         registry.initialize(&mut authority).unwrap();
         registry.prepare(&mut authority, &first).unwrap();
@@ -279,6 +325,177 @@ fn witness_survives_writer_process_exit() {
 }
 
 #[test]
+fn reopened_root_rejects_a_same_path_replacement_even_with_copied_contents() {
+    let f = Fixture::new();
+    let p = f.base.path();
+    let first = f.prepare_first();
+    f.assert_first_pending(&first);
+
+    let path = p.join(ROOT_DIR);
+    let original = p.join("displaced-root");
+    fs::rename(&path, &original).unwrap();
+    assert!(RootPin::open(&open_dir(p), ROOT_DIR).is_err());
+    assert!(!path.exists());
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    fs::create_dir(path.join("alpha")).unwrap();
+    let meta = path.join("alpha/server.json");
+    fs::copy(original.join("alpha/server.json"), &meta).unwrap();
+    let marker = path.join(ROOT_MARKER);
+    f.assert_root_refused(root(p), &first);
+    assert!(!marker.exists());
+
+    let original_marker = original.join(ROOT_MARKER);
+    fs::copy(&original_marker, &marker).unwrap();
+    f.assert_root_refused(root(p), &first);
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        fs::read(original_marker).unwrap()
+    );
+    assert_eq!(fs::read(&meta).unwrap(), br#"{"id":"alpha"}"#);
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(path.join("alpha")).unwrap().count(), 1);
+
+    fs::rename(&path, p.join("replacement-root")).unwrap();
+    fs::rename(&original, &path).unwrap();
+    f.assert_first_pending(&first);
+}
+
+#[test]
+fn original_root_without_original_marker_is_not_repaired() {
+    let f = Fixture::new();
+    let p = f.base.path();
+    let marker = p.join(ROOT_DIR).join(ROOT_MARKER);
+    let original = p.join("saved-root-marker");
+    // Even a genuine, unused witness grant cannot consume enrollment if
+    // the physical binding has gone missing.
+    fs::rename(&marker, &original).unwrap();
+    f.assert_root_refused(root(p), &intent(p));
+    assert!(!marker.exists());
+    fs::rename(&original, &marker).unwrap();
+
+    let first = f.prepare_first();
+    let frame = fs::read(&marker).unwrap();
+    fs::write(&marker, b"damaged root marker").unwrap();
+    f.assert_root_refused(root(p), &first);
+    assert_eq!(fs::read(&marker).unwrap(), b"damaged root marker");
+    fs::write(&marker, &frame).unwrap();
+
+    fs::rename(&marker, &original).unwrap();
+    f.assert_root_refused(root(p), &first);
+    assert!(!marker.exists());
+    symlink(&original, &marker).unwrap();
+    f.assert_root_refused(root(p), &first);
+    assert_eq!(fs::read_link(&marker).unwrap(), original);
+    fs::remove_file(&marker).unwrap();
+    fs::hard_link(&original, &marker).unwrap();
+    f.assert_root_refused(root(p), &first);
+    fs::remove_file(&marker).unwrap();
+
+    // Keep both the directory and the marker bytes identical, but change the
+    // marker object without relying on a particular inode allocation order.
+    fs::copy(&original, &marker).unwrap();
+    f.assert_root_refused(root(p), &first);
+    assert_eq!(fs::read(&marker).unwrap(), frame);
+    f.assert_live_unchanged(&first);
+}
+
+#[test]
+fn root_pin_rejects_aliases_and_does_not_adopt_an_unknown_selection() {
+    let f = Fixture::new();
+    let p = f.base.path();
+    let first = f.prepare_first();
+    let base = open_dir(p);
+    for alias in ["", ".", "..", "./servers", "servers/", "servers/../servers"] {
+        assert!(RootPin::open(&base, alias).is_err(), "{alias}");
+    }
+    let path = p.join(ROOT_DIR);
+    let alternate = p.join("alternate");
+    fs::rename(&path, &alternate).unwrap();
+    symlink(&alternate, &path).unwrap();
+    assert!(RootPin::open(&base, ROOT_DIR).is_err());
+    // Even with a valid marker on the original directory, a different
+    // selection is not the enrolled child name under this trusted parent.
+    f.assert_root_refused(RootPin::open(&base, "alternate").unwrap(), &first);
+    fs::remove_file(&path).unwrap();
+    fs::rename(&alternate, &path).unwrap();
+    f.assert_first_pending(&first);
+
+    // A directory supplying the registered index cannot serve as the root.
+    let witness = open_dir(&f.witness_path());
+    assert!(matches!(
+        FileAuthority::open(
+            &witness,
+            f.witness,
+            f.index,
+            RootPin::open(&base, INDEX_DIR).unwrap(),
+        ),
+        Err(HoldError::WrongBinding)
+    ));
+    assert!(!p.join(INDEX_DIR).join(ROOT_MARKER).exists());
+}
+
+#[test]
+fn switching_registered_roots_and_reopening_recovers_the_original_pending_index() {
+    let a = Fixture::new();
+    let p = a.base.path();
+    let first = a.prepare_first();
+    a.assert_first_pending(&first);
+    let a_index = leaves(&p.join(INDEX_DIR));
+    let a_witness = leaves(&a.witness_path());
+    let b_root = p.join("servers-b");
+    let b_index = p.join("profile-b");
+    for dir in [&b_root, &b_index] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    open_dir(p).sync_all().unwrap();
+    fs::create_dir(b_root.join("alpha")).unwrap();
+    let meta = b_root.join("alpha/server.json");
+    fs::copy(p.join("servers/alpha/server.json"), &meta).unwrap();
+    let b = || RootPin::open(&open_dir(p), "servers-b").unwrap();
+    a.assert_root_refused(b(), &first);
+    assert!(!b_root.join(ROOT_MARKER).exists());
+    assert_eq!(fs::read_dir(&b_index).unwrap().count(), 0);
+
+    let parent = open_dir(&p.join(AUTHORITY_DIR));
+    let witness = FileAuthority::provision(&parent, first.key.profile, uuid(9), b()).unwrap();
+    let b_registration = {
+        let local = open_dir(&b_index);
+        let index = Registration {
+            binding: witness.binding,
+            directory: Object::from(&local.metadata().unwrap()),
+            mount: Store::new(&local).unwrap().mount,
+        };
+        let independent = open_dir(&witness_path(p, witness.binding));
+        let mut authority = FileAuthority::open(&independent, witness, index, b()).unwrap();
+        Registry::new(&local, index)
+            .unwrap()
+            .initialize(&mut authority)
+            .unwrap();
+        index
+    };
+    {
+        let local = open_dir(&b_index);
+        let independent = open_dir(&witness_path(p, witness.binding));
+        let authority = FileAuthority::open(&independent, witness, b_registration, b()).unwrap();
+        assert!(Registry::new(&local, b_registration)
+            .unwrap()
+            .inspect(&authority)
+            .unwrap()
+            .is_empty());
+        let a_local = profile(p);
+        assert!(matches!(
+            a.registry(&a_local).inspect(&authority),
+            Err(HoldError::WrongBinding)
+        ));
+    }
+    a.assert_root_refused(b(), &first);
+    a.assert_first_pending(&first);
+    assert_eq!(leaves(&p.join(INDEX_DIR)), a_index);
+    assert_eq!(leaves(&a.witness_path()), a_witness);
+    assert_eq!(fs::read(&meta).unwrap(), br#"{"id":"alpha"}"#);
+}
+
+#[test]
 fn missing_witness_is_not_an_unused_grant_and_cannot_be_reissued() {
     let f = Fixture::new();
     let p = f.base.path();
@@ -301,14 +518,20 @@ fn missing_witness_is_not_an_unused_grant_and_cannot_be_reissued() {
     assert_eq!(fs::read_dir(p.join("profile")).unwrap().count(), 0);
 
     let parent = open_dir(&p.join("authority"));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(p.join("new-root"))
+        .unwrap();
+    let new_root = || RootPin::open(&open_dir(p), "new-root").unwrap();
     assert!(matches!(
-        FileAuthority::provision(&parent, uuid(1), uuid(2)),
+        FileAuthority::provision(&parent, uuid(1), uuid(2), new_root()),
         Err(HoldError::Io(_, e)) if e.kind() == io::ErrorKind::AlreadyExists
     ));
-    let other = FileAuthority::provision(&parent, uuid(1), uuid(9)).unwrap();
+    assert!(!p.join("new-root").join(ROOT_MARKER).exists());
+    let other = FileAuthority::provision(&parent, uuid(1), uuid(9), new_root()).unwrap();
     let other_dir = open_dir(&witness_path(p, other.binding));
     assert!(matches!(
-        FileAuthority::open(&other_dir, other, f.index),
+        FileAuthority::open(&other_dir, other, f.index, new_root()),
         Err(HoldError::WrongBinding)
     ));
 }
@@ -372,7 +595,7 @@ fn witness_rejects_damage_substitution_and_wrong_namespace() {
         .unwrap();
     let substitute = open_dir(&witness_dir);
     assert!(matches!(
-        FileAuthority::open(&substitute, f.witness, f.index),
+        FileAuthority::open(&substitute, f.witness, f.index, root(p)),
         Err(HoldError::WrongBinding)
     ));
     assert!(matches!(
@@ -383,7 +606,8 @@ fn witness_rejects_damage_substitution_and_wrong_namespace() {
                 mount: f.index.mount,
                 ..f.witness
             },
-            f.index
+            f.index,
+            root(p),
         ),
         Err(HoldError::WrongBinding)
     ));
@@ -411,9 +635,11 @@ fn stale_seal_cannot_certify_a_different_write_at_the_same_inode() {
     let different = FileAuthority {
         store: Store::new(&second_dir).unwrap(),
         binding: f.witness.binding,
+        root: root(f.base.path()),
     };
+    let physical = different.root.observe(f.witness.binding).unwrap();
     assert!(different
-        .publish_step(Enrollment::UnusedGrant, |part, step| {
+        .publish_step(Enrollment::UnusedGrant, physical, |part, step| {
             assert_eq!(part, Part::State);
             if step == Before::FileSync {
                 return Err(io::Error::other("interrupted before state sync"));

@@ -1,12 +1,12 @@
 # Full server Restore: Linux HOLD record and expected-operation registry
 
 The HOLD primitive in `app/src/services/server/restore_hold.rs`, its
-append-only registry in `restore_hold/registry.rs` and the registry's
-file-backed witness are compiled only in the Linux test target. **The shipped
-manager does not open, initialize, read or write this registry or witness and
-does not bar Start after an uncertain full Restore across restarts.** Full
-Restore, its cleanup, the Windows Worlds ZIP hold, settings, CLI and UI are
-unchanged.
+append-only registry in `restore_hold/registry.rs`, and its file-backed witness
+and servers-root binding are compiled only in the Linux test target. **The
+shipped manager does not open, initialize, read or write this registry,
+witness or root marker and does not bar Start after an uncertain full Restore
+across restarts.** Full Restore, its cleanup, the Windows Worlds ZIP hold,
+settings, CLI and UI are unchanged.
 
 ## What the record proves
 
@@ -45,10 +45,10 @@ device/inode observations are not reboot-stable authority.
 ## Expected-operation registry
 
 The registry uses that same pinned directory as a **dedicated** namespace:
-there are no unrelated files, and nothing is searched for under the live root
-or backup history. The caller supplies known profile, registered-root and
-enrollment UUIDs plus the directory's independently established device, inode
-and mount ID. The physical check only models trusted parent selection within a
+there are no unrelated files, and no HOLD or index is searched for under the
+live root or backup history. The caller supplies known profile, registered-root
+and enrollment UUIDs plus the directory's independently established device,
+inode and mount ID. The physical check only models trusted parent selection within a
 running kernel; it is not a production root registration or a reboot-stable
 identifier. Inspection and writes read the independently confirmed enrollment
 state from an authority bound to the same profile, root and enrollment.
@@ -118,9 +118,10 @@ generation if the authority enforces the compare-and-advance contract.
   history**. Placement, durable ancestors and the identity of this parent
   are trusted caller inputs, not derived from either journal or settings.
   Provisioning exclusively creates a dedicated namespace for the
-  profile/root pair, mints a fresh enrollment UUID, writes and acknowledges
-  the `UnusedGrant` there, and syncs the parent before returning the binding
-  and physical namespace identity. A second provisioning call for the same
+  profile/root pair, mints a fresh enrollment UUID, publishes the marker
+  described below, then writes and acknowledges the root-bound `UnusedGrant`
+  in the witness. It syncs the parent before returning the binding and
+  physical namespace identity. A second provisioning call for the same
   pair under that parent cannot reuse its existing namespace, even if empty.
   There is no operation to provision a supplied old enrollment, repair a
   failed provision, or adopt a discovered namespace. Absence of the entire
@@ -134,9 +135,10 @@ generation if the authority enforces the compare-and-advance contract.
   the same kernel and unchanged mounts, not reboot-stable authentication.
   Missing storage, an empty witness or an invalid binding is never a grant.
 - Each step uses two exclusively created, immutable, bounded and checksummed
-  leaves. The v2 state contains the full binding, phase and a fresh per-write
-  UUID. The seal checks the binding, step number, state device/inode and a
-  digest of the exact state frame, including that UUID. A stale seal cannot
+  leaves. The v3 state contains the full binding, physical-root evidence,
+  phase and a fresh per-write UUID. The seal checks the binding, step number,
+  state device/inode and a digest of the exact state frame, including that
+  UUID. A stale seal cannot
   certify a different write merely because the inode and logical state
   match. A byte-identical copy of the seal itself is not distinguishable.
   Inspection requires the entire contiguous sequence of pairs without extra
@@ -155,9 +157,10 @@ generation if the authority enforces the compare-and-advance contract.
   bytes to infer recovery after a writeback error or promote a local anchor
   or HOLD into an acknowledgment.
 
-The caller must hold the exclusive writer fence over **both** pinned
-namespaces for the entire transaction or inspection, not just around
-compare-and-advance. This test implementation does not acquire a system-wide
+The caller must hold the exclusive writer fence over the root selection,
+root and **both** external pinned namespaces for the entire transaction or
+inspection, not just around compare-and-advance. This test implementation does
+not acquire a system-wide
 lock or establish that fence. It assumes trusted cooperating writers and
 storage that honors successful file and directory sync. It detects rollback
 of the local index to an older prefix **while the witness remains current**.
@@ -170,6 +173,52 @@ detected without a further trusted freshness reference. These checksums
 detect corruption, not hostile edits by a writer who controls the namespace.
 No production witness deployment/recovery policy, reboot-stable physical-root
 registration or whole-profile rollback protection is included.
+
+### Binding the registered servers root (tests only)
+
+Bootstrap requires an explicitly authorized profile/root pair, separately
+trusted storage outside the servers root and backup history, and a *known*
+root supplied as one exact child of a pinned, trusted, private parent. Durable
+ancestors and non-nested placement of index and witness remain trusted caller
+inputs; the authority also refuses direct object aliases. The test pin accepts
+only lowercase ASCII letters, digits and hyphens in the child name, checks
+directory ownership and permissions, and follows neither a symlink nor a
+mount crossing at the leaf. A caller obtaining the parent itself from a path
+must already have authenticated it without aliases; `runtime::ExactDirectory`
+and canonicalized settings are not root registration.
+Each transaction or inspection acquires a fresh pin under the same exclusive
+fence that protects the root selection and both journals. Drop the pin before
+releasing the fence. An old pin identifies the opened directory, not what its
+former path names now.
+
+Explicit bootstrap exclusively creates `.restore-hold-root` in that root,
+using the existing bounded checked-file primitive. The marker contains the
+profile, registered-root and freshly minted enrollment UUIDs. The original
+call must sync and read it back before publishing the witness grant. The
+sealed witness independently records the exact child name, parent and root
+device/inode, mount ID and marker device/inode bound to those UUIDs. Reopen
+requires independently retained witness and index registrations; inspection
+and witness transitions check the actual pinned root and the marker against
+each sealed state before treating any generation as authoritative. A path,
+marker, current settings or `server.json` can never select the registration or
+grant enrollment. Missing, malformed or mismatched evidence stops inspection
+and writes; nothing attempts to repair a marker, pick a new root or enroll
+automatically. Switching to an independently enrolled B does not alter A's
+index or witness; reopening the original A under its original selection
+recovers A's pending entries.
+
+This corroborates directory identity across **process restart on the same
+Linux boot and unchanged mounts** under the exclusive cooperating-writer
+assumption above. Device/inode/mount numbers alone can be reused, but reuse
+does not recreate the original checked marker with the matching enrollment
+and marker identity. Plain copies at a different root or marker inode are
+refused, including copies with identical metadata and marker bytes. It does
+not establish that a reboot, remount or mount-namespace change did not happen,
+and it cannot defend against deliberate replay/cloning of the marker and
+registry evidence by a writer who can recreate the observed identities, or
+whole-profile rollback.
+There is no production marker placement, migration, reboot-stable identity,
+writer fence or recovery policy here.
 
 ## Why production wiring remains blocked
 
@@ -207,8 +256,8 @@ frames and unsafe file objects, same-bytes readback substitution, failures
 injected at each index/HOLD write boundary, and loss of the independent
 advance acknowledgment with the directory unchanged.
 
-Nine file-backed authority tests add two on-disk namespaces and independently
-reopened handles: a writer child commits two operations and exits without
+Thirteen file-backed authority tests use two external on-disk namespaces and
+independently reopened handles: a writer child commits two operations and exits without
 unwinding, then a different process opens and verifies both. The child shares
 the exact-invocation and private-marker gate and runs with a cleared environment
 except explicit test inputs. It pins one directory component at a time below
@@ -220,8 +269,13 @@ stale/illegal transitions are refused. A genuine seal on the same observed
 state inode is rejected when the bytes come from a distinct, unsynced write
 of the same binding and phase. Deterministic cuts distinguish readable bytes
 from durability evidence. An intact witness rejects a valid older local prefix.
-These tests do not exercise real syscall failures, power loss, reboot or
-production admission. Run the suites through the existing Linux
+Four of the thirteen tests cover same-spelling replacement with copied contents,
+lost/damaged/substituted markers (including before enrollment), root alias
+refusal, and A→B→A with separate on-disk witness/index pairs. The existing
+child/parent test also reopens and validates the registered physical root.
+Only fresh temporary fixtures are used; no launch admission or live user
+metadata is touched. These tests do not exercise real syscall failures, power
+loss, reboot or production admission. Run the suites through the existing Linux
 `cargo test --workspace --locked` CI gate; it has not run for this increment.
 No Windows record backend or new Windows native test is introduced; the
 existing Windows Worlds ZIP hold regressions remain applicable and unchanged.

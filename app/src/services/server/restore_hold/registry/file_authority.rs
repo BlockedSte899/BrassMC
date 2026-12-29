@@ -1,5 +1,6 @@
 //! Independent test-only witness. Hold the caller's exclusive writer fence
-//! across both namespaces, including Registry's preflight and publication.
+//! across the physical root and both external namespaces, including Registry's
+//! preflight and publication.
 
 use super::{
     at, checked_body, fs, Attestation, Authority, Before, Binding, Enrollment, File, HoldError,
@@ -7,20 +8,20 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    fs::OpenOptions,
-    io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-};
+use std::{fs::OpenOptions, io, os::unix::fs::DirBuilderExt};
 
-const STATE_HEADER: &[u8] = b"ZMCRW\x02";
-const SEAL_HEADER: &[u8] = b"ZMCRS\x02";
+mod root;
+use root::{pin_child, PhysicalRoot, RootPin};
+
+const STATE_HEADER: &[u8] = b"ZMCRW\x03";
+const SEAL_HEADER: &[u8] = b"ZMCRS\x03";
 const STEP_LIMIT: u32 = MAX_GENERATION + 3;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     attestation: Attestation,
+    root: PhysicalRoot,
     // Every create attempt gets fresh bytes, even for the same binding and
     // phase. An old seal cannot match a different write at a reused inode.
     write_id: Uuid,
@@ -56,6 +57,7 @@ struct WitnessRegistration {
 struct FileAuthority<'a> {
     store: Store<'a>,
     binding: Binding,
+    root: RootPin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,11 +70,14 @@ impl<'a> FileAuthority<'a> {
     /// Explicit first enrollment only. `parent` is a separately trusted and
     /// durable app-owned namespace outside the index and the replaceable root.
     /// This never provisions into an existing namespace or reissues an old ID.
-    /// The caller must register the returned identity outside either journal.
+    /// `root` must come from explicit, trusted first-enrollment selection.
+    /// The caller must register the returned identity outside either journal;
+    /// an interrupted call is not permission to adopt what it left behind.
     fn provision(
         parent: &File,
         profile: Uuid,
         registered_root: Uuid,
+        root: RootPin,
     ) -> Result<WitnessRegistration> {
         let binding = Binding {
             profile,
@@ -83,25 +88,30 @@ impl<'a> FileAuthority<'a> {
             return Err(HoldError::WrongBinding);
         }
         let parent = Store::new(parent)?;
-        let path = parent.anchored_dir().join(namespace_name(binding));
+        if Object::from(&at("stat restore witness parent", parent.dir.metadata())?)
+            == root.directory
+        {
+            return Err(HoldError::WrongBinding);
+        }
+        root.require_unmarked()?;
+        let name = namespace_name(binding);
         at(
             "create new restore witness namespace",
-            fs::DirBuilder::new().mode(0o700).create(&path),
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(parent.anchored_dir().join(&name)),
         )?;
-        let dir = at(
-            "open new restore witness namespace",
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(path),
-        )?;
+        let dir = pin_child(&parent, &name)?;
         let store = Store::new(&dir)?;
-        if store.mount != parent.mount {
-            return Err(HoldError::UntrustedStorage);
-        }
         let directory = Object::from(&at("stat new restore witness namespace", dir.metadata())?);
         let mount = store.mount;
-        FileAuthority { store, binding }.publish_step(Enrollment::UnusedGrant, |_, _| Ok(()))?;
+        let physical = root.mark(binding)?;
+        FileAuthority {
+            store,
+            binding,
+            root,
+        }
+        .publish_step(Enrollment::UnusedGrant, physical, |_, _| Ok(()))?;
         at("sync restore witness parent", parent.dir.sync_all())?;
         Ok(WitnessRegistration {
             binding,
@@ -110,14 +120,22 @@ impl<'a> FileAuthority<'a> {
         })
     }
 
-    /// Open an independently selected, already-pinned namespace. Neither a
-    /// missing witness nor an empty directory can bootstrap a grant.
-    fn open(dir: &'a File, registered: WitnessRegistration, index: Registration) -> Result<Self> {
+    /// Pin the supplied selection with independently retained registration.
+    /// No lookup or write is authorized until `observe` verifies the witness
+    /// against the actual root. Nothing is provisioned on this path.
+    fn open(
+        dir: &'a File,
+        registered: WitnessRegistration,
+        index: Registration,
+        root: RootPin,
+    ) -> Result<Self> {
         let store = Store::new(dir)?;
         let directory = Object::from(&at("stat registered restore witness", dir.metadata())?);
         if !registered.binding.is_valid()
             || registered.binding != index.binding
             || directory == index.directory
+            || root.directory == directory
+            || root.directory == index.directory
             || directory != registered.directory
             || store.mount != registered.mount
         {
@@ -126,11 +144,13 @@ impl<'a> FileAuthority<'a> {
         Ok(Self {
             store,
             binding: registered.binding,
+            root,
         })
     }
 
-    fn observe(&self) -> Result<Attestation> {
+    fn observe(&self) -> Result<State> {
         self.store.check_dir()?;
+        let root = self.root.observe(self.binding)?;
         let dir = self.store.anchored_dir();
         let mut leaves = 0u32;
         for entry in at("list restore witness", fs::read_dir(&dir))? {
@@ -149,7 +169,7 @@ impl<'a> FileAuthority<'a> {
         for seq in 0..leaves / 2 {
             let (frame, object) = self.store.read_bytes(&dir.join(state_name(seq)))?;
             let state: State = decode(&frame, STATE_HEADER)?;
-            if state.attestation.binding != self.binding {
+            if state.attestation.binding != self.binding || state.root != root {
                 return Err(HoldError::WrongBinding);
             }
             if state.write_id.is_nil() || sequence(state.attestation.enrollment) != Some(seq) {
@@ -161,7 +181,7 @@ impl<'a> FileAuthority<'a> {
             {
                 return Err(HoldError::UntrustedStorage);
             }
-            current = Some(state.attestation);
+            current = Some(state);
         }
         self.store.check_dir()?;
         current.ok_or(HoldError::EnrollmentState)
@@ -173,19 +193,22 @@ impl<'a> FileAuthority<'a> {
         next: Enrollment,
         before: impl FnMut(Part, Before) -> io::Result<()>,
     ) -> io::Result<()> {
-        let current = self.current()?;
-        if current != expected || sequence(current.enrollment).map(|seq| seq + 1) != sequence(next)
+        let current = self.observe().map_err(witness_io)?;
+        if current.attestation != expected
+            || sequence(current.attestation.enrollment).map(|seq| seq + 1) != sequence(next)
         {
             return Err(io::Error::other(
                 "stale or illegal restore witness transition",
             ));
         }
-        self.publish_step(next, before).map_err(witness_io)
+        self.publish_step(next, current.root, before)
+            .map_err(witness_io)
     }
 
     fn publish_step(
         &self,
         enrollment: Enrollment,
+        root: PhysicalRoot,
         mut before: impl FnMut(Part, Before) -> io::Result<()>,
     ) -> Result<()> {
         let seq = sequence(enrollment).ok_or(HoldError::EnrollmentState)?;
@@ -194,6 +217,7 @@ impl<'a> FileAuthority<'a> {
                 binding: self.binding,
                 enrollment,
             },
+            root,
             write_id: Uuid::new_v4(),
         })?;
         let dir = self.store.anchored_dir();
@@ -220,7 +244,9 @@ impl<'a> FileAuthority<'a> {
 
 impl Authority for FileAuthority<'_> {
     fn current(&self) -> io::Result<Attestation> {
-        self.observe().map_err(witness_io)
+        self.observe()
+            .map(|state| state.attestation)
+            .map_err(witness_io)
     }
 
     fn transition(&mut self, expected: Attestation, next: Enrollment) -> io::Result<()> {
