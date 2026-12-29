@@ -1557,6 +1557,12 @@ enum RestorePhase {
     ArchiveVerified,
     Recovery,
     Exchange,
+    #[cfg(test)]
+    ExchangeReady {
+        store: ((u64, u64), u64),
+        staged: (u64, u64),
+        recovery: Uuid,
+    },
 }
 
 fn restore_with(
@@ -1648,6 +1654,14 @@ fn restore_with(
     store.fresh(t)?;
     restored.root.fresh()?;
     stage.fresh()?;
+    // Exact boundary for the Linux HOLD fixture; the earlier phase hook
+    // deliberately runs before the final inventory and freshness checks.
+    #[cfg(test)]
+    before(RestorePhase::ExchangeReady {
+        store: (store.dir.1, store.dir.2),
+        staged: restored.root.dir.1,
+        recovery: recovery.snapshot_id,
+    })?;
     (ops.exchange)(
         &stage.dir,
         OsStr::new("live"),
@@ -1695,6 +1709,120 @@ fn restore_with(
             .map(|_| stage_path.join("live")),
         issue,
     }))
+}
+
+#[cfg(test)]
+pub(super) mod test_exchange {
+    use super::*;
+
+    pub(in crate::services::server) const REJECT_LIVE_EXCHANGE_ATTEMPT: RestoreOps = RestoreOps {
+        exchange: |_, _, _, _, _| panic!("attempted a live exchange without HOLD acknowledgment"),
+        ..RestoreOps::NATIVE
+    };
+
+    pub(in crate::services::server) struct Evidence {
+        pub(in crate::services::server) live: (u64, u64),
+        pub(in crate::services::server) staged: (u64, u64),
+        pub(in crate::services::server) source_receipt: [u8; 32],
+        pub(in crate::services::server) recovery_receipt: [u8; 32],
+    }
+
+    pub(in crate::services::server) fn check_target(
+        target: &Target,
+        root: &File,
+        live: &File,
+    ) -> Result<()> {
+        for (pinned, actual) in [(root, &target.base), (live, &target.live)] {
+            if stamp(pinned)?.id != actual.1 || io(mount_id(pinned))? != actual.2 {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn receipt_hash(target: &Target, store: &Store, selected: &Entry) -> Result<[u8; 32]> {
+        let bundle = verify_entry(target, store, selected)?;
+        let (raw, state) = small_on_mount(&bundle.path().join(RECEIPT), bundle.2)?;
+        if state != selected.receipt_stamp {
+            return Err(CHANGED.into());
+        }
+        Ok(Sha256::digest(raw).into())
+    }
+
+    // Give fixture readers the exact registered bundle, not the HOLD hash.
+    pub(in crate::services::server) fn receipt_bundle(
+        target: &Target,
+        selected: &Entry,
+    ) -> Result<File> {
+        let store = target.store(false)?.ok_or(CHANGED)?;
+        io(verify_entry(target, &store, selected)?.0.try_clone())
+    }
+
+    pub(in crate::services::server) fn run(
+        target: &Target,
+        selected: &Entry,
+        before_exchange: impl FnOnce(Evidence) -> Result<()>,
+        exchanged: impl FnOnce(),
+        ops: &RestoreOps,
+    ) -> Result<RestoreOutcome> {
+        let before_exchange = std::cell::Cell::new(Some(before_exchange));
+        restore_with(
+            target,
+            selected,
+            SystemTime::now(),
+            || Ok(()),
+            |phase| {
+                let RestorePhase::ExchangeReady {
+                    store,
+                    staged,
+                    recovery,
+                } = phase
+                else {
+                    return Ok(());
+                };
+                let reopened = target.store(false)?.ok_or(CHANGED)?;
+                if (reopened.dir.1, reopened.dir.2) != store {
+                    return Err(CHANGED.into());
+                }
+                let recovery = entry(target, &reopened, recovery)?;
+                if recovery.kind() != Kind::Recovery {
+                    return Err(INVALID.into());
+                }
+                let prepare = before_exchange.take().ok_or(CHANGED)?;
+                prepare(Evidence {
+                    live: target.live.1,
+                    staged,
+                    source_receipt: receipt_hash(target, &reopened, selected)?,
+                    recovery_receipt: receipt_hash(target, &reopened, &recovery)?,
+                })
+            },
+            exchanged,
+            ops,
+        )
+    }
+
+    pub(in crate::services::server) fn retained_stage(target: &Target) -> Result<Option<File>> {
+        let store = target.store(false)?.ok_or(CHANGED)?;
+        let mut staged = None;
+        for candidate in io(fs::read_dir(store.dir.path()))? {
+            let candidate = io(candidate)?;
+            let name = candidate.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_prefix(".restore-")) else {
+                continue;
+            };
+            if staged.is_some() || !Uuid::parse_str(id).is_ok_and(|u| u.simple().to_string() == id)
+            {
+                return Err(CHANGED.into());
+            }
+            let stage = private_dir(&candidate.path())?.ok_or(CHANGED)?;
+            store_child(&store.dir, &stage, &target.live, &candidate.path())?;
+            let path = stage.path().join("live");
+            let tree = private_dir(&path)?.ok_or(CHANGED)?;
+            store_child(&stage, &tree, &target.live, &path)?;
+            staged = Some(io(tree.0.try_clone())?);
+        }
+        Ok(staged)
+    }
 }
 
 pub(crate) fn maintain(

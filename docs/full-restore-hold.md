@@ -304,9 +304,43 @@ provision; a deliberate rename during index readback stops before HOLD
 publication and leaves the missing HOLD blocked on reopen under the restored
 selection. These are controlled fixture scenarios, not proof of a production
 ownership policy, crash durability across reboot, or behavior on network mounts.
+
+Two further Linux tests join that same file-backed witness/index protocol to
+the real `backups::restore_with` in fresh temporary directories.
+They create a registered manual backup with the normal writer, then change the
+original live data. A test-only checkpoint is directly before the live
+exchange call, **after** the last normal inventory and freshness checks
+(not the earlier `RestorePhase::Exchange` callback). It prepares an intent from
+the actual pre-exchange live and staged device/inode pairs, the selected bundle's
+`receipt.json` bytes and the recovery receipt published during that Restore.
+The registered root remains exclusively locked up to each cut.
+
+- `full_restore_hold_survives_exit_around_native_exchange`: two fresh fixtures
+  use the authenticated, time-bounded child runner. Both require a successful
+  witness/index/HOLD acknowledgment. The first exits at the checkpoint without
+  exchanging; the second calls the real native live exchange and exits at the
+  existing post-exchange callback, before syncing either exchange parent or
+  trying cleanup. Distinct exit statuses identify the cuts. A fresh parent
+  reopen must reacquire the root, confirm witness generation 1 and inspect
+  exactly the expected verified HOLD. The observed live and retained trees have
+  the original and staged identities and fixture bytes in the corresponding
+  order. The parent independently hashes bounded reads of the raw
+  `receipt.json` bytes from the selected and recovery bundles and checks them
+  against the HOLD, without rehashing the ZIPs.
+- `full_restore_does_not_exchange_after_failed_hold_readback`: an injected
+  HOLD readback error (after file and directory sync, before actual readback)
+  must be returned through the test checkpoint as the exact fixture error.
+  A tripwire fails on any attempt to call the live exchange, even if it would
+  not succeed; the earlier scratch-directory probe still runs normally.
+  The live identity and contents remain unchanged and ordinary error cleanup
+  removes the stage. A fresh reopen still verifies the HOLD; readable bytes do
+  not retroactively acknowledge the interrupted write or authorize exchange.
+
 Only fresh temporary fixtures are used; no launch admission or live user
-metadata is touched. These tests do not exercise real syscall failures, power
-loss, reboot or production admission. Run the suites through the existing Linux
+metadata is touched. The new tests use the real exchange, but neither the
+post-exchange process exit nor the injected readback error is a power-loss
+simulation. They do not test actual syscall failures or production admission,
+including the stopped-server reservation. Run the suites through the existing Linux
 `cargo test --workspace --locked` CI gate; it has not run for this increment.
 No Windows record backend or new Windows native test is introduced; the
 existing Windows Worlds ZIP hold regressions remain applicable and unchanged.

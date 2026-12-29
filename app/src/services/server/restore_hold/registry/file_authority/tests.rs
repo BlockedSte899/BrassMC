@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod full_restore;
+
 const AUTHORITY_DIR: &str = "authority";
 const INDEX_DIR: &str = "profile";
 const ROOT_DIR: &str = "servers";
@@ -145,6 +147,17 @@ fn root(base: &Path) -> RootPin {
     RootPin::open(&open_dir(base), ROOT_DIR).unwrap()
 }
 
+fn pin_namespaces(cwd: &File, binding: Binding) -> (File, File) {
+    let fixture = Store::new(cwd).expect("restore witness fixture root rejected");
+    let local = pin_child(&fixture, INDEX_DIR).expect("restore witness fixture index rejected");
+    let parent = pin_child(&fixture, AUTHORITY_DIR)
+        .expect("restore witness fixture authority parent rejected");
+    let parent = Store::new(&parent).expect("restore witness fixture authority parent rejected");
+    let independent = pin_child(&parent, &namespace_name(binding))
+        .expect("restore witness fixture namespace rejected");
+    (local, independent)
+}
+
 fn second_intent(first: &Intent) -> Intent {
     let mut second = first.clone();
     second.key.slot = "beta".into();
@@ -240,14 +253,7 @@ fn witness_survives_writer_process_exit() {
             directory: witness_dir,
             mount: witness_mount,
         };
-        let fixture = Store::new(&cwd).expect("restore witness fixture root rejected");
-        let local = pin_child(&fixture, INDEX_DIR).expect("restore witness fixture index rejected");
-        let parent = pin_child(&fixture, AUTHORITY_DIR)
-            .expect("restore witness fixture authority parent rejected");
-        let parent =
-            Store::new(&parent).expect("restore witness fixture authority parent rejected");
-        let independent = pin_child(&parent, &namespace_name(binding))
-            .expect("restore witness fixture namespace rejected");
+        let (local, independent) = pin_namespaces(&cwd, binding);
         let root = match RootPin::open(&cwd, ROOT_DIR) {
             Ok(root) => root,
             Err(HoldError::RootBusy) => process::exit(BUSY),
