@@ -7,8 +7,8 @@ use std::{
     process::{self, Command},
 };
 
-const CHILD_PHASE: &str = "ZINCMC_TEST_RESTORE_HOLD_EXIT_AT";
-const CHILD_TOKEN: &str = "ZINCMC_TEST_RESTORE_HOLD_TOKEN";
+pub(super) const CHILD_PHASE: &str = "ZINCMC_TEST_RESTORE_HOLD_EXIT_AT";
+pub(super) const CHILD_TOKEN: &str = "ZINCMC_TEST_RESTORE_HOLD_TOKEN";
 const CHILD_MARKER: &str = ".restore-hold-child";
 const CHILD_ARGS: [&str; 2] = [
     "--exact",
@@ -266,43 +266,15 @@ fn errors_at_each_write_boundary_do_not_acknowledge_intent() {
 
 #[test]
 fn child_exit_before_exchange_leaves_partial_or_complete_hold() {
-    let (phase, token) = (env::var_os(CHILD_PHASE), env::var_os(CHILD_TOKEN));
-    if phase.is_some() || token.is_some() {
-        let phase = phase
-            .as_deref()
-            .and_then(|s| s.to_str())
-            .filter(|s| matches!(*s, PARTIAL | UNACKED | ACKED))
-            .expect("invalid restore HOLD child phase");
-        let token = token
-            .as_deref()
-            .and_then(|s| s.to_str())
-            .filter(|s| {
-                s.len() == 32
-                    && Uuid::parse_str(s)
-                        .is_ok_and(|id| !id.is_nil() && id.simple().to_string() == *s)
-            })
-            .expect("invalid restore HOLD child token");
-        assert!(
-            env::args_os().skip(1).eq(CHILD_ARGS.map(OsString::from)),
-            "restore HOLD child requires the exact harness invocation"
-        );
-
-        let cwd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(".")
-            .expect("cannot open restore HOLD child fixture");
+    if let Some((phase, cwd)) = child_fixture(CHILD_ARGS, &[PARTIAL, UNACKED, ACKED]) {
         let p = PathBuf::from(format!("/proc/self/fd/{}", cwd.as_raw_fd()));
-        verify_child_marker(&cwd, &p.join(CHILD_MARKER), token)
-            .unwrap_or_else(|e| panic!("restore HOLD child marker rejected: {e}"));
-
         let expected = intent(&p);
         let handle = profile(&p);
         Store::new(&handle)
             .unwrap()
             .persist_at(&expected, |step| {
-                if (phase, step) == (PARTIAL, Before::WriteBody)
-                    || (phase, step) == (UNACKED, Before::Readback)
+                if (phase.as_str(), step) == (PARTIAL, Before::WriteBody)
+                    || (phase.as_str(), step) == (UNACKED, Before::Readback)
                 {
                     process::exit(EXITED);
                 }
@@ -343,7 +315,40 @@ fn child_exit_before_exchange_leaves_partial_or_complete_hold() {
     }
 }
 
-fn child_marker(fixture_dir: &Path) -> String {
+pub(super) fn child_fixture(args: [&str; 2], phases: &[&str]) -> Option<(String, File)> {
+    let (phase, token) = (env::var_os(CHILD_PHASE), env::var_os(CHILD_TOKEN));
+    if phase.is_none() && token.is_none() {
+        return None;
+    }
+    let phase = phase
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .filter(|s| phases.contains(s))
+        .expect("invalid restore HOLD child phase");
+    let token = token
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            s.len() == 32
+                && Uuid::parse_str(s).is_ok_and(|id| !id.is_nil() && id.simple().to_string() == *s)
+        })
+        .expect("invalid restore HOLD child token");
+    assert!(
+        env::args_os().skip(1).eq(args.map(OsString::from)),
+        "restore HOLD child requires the exact harness invocation"
+    );
+    let cwd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(".")
+        .expect("cannot open restore HOLD child fixture");
+    let path = PathBuf::from(format!("/proc/self/fd/{}", cwd.as_raw_fd()));
+    verify_child_marker(&cwd, &path.join(CHILD_MARKER), token)
+        .unwrap_or_else(|e| panic!("restore HOLD child marker rejected: {e}"));
+    Some((phase.to_owned(), cwd))
+}
+
+pub(super) fn child_marker(fixture_dir: &Path) -> String {
     let token = Uuid::new_v4().simple().to_string();
     OpenOptions::new()
         .write(true)

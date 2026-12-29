@@ -1,11 +1,12 @@
 # Full server Restore: Linux HOLD record and expected-operation registry
 
-The HOLD primitive in `app/src/services/server/restore_hold.rs` and its
-append-only registry in `restore_hold/registry.rs` are compiled only in the
-Linux test target. **The shipped manager does not open, initialize, read or
-write this registry and does not bar Start after an uncertain full Restore
-across restarts.** Full Restore, its cleanup, the Windows Worlds ZIP hold,
-settings, CLI and UI are unchanged.
+The HOLD primitive in `app/src/services/server/restore_hold.rs`, its
+append-only registry in `restore_hold/registry.rs` and the registry's
+file-backed witness are compiled only in the Linux test target. **The shipped
+manager does not open, initialize, read or write this registry or witness and
+does not bar Start after an uncertain full Restore across restarts.** Full
+Restore, its cleanup, the Windows Worlds ZIP hold, settings, CLI and UI are
+unchanged.
 
 ## What the record proves
 
@@ -80,9 +81,9 @@ accepted as authority.
 ### Write boundary and independent trust
 
 The independent authority must durably compare the **binding and current
-state** before each transition. An external fixture models this contract in
-tests; it does not provide a durable authority implementation. Provisioning
-and appending have different acknowledgment rules:
+state** before each transition. Tests exercise both the contract through a
+fixture and the file-backed implementation described below. Registry
+provisioning and appending have different acknowledgment rules:
 
 1. **Provisioning:** transition from an unused grant to `Provisioning`
    before any local write. Exclusively create the anchor, sync the file and
@@ -110,23 +111,71 @@ Prior operations/slots cannot be reused; an inconclusive scan or missing HOLD
 also prevents another append. A stale caller cannot write using an older
 generation if the authority enforces the compare-and-advance contract.
 
-The registry assumes an exclusive writer fence and a stable directory
-namespace across the index reads, enumeration and HOLD checks, on storage
-with suitable sync semantics. The independent registration and freshness
-authority must not confirm uncertain state or reissue a consumed grant; a
-stale read cannot authorize a write because transitions compare the full
-state. It detects a local rollback to an older prefix **while the trusted
-generation remains current**. A checksum cannot defend against a writer that
-can forge valid contents or a replacement of both the profile and the
-independent reference; it does not authenticate data or prove freshness by
-itself. No production witness, witness recovery policy, reboot-stable
-physical-root registration or whole-profile rollback protection is included.
+### Linux file-backed witness (tests only)
+
+- An explicit provisioning call uses a separately selected, pinned, private
+  app-owned **parent outside the index, the replaceable root and backup
+  history**. Placement, durable ancestors and the identity of this parent
+  are trusted caller inputs, not derived from either journal or settings.
+  Provisioning exclusively creates a dedicated namespace for the
+  profile/root pair, mints a fresh enrollment UUID, writes and acknowledges
+  the `UnusedGrant` there, and syncs the parent before returning the binding
+  and physical namespace identity. A second provisioning call for the same
+  pair under that parent cannot reuse its existing namespace, even if empty.
+  There is no operation to provision a supplied old enrollment, repair a
+  failed provision, or adopt a discovered namespace. Absence of the entire
+  namespace does not establish that first enrollment is authorized; that
+  decision belongs to the external registration policy.
+- The caller must retain that registration independently and supply it on
+  reopen. Opening checks the pinned directory's device/inode and mount ID,
+  private ownership, and exact profile/root/enrollment match with the
+  separately registered index; the two directories cannot be the same
+  object. Directory pins and these identifiers model process restart under
+  the same kernel and unchanged mounts, not reboot-stable authentication.
+  Missing storage, an empty witness or an invalid binding is never a grant.
+- Each step uses two exclusively created, immutable, bounded and checksummed
+  leaves. The v2 state contains the full binding, phase and a fresh per-write
+  UUID. The seal checks the binding, step number, state device/inode and a
+  digest of the exact state frame, including that UUID. A stale seal cannot
+  certify a different write merely because the inode and logical state
+  match. A byte-identical copy of the seal itself is not distinguishable.
+  Inspection requires the entire contiguous sequence of pairs without extra
+  objects; missing, malformed or mismatched evidence fails closed.
+  Transitions compare the full attestation and may only advance
+  `UnusedGrant → Provisioning → Enrolled(0) → Enrolled(1) → … → Enrolled(128)`.
+  There is no overwrite, repair, reuse of an interrupted leaf or automatic cleanup.
+- The seal is not even created until the state file **and its directory**
+  have synced successfully and exact bytes and object have passed readback.
+  Readable state bytes alone do not confirm a write. If the seal is complete
+  and valid on a later scan, it is evidence of the **preceding state sync**,
+  not of its own sync or the original call's acknowledgment. If an
+  unacknowledged seal later disappears, the durable unsealed state blocks the
+  namespace. Any error in the original transition still stops the caller
+  before its next local write. The authority does not try to re-sync cached
+  bytes to infer recovery after a writeback error or promote a local anchor
+  or HOLD into an acknowledgment.
+
+The caller must hold the exclusive writer fence over **both** pinned
+namespaces for the entire transaction or inspection, not just around
+compare-and-advance. This test implementation does not acquire a system-wide
+lock or establish that fence. It assumes trusted cooperating writers and
+storage that honors successful file and directory sync. It detects rollback
+of the local index to an older prefix **while the witness remains current**.
+Removing only one leaf of a pair or leaving gaps/extra leaves fails closed.
+Removing a whole valid witness suffix can leave an indistinguishable valid
+prefix when viewed from the witness alone. A newer intact local registry can
+expose such a mismatch, but a matching rollback of both locations (or clean
+loss of a witness tail with no newer local evidence) is not guaranteed to be
+detected without a further trusted freshness reference. These checksums
+detect corruption, not hostile edits by a writer who controls the namespace.
+No production witness deployment/recovery policy, reboot-stable physical-root
+registration or whole-profile rollback protection is included.
 
 ## Why production wiring remains blocked
 
 | Boundary in the current code | Required before enabling the HOLD |
 | --- | --- |
-| `lib.rs` loads `Settings::load()` and creates `servers_dir`; `save_settings` may create and activate another root. A missing/malformed settings file falls back to defaults. The profile is currently the config directory (with a working-directory fallback), not a registered root authority. | Establish explicit, restart-stable profile and physical-root registration and an independent durable generation authority with fail-closed provisioning, advance and recovery semantics. Establish that authority before trusting the registry; do not derive it from the registry or settings. Do not auto-register unknown or legacy roots as clean; resolve aliases, root replacement/remount and A→B→A before activating a root. If independent freshness cannot be established, refuse automatic admission. |
+| `lib.rs` loads `Settings::load()` and creates `servers_dir`; `save_settings` may create and activate another root. A missing/malformed settings file falls back to defaults. The profile is currently the config directory (with a working-directory fallback), not a registered root authority. | Establish restart-stable external registration, witness placement and ownership, authorization of first enrollment, and failure/recovery policy. Establish that authority before trusting the registry; do not derive it from the registry or settings. Do not auto-register unknown or legacy roots as clean; resolve aliases, root replacement/remount and A→B→A before activating a root. If independent freshness cannot be established, refuse automatic admission. |
 | `backups::restore_reserved` holds a process-local stopped lease. `restore_with` has a phase callback *before* final inventory/verification, then `ops.exchange`, parent sync and cleanup. Success or a warning is not independent reconciliation evidence. Linux CLI authority is a same-UID IPC endpoint, not physical-root ownership across profiles, launches/namespaces or other writers. | Own the physical root for the whole transition, fence all writers and live children, and durably link the pending operation to the known index before the first risky syscall. Check binding and the stopped lease at the actual boundary, after the final awaits/rechecks. Do not infer “not applied” after a lost response, sync error or worker exit. |
 | GUI Start/Restart, `boot_autostart` and the scheduler call `process::start`; the watchdog and Linux CLI Start (with its reservation) also reach `start_admitted`. Quit admission and existing directory pins do not consult durable Restore state. Backup maintenance can already begin on its first interval tick. | Start in an unscanned state. Classify before IPC readiness, UI mutations or background work; check the common Start path both before Java discovery and immediately before `spawn` under the same authority. Fence `runtime::reserve` and mutation paths outside it (including root changes, delete, import/create, files and both backup/retention paths). Identify established process instances for Stop and shutdown without depending on readable metadata or a clean registry; do not use a permanent operation reservation as HOLD. |
 | There is no verified completion/unblock path. The current Restore result and warning are not a durable release. | Keep the intent immutable. Independently verify the outcome under the writer fence (both roles, restored contents/metadata and recovery evidence) and persist a separate release tied to the exact operation and verified result, or apply an explicit review policy when proof is unavailable. A verified successful Restore must have a safe path back to ordinary Start; neither a warning dismissal nor apparent freshness clears uncertainty. No automatic Start as a side effect of release. |
@@ -156,10 +205,23 @@ reopen and enumeration despite live replacement, missing/corrupt/conflicting
 HOLDs, orphans, wrong parent/binding, stale/copied/gapped generations, invalid
 frames and unsafe file objects, same-bytes readback substitution, failures
 injected at each index/HOLD write boundary, and loss of the independent
-advance acknowledgment with the directory unchanged. These registry tests do
-not exercise real syscall failures, power loss, reboot or production
-admission. Run both suites through the existing Linux
-`cargo test --workspace --locked` CI gate. No Windows record backend or new
-Windows native test is introduced; the existing Windows Worlds ZIP hold
-regressions remain applicable and unchanged. CI for this increment must still
-run.
+advance acknowledgment with the directory unchanged.
+
+Nine file-backed authority tests add two on-disk namespaces and independently
+reopened handles: a writer child commits two operations and exits without
+unwinding, then a different process opens and verifies both. The child shares
+the exact-invocation and private-marker gate and runs with a cleared environment
+except explicit test inputs. It pins one directory component at a time below
+the authenticated fixture root, without following symlinks, checking private
+ownership, mount and registered leaf identities before writing. An intermediate
+symlink to the original witness and an unrelated physical registration are
+rejected without writes or abrupt exit. Missing and damaged leaves and
+stale/illegal transitions are refused. A genuine seal on the same observed
+state inode is rejected when the bytes come from a distinct, unsynced write
+of the same binding and phase. Deterministic cuts distinguish readable bytes
+from durability evidence. An intact witness rejects a valid older local prefix.
+These tests do not exercise real syscall failures, power loss, reboot or
+production admission. Run the suites through the existing Linux
+`cargo test --workspace --locked` CI gate; it has not run for this increment.
+No Windows record backend or new Windows native test is introduced; the
+existing Windows Worlds ZIP hold regressions remain applicable and unchanged.

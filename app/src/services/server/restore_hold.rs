@@ -222,16 +222,18 @@ impl<'a> Store<'a> {
     ) -> Result<()> {
         let body = intent.body()?;
         self.publish(&self.path(&intent.key), HEADER, &body, before)
+            .map(|_| ())
     }
 
     // `path` must be an internally generated leaf beneath `anchored_dir`.
+    // Return the exact frame and verified identity only after publication succeeds.
     fn publish(
         &self,
         path: &Path,
         header: &[u8],
         body: &[u8],
         mut before: impl FnMut(Before) -> io::Result<()>,
-    ) -> Result<()> {
+    ) -> Result<(Vec<u8>, Object)> {
         if header.len() + DIGEST_LEN + body.len() > MAX_RECORD {
             return Err(HoldError::InvalidRecord);
         }
@@ -261,7 +263,7 @@ impl<'a> Store<'a> {
         if object != Object::from(&made) || seen != [header, digest.as_slice(), body].concat() {
             return Err(HoldError::UntrustedStorage);
         }
-        Ok(())
+        Ok((seen, object))
     }
 
     /// Inspect a known operation. Missing is an error, never a clean state.

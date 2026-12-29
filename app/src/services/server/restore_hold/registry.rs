@@ -26,6 +26,12 @@ struct Binding {
     enrollment: Uuid,
 }
 
+impl Binding {
+    fn is_valid(self) -> bool {
+        !self.profile.is_nil() && !self.registered_root.is_nil() && !self.enrollment.is_nil()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Registration {
     binding: Binding,
@@ -35,14 +41,15 @@ struct Registration {
     mount: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Enrollment {
     UnusedGrant,
     Provisioning,
     Enrolled(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Attestation {
     binding: Binding,
     enrollment: Enrollment,
@@ -110,9 +117,7 @@ impl<'a> Registry<'a> {
         let binding = registered.binding;
         if Object::from(&parent) != registered.directory
             || store.mount != registered.mount
-            || binding.profile.is_nil()
-            || binding.registered_root.is_nil()
-            || binding.enrollment.is_nil()
+            || !binding.is_valid()
         {
             return Err(HoldError::WrongBinding);
         }
@@ -257,6 +262,7 @@ impl<'a> Registry<'a> {
             .publish(&self.store.path(&intent.key), HEADER, &hold_body, |step| {
                 before(Target::Hold, step)
             })
+            .map(|_| ())
     }
 
     fn attestation(&self, authority: &impl Authority) -> Result<Attestation> {
@@ -291,12 +297,14 @@ impl<'a> Registry<'a> {
         body: &[u8],
         before: impl FnMut(Before) -> io::Result<()>,
     ) -> Result<()> {
-        self.store.publish(
-            &self.store.anchored_dir().join(index_name(generation)),
-            INDEX_HEADER,
-            body,
-            before,
-        )
+        self.store
+            .publish(
+                &self.store.anchored_dir().join(index_name(generation)),
+                INDEX_HEADER,
+                body,
+                before,
+            )
+            .map(|_| ())
     }
 
     fn check_names(&self, mut known: HashSet<String>) -> Result<()> {
@@ -324,4 +332,5 @@ fn index_name(generation: u32) -> String {
     format!("restore-index-{generation:03}.idx")
 }
 
+mod file_authority;
 mod tests;
