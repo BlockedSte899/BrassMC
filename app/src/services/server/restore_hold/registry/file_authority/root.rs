@@ -3,7 +3,7 @@
 
 use super::{at, decode, encode, fs, Binding, File, HoldError, Object, OpenOptions, Result, Store};
 use serde::{Deserialize, Serialize};
-use std::{io, os::unix::fs::OpenOptionsExt};
+use std::{fs::TryLockError, io, os::unix::fs::OpenOptionsExt};
 
 pub(super) const ROOT_MARKER: &str = ".restore-hold-root";
 const MARKER_HEADER: &[u8] = b"ZMCRR\x01";
@@ -19,30 +19,56 @@ pub(super) struct PhysicalRoot {
 }
 
 pub(super) struct RootPin {
+    // Fresh open file description. Only this pin owns the locked descriptor;
+    // there is no explicit unlock or way to hand out or duplicate that FD.
     dir: File,
+    parent: File,
     anchor: Object,
     leaf: String,
     pub(super) directory: Object,
 }
 
 impl RootPin {
-    /// One exact child of a separately trusted private directory. The caller
-    /// must fence this selection, the root and both external namespaces.
-    /// Open a fresh pin under that fence and drop it before releasing the
-    /// fence: it identifies the opened object, not future occupants of its path.
+    /// Exclusively lock one exact child of a separately trusted private parent.
+    /// The caller still owns the selection and placement of external storage.
+    /// Closing this pin releases the lock on this object, not on its name.
     pub(super) fn open(anchor: &File, leaf: &str) -> Result<Self> {
         let parent = Store::new(anchor)?;
         let dir = pin_child(&parent, leaf)?;
         let directory = Object::from(&at("stat candidate servers root", dir.metadata())?);
-        Ok(Self {
+        match dir.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(HoldError::RootBusy),
+            Err(TryLockError::Error(error)) => {
+                return Err(HoldError::Io("lock physical servers root", error));
+            }
+        }
+        let pin = Self {
             dir,
+            parent: at("retain trusted servers-root parent", anchor.try_clone())?,
             anchor: Object::from(&at("stat trusted servers-root parent", anchor.metadata())?),
             leaf: leaf.into(),
             directory,
-        })
+        };
+        pin.check_selection()?;
+        Ok(pin)
+    }
+
+    /// A point-in-time comparison, not an atomic fence against rename.
+    /// Reopen the leaf only to compare it; never adopt it or change the lock.
+    pub(super) fn check_selection(&self) -> Result<()> {
+        let parent = Store::new(&self.parent)?;
+        let named = pin_child(&parent, &self.leaf)?;
+        if Object::from(&at("recheck selected servers root", named.metadata())?) != self.directory
+            || Store::new(&self.dir)?.mount != parent.mount
+        {
+            return Err(HoldError::WrongBinding);
+        }
+        Ok(())
     }
 
     pub(super) fn require_unmarked(&self) -> Result<()> {
+        self.check_selection()?;
         let store = Store::new(&self.dir)?;
         match fs::symlink_metadata(store.anchored_dir().join(ROOT_MARKER)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -55,6 +81,7 @@ impl RootPin {
     }
 
     pub(super) fn mark(&self, binding: Binding) -> Result<PhysicalRoot> {
+        self.check_selection()?;
         let store = Store::new(&self.dir)?;
         // The witness enrollment nonce is fresh for this explicit bootstrap.
         // A reused directory inode without the original marker is not enough.
@@ -68,6 +95,7 @@ impl RootPin {
     }
 
     pub(super) fn observe(&self, binding: Binding) -> Result<PhysicalRoot> {
+        self.check_selection()?;
         let store = Store::new(&self.dir)?;
         let (frame, marker) = store.read_bytes(&store.anchored_dir().join(ROOT_MARKER))?;
         if decode::<Binding>(&frame, MARKER_HEADER)? != binding {
@@ -103,7 +131,7 @@ pub(super) fn pin_child(parent: &Store<'_>, leaf: &str) -> Result<File> {
         "pin private restore directory",
         OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(parent.anchored_dir().join(leaf)),
     )?;
     if Store::new(&dir)?.mount != parent.mount {

@@ -157,13 +157,15 @@ generation if the authority enforces the compare-and-advance contract.
   bytes to infer recovery after a writeback error or promote a local anchor
   or HOLD into an acknowledgment.
 
-The caller must hold the exclusive writer fence over the root selection,
-root and **both** external pinned namespaces for the entire transaction or
-inspection, not just around compare-and-advance. This test implementation does
-not acquire a system-wide
-lock or establish that fence. It assumes trusted cooperating writers and
-storage that honors successful file and directory sync. It detects rollback
-of the local index to an older prefix **while the witness remains current**.
+The physical root lock described below serializes callers using this protocol
+for the same physical root through the entire inspection or transaction, not
+just compare-and-advance. It does not lock root registration/selection or
+either external namespace independently. The caller must keep the selection
+stable and ensure exclusive ownership and correct placement of **both**
+external pinned namespaces for that whole interval. This assumes trusted
+cooperating writers and storage that honors file and directory sync. It detects
+rollback of the local index to an older prefix **while the witness remains
+current**.
 Removing only one leaf of a pair or leaving gaps/extra leaves fails closed.
 Removing a whole valid witness suffix can leave an indistinguishable valid
 prefix when viewed from the witness alone. A newer intact local registry can
@@ -186,10 +188,31 @@ directory ownership and permissions, and follows neither a symlink nor a
 mount crossing at the leaf. A caller obtaining the parent itself from a path
 must already have authenticated it without aliases; `runtime::ExactDirectory`
 and canonicalized settings are not root registration.
-Each transaction or inspection acquires a fresh pin under the same exclusive
-fence that protects the root selection and both journals. Drop the pin before
-releasing the fence. An old pin identifies the opened directory, not what its
-former path names now.
+
+Each bootstrap or open acquires a nonblocking exclusive kernel lock
+(`File::try_lock`, Linux `flock`) on the freshly opened physical directory
+itself, without a replaceable lockfile. A conflicting lock is `RootBusy`;
+other acquisition failures stop the call without fallback. Neither outcome
+classifies the registry as clean. `RootPin` owns the private close-on-exec
+descriptor and `FileAuthority` owns that pin through registration checks,
+marker and witness publication, and registry initialization, inspection and
+intent preparation, including journal sync and readback.
+Use a fresh pin for a new inspection or transaction. Closing the owner (or
+exiting the process) releases only the lock, not any persistent HOLD. Distinct
+physical roots can be used concurrently; this is not a profile-wide lock.
+
+The pin keeps the trusted parent handle. It reopens the exact leaf after
+acquisition and rechecks selection before marker and journal publication and
+before returning a successful inspection or write. These are point-in-time
+checks against the pinned object and mount, not an atomic compare-and-swap on
+the name, permission to move the root, or proof that a name never changed. A
+renamed directory keeps its lock; a replacement can be locked independently
+but does not inherit the old registration. A late change may leave recorded
+but unacknowledged evidence, never an automatic repair. The advisory lock is
+for cooperating users of this code on a local Linux filesystem with working
+directory `flock`. It is not an ownership guarantee against old versions,
+uncooperative writers, Java children or other external processes, and no
+network, remount or cross-mount-namespace locking semantics are established.
 
 Explicit bootstrap exclusively creates `.restore-hold-root` in that root,
 using the existing bounded checked-file primitive. The marker contains the
@@ -218,7 +241,7 @@ and it cannot defend against deliberate replay/cloning of the marker and
 registry evidence by a writer who can recreate the observed identities, or
 whole-profile rollback.
 There is no production marker placement, migration, reboot-stable identity,
-writer fence or recovery policy here.
+writer fence or recovery policy here; the shipped app does not acquire this lock.
 
 ## Why production wiring remains blocked
 
@@ -256,12 +279,16 @@ frames and unsafe file objects, same-bytes readback substitution, failures
 injected at each index/HOLD write boundary, and loss of the independent
 advance acknowledgment with the directory unchanged.
 
-Thirteen file-backed authority tests use two external on-disk namespaces and
-independently reopened handles: a writer child commits two operations and exits without
-unwinding, then a different process opens and verifies both. The child shares
-the exact-invocation and private-marker gate and runs with a cleared environment
-except explicit test inputs. It pins one directory component at a time below
-the authenticated fixture root, without following symlinks, checking private
+Fifteen file-backed authority tests use two external on-disk namespaces and
+independently reopened handles. A child independently opens the same root while
+the parent owns it and receives `RootBusy`, without changes to the index,
+witness or marker. A new child acquires the root once the parent drops its
+authority, commits two operations and exits without unwinding. The parent
+reacquires and verifies both persistent HOLDs. Child waits for this witness
+test are bounded. The child shares the exact-invocation and private-marker
+gate and runs with a cleared environment except explicit test inputs. It pins
+one directory component at a time below the authenticated fixture root,
+without following symlinks, checking private
 ownership, mount and registered leaf identities before writing. An intermediate
 symlink to the original witness and an unrelated physical registration are
 rejected without writes or abrupt exit. Missing and damaged leaves and
@@ -269,10 +296,14 @@ stale/illegal transitions are refused. A genuine seal on the same observed
 state inode is rejected when the bytes come from a distinct, unsynced write
 of the same binding and phase. Deterministic cuts distinguish readable bytes
 from durability evidence. An intact witness rejects a valid older local prefix.
-Four of the thirteen tests cover same-spelling replacement with copied contents,
-lost/damaged/substituted markers (including before enrollment), root alias
-refusal, and A→B→A with separate on-disk witness/index pairs. The existing
-child/parent test also reopens and validates the registered physical root.
+Root tests cover same-spelling replacement with copied contents while the old
+physical object is still locked, lost/damaged/substituted markers (including
+before enrollment), root alias refusal, and A→B→A with separate on-disk
+witness/index pairs and usable simultaneous locks. A moved unmarked pin cannot
+provision; a deliberate rename during index readback stops before HOLD
+publication and leaves the missing HOLD blocked on reopen under the restored
+selection. These are controlled fixture scenarios, not proof of a production
+ownership policy, crash durability across reboot, or behavior on network mounts.
 Only fresh temporary fixtures are used; no launch admission or live user
 metadata is touched. These tests do not exercise real syscall failures, power
 loss, reboot or production admission. Run the suites through the existing Linux

@@ -1,6 +1,6 @@
-//! Independent test-only witness. Hold the caller's exclusive writer fence
-//! across the physical root and both external namespaces, including Registry's
-//! preflight and publication.
+//! Independent test-only witness. Owns the physical root lock through
+//! Registry's preflight and publication. The caller still controls the root
+//! selection and placement and ownership of both external namespaces.
 
 use super::{
     at, checked_body, fs, Attestation, Authority, Before, Binding, Enrollment, File, HoldError,
@@ -106,13 +106,14 @@ impl<'a> FileAuthority<'a> {
         let directory = Object::from(&at("stat new restore witness namespace", dir.metadata())?);
         let mount = store.mount;
         let physical = root.mark(binding)?;
-        FileAuthority {
+        let authority = FileAuthority {
             store,
             binding,
             root,
-        }
-        .publish_step(Enrollment::UnusedGrant, physical, |_, _| Ok(()))?;
+        };
+        authority.publish_step(Enrollment::UnusedGrant, physical, |_, _| Ok(()))?;
         at("sync restore witness parent", parent.dir.sync_all())?;
+        authority.root.check_selection()?;
         Ok(WitnessRegistration {
             binding,
             directory,
@@ -141,6 +142,7 @@ impl<'a> FileAuthority<'a> {
         {
             return Err(HoldError::WrongBinding);
         }
+        root.check_selection()?;
         Ok(Self {
             store,
             binding: registered.binding,
@@ -184,6 +186,7 @@ impl<'a> FileAuthority<'a> {
             current = Some(state);
         }
         self.store.check_dir()?;
+        self.root.check_selection()?;
         current.ok_or(HoldError::EnrollmentState)
     }
 
@@ -221,6 +224,7 @@ impl<'a> FileAuthority<'a> {
             write_id: Uuid::new_v4(),
         })?;
         let dir = self.store.anchored_dir();
+        self.root.check_selection()?;
         let (frame, object) =
             self.store
                 .publish(&dir.join(state_name(seq)), STATE_HEADER, &state, |step| {
@@ -231,14 +235,14 @@ impl<'a> FileAuthority<'a> {
         // write still fails this call. A complete seal in a later scan is
         // evidence of the earlier state sync, not of the seal's own sync.
         // If that seal then disappears, the durable unsealed state blocks.
-        self.store
-            .publish(
-                &dir.join(seal_name(seq)),
-                SEAL_HEADER,
-                &encode(&Seal::for_state(self.binding, seq, object, &frame))?,
-                |step| before(Part::Seal, step),
-            )
-            .map(|_| ())
+        self.root.check_selection()?;
+        self.store.publish(
+            &dir.join(seal_name(seq)),
+            SEAL_HEADER,
+            &encode(&Seal::for_state(self.binding, seq, object, &frame))?,
+            |step| before(Part::Seal, step),
+        )?;
+        self.root.check_selection()
     }
 }
 
@@ -251,6 +255,10 @@ impl Authority for FileAuthority<'_> {
 
     fn transition(&mut self, expected: Attestation, next: Enrollment) -> io::Result<()> {
         self.transition_at(expected, next, |_, _| Ok(()))
+    }
+
+    fn check_selection(&self) -> io::Result<()> {
+        self.root.check_selection().map_err(witness_io)
     }
 }
 

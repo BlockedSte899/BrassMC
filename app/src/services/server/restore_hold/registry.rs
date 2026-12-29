@@ -71,6 +71,9 @@ impl Attestation {
 trait Authority {
     fn current(&self) -> io::Result<Attestation>;
     fn transition(&mut self, expected: Attestation, next: Enrollment) -> io::Result<()>;
+    // Check that the locked root is still selected when using the attestation
+    // with the local index. This is not a compare-and-swap on the path.
+    fn check_selection(&self) -> io::Result<()>;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,6 +152,7 @@ impl<'a> Registry<'a> {
         )?;
         // A readable anchor is not enrollment evidence. Never acknowledge
         // enrollment without the original local sync and readback success.
+        Self::check_selection(authority)?;
         self.publish_index(0, &body, before)?;
         at(
             "acknowledge trusted registry enrollment",
@@ -161,7 +165,9 @@ impl<'a> Registry<'a> {
     /// unknown. Every returned key blocks its slot, with or without verified
     /// intent evidence. No result of this method authorizes exchange/retry.
     fn inspect(&self, authority: &impl Authority) -> Result<Vec<Pending>> {
-        self.inspect_generation(self.attestation(authority)?.generation()?)
+        let pending = self.inspect_generation(self.attestation(authority)?.generation()?)?;
+        Self::check_selection(authority)?;
+        Ok(pending)
     }
 
     fn inspect_generation(&self, generation: u32) -> Result<Vec<Pending>> {
@@ -257,12 +263,18 @@ impl<'a> Registry<'a> {
             "advance trusted registry generation",
             authority.transition(current, Enrollment::Enrolled(next)),
         )?;
+        Self::check_selection(authority)?;
         self.publish_index(next, &index_body, |step| before(Target::Index, step))?;
+        Self::check_selection(authority)?;
         self.store
             .publish(&self.store.path(&intent.key), HEADER, &hold_body, |step| {
                 before(Target::Hold, step)
-            })
-            .map(|_| ())
+            })?;
+        Self::check_selection(authority)
+    }
+
+    fn check_selection(authority: &impl Authority) -> Result<()> {
+        at("recheck selected servers root", authority.check_selection())
     }
 
     fn attestation(&self, authority: &impl Authority) -> Result<Attestation> {

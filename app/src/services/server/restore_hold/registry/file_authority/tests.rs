@@ -8,9 +8,12 @@ use super::*;
 use std::{
     collections::BTreeMap,
     env,
+    io::{Read, Seek},
     os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{self, Command},
+    process::{self, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const AUTHORITY_DIR: &str = "authority";
@@ -170,6 +173,42 @@ impl Authority for Interrupted<'_, '_> {
             Ok(())
         })
     }
+
+    fn check_selection(&self) -> io::Result<()> {
+        self.authority.check_selection()
+    }
+}
+
+fn run_witness_child(command: &mut Command, fixture_dir: &Path) -> (ExitStatus, String) {
+    // Keep diagnostics in the fixture, without a blocking pipe read or wait.
+    let mut log = tempfile::NamedTempFile::new_in(fixture_dir).unwrap();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(log.as_file().try_clone().unwrap())
+        .stderr(log.as_file().try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let interval = Duration::from_millis(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let killed = child.kill();
+            let reap_by = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < reap_by && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(interval);
+            }
+            panic!("restore witness child timed out; kill: {killed:?}");
+        }
+        thread::sleep(interval);
+    };
+    let log = log.as_file_mut();
+    log.rewind().unwrap();
+    let mut bytes = Vec::new();
+    log.take(16 * 1024).read_to_end(&mut bytes).unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[test]
@@ -181,6 +220,7 @@ fn witness_survives_writer_process_exit() {
     const WRITE: &str = "write-witness";
     const REGISTRATION: &str = "ZINCMC_TEST_RESTORE_WITNESS_REGISTRATION";
     const EXITED: i32 = 88;
+    const BUSY: i32 = 89;
 
     if let Some((_, cwd)) = child_fixture(ARGS, &[WRITE]) {
         // Parents choose and supply the pinned identities. The child does not
@@ -208,7 +248,11 @@ fn witness_survives_writer_process_exit() {
             Store::new(&parent).expect("restore witness fixture authority parent rejected");
         let independent = pin_child(&parent, &namespace_name(binding))
             .expect("restore witness fixture namespace rejected");
-        let root = RootPin::open(&cwd, ROOT_DIR).expect("restore witness fixture root rejected");
+        let root = match RootPin::open(&cwd, ROOT_DIR) {
+            Ok(root) => root,
+            Err(HoldError::RootBusy) => process::exit(BUSY),
+            Err(error) => panic!("restore witness fixture root rejected: {error}"),
+        };
         let registry = Registry::new(&local, index)
             .expect("restore witness fixture index registration rejected");
         let mut authority = FileAuthority::open(&independent, witness, index, root)
@@ -244,14 +288,10 @@ fn witness_survives_writer_process_exit() {
         .env(REGISTRATION, registration(f.witness));
     let token = child_marker(p);
     let assert_rejected = |command: &mut Command, reason: &str| {
-        let rejected = command.output().unwrap();
-        assert!(!rejected.status.success(), "{rejected:?}");
-        assert_ne!(rejected.status.code(), Some(EXITED), "{rejected:?}");
-        assert!(
-            String::from_utf8_lossy(&rejected.stdout).contains(reason)
-                || String::from_utf8_lossy(&rejected.stderr).contains(reason),
-            "{rejected:?}"
-        );
+        let (status, output) = run_witness_child(command, p);
+        assert!(!status.success(), "{status}: {output}");
+        assert_ne!(status.code(), Some(EXITED), "{status}: {output}");
+        assert!(output.contains(reason), "{status}: {output}");
         assert_eq!(fs::read_dir(p.join(INDEX_DIR)).unwrap().count(), 0);
     };
     let names = [state_name(0), seal_name(0)];
@@ -301,8 +341,37 @@ fn witness_survives_writer_process_exit() {
     fs::remove_file(&parent).unwrap();
     fs::rename(&redirected, &parent).unwrap();
 
-    let output = command.output().unwrap();
-    assert_eq!(output.status.code(), Some(EXITED), "{output:?}");
+    let marker_path = p.join(ROOT_DIR).join(ROOT_MARKER);
+    let marker_now = || {
+        (
+            fs::read(&marker_path).unwrap(),
+            Object::from(&fs::symlink_metadata(&marker_path).unwrap()),
+        )
+    };
+    let marker = marker_now();
+    {
+        let independent = open_dir(&f.witness_path());
+        let authority = f.witness(&independent);
+        assert_eq!(
+            authority.current().unwrap().enrollment,
+            Enrollment::UnusedGrant
+        );
+        let (status, output) = run_witness_child(&mut command, p);
+        assert_eq!(status.code(), Some(BUSY), "{status}: {output}");
+        assert_eq!(fs::read_dir(p.join(INDEX_DIR)).unwrap().count(), 0);
+        assert_unchanged(&f.witness_path());
+        assert_eq!(marker_now(), marker);
+        assert_eq!(fs::read_dir(p.join(ROOT_DIR)).unwrap().count(), 2);
+        f.assert_live_unchanged(&first);
+        assert_eq!(
+            authority.current().unwrap().enrollment,
+            Enrollment::UnusedGrant
+        );
+    }
+    // A fresh open can acquire once the parent drops its owning authority.
+    // The child exits with the lock owned and no Rust destructors.
+    let (status, output) = run_witness_child(&mut command, p);
+    assert_eq!(status.code(), Some(EXITED), "{status}: {output}");
     let local = profile(p);
     let independent = open_dir(&f.witness_path());
     let registry = f.registry(&local);
@@ -321,6 +390,7 @@ fn witness_survives_writer_process_exit() {
         assert_eq!(actual.verified.unwrap(), expected);
     }
     assert!(registry.prepare(&mut authority, &first).is_err());
+    assert_eq!(marker_now(), marker);
     f.assert_live_unchanged(&first);
 }
 
@@ -331,10 +401,17 @@ fn reopened_root_rejects_a_same_path_replacement_even_with_copied_contents() {
     let first = f.prepare_first();
     f.assert_first_pending(&first);
 
+    let local = profile(p);
+    let independent = open_dir(&f.witness_path());
+    let mut stale = f.witness(&independent);
     let path = p.join(ROOT_DIR);
     let original = p.join("displaced-root");
     fs::rename(&path, &original).unwrap();
     assert!(RootPin::open(&open_dir(p), ROOT_DIR).is_err());
+    assert!(matches!(
+        open_dir(&original).try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     assert!(!path.exists());
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     fs::create_dir(path.join("alpha")).unwrap();
@@ -346,6 +423,22 @@ fn reopened_root_rejects_a_same_path_replacement_even_with_copied_contents() {
 
     let original_marker = original.join(ROOT_MARKER);
     fs::copy(&original_marker, &marker).unwrap();
+    // The old lock followed the physical directory, not the spelling. A
+    // separate pin can lock the substitute, but neither pin authenticates it.
+    assert!(matches!(
+        stale.root.check_selection(),
+        Err(HoldError::WrongBinding)
+    ));
+    let registry = f.registry(&local);
+    let before = (leaves(&p.join(INDEX_DIR)), leaves(&f.witness_path()));
+    assert!(registry.inspect(&stale).is_err());
+    assert!(registry
+        .prepare(&mut stale, &second_intent(&first))
+        .is_err());
+    assert_eq!(
+        (leaves(&p.join(INDEX_DIR)), leaves(&f.witness_path())),
+        before
+    );
     f.assert_root_refused(root(p), &first);
     assert_eq!(
         fs::read(&marker).unwrap(),
@@ -357,7 +450,80 @@ fn reopened_root_rejects_a_same_path_replacement_even_with_copied_contents() {
 
     fs::rename(&path, p.join("replacement-root")).unwrap();
     fs::rename(&original, &path).unwrap();
+    drop(stale);
     f.assert_first_pending(&first);
+}
+
+#[test]
+fn moved_unmarked_root_pin_cannot_provision() {
+    let f = Fixture::new();
+    let p = f.base.path();
+    let selected = p.join("candidate");
+    let original = p.join("displaced-candidate");
+    let mkdir = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    mkdir(&selected);
+    let pin = RootPin::open(&open_dir(p), "candidate").unwrap();
+    fs::rename(&selected, &original).unwrap();
+    mkdir(&selected);
+    let parent_path = p.join(AUTHORITY_DIR);
+    let parent = open_dir(&parent_path);
+    assert!(matches!(
+        FileAuthority::provision(&parent, uuid(1), uuid(9), pin),
+        Err(HoldError::WrongBinding)
+    ));
+    assert_eq!(fs::read_dir(parent_path).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(p.join(INDEX_DIR)).unwrap().count(), 0);
+    for path in [&selected, &original] {
+        assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn changed_root_selection_after_index_creation_prevents_hold_publication() {
+    let f = Fixture::new();
+    let p = f.base.path();
+    let first = f.prepare_first();
+    let next = second_intent(&first);
+    let local = profile(p);
+    let independent = open_dir(&f.witness_path());
+    let mut authority = f.witness(&independent);
+    let registry = f.registry(&local);
+    let selected = p.join(ROOT_DIR);
+    let original = p.join("displaced-root");
+    let outcome = registry.prepare_at(&mut authority, &next, |target, step| {
+        assert_ne!(
+            target,
+            Target::Hold,
+            "HOLD write after root selection changed"
+        );
+        if step == Before::Readback {
+            fs::rename(&selected, &original)?;
+            fs::DirBuilder::new().mode(0o700).create(&selected)?;
+        }
+        Ok(())
+    });
+    assert!(matches!(
+        outcome,
+        Err(HoldError::Io("recheck selected servers root", _))
+    ));
+    assert!(p.join(INDEX_DIR).join(index_name(2)).exists());
+    assert!(!registry.store.path(&next.key).exists());
+    assert!(!selected.join(ROOT_MARKER).exists());
+    assert!(registry.inspect(&authority).is_err());
+    drop(authority);
+
+    fs::remove_dir(&selected).unwrap();
+    fs::rename(&original, &selected).unwrap();
+    let mut pending = registry
+        .inspect(&f.witness(&independent))
+        .unwrap()
+        .into_iter();
+    assert_eq!(pending.next().unwrap().verified.unwrap(), first);
+    let missing = pending.next().unwrap();
+    assert_eq!(missing.key, next.key);
+    assert!(missing.verified.is_err());
+    assert!(pending.next().is_none());
+    f.assert_live_unchanged(&first);
 }
 
 #[test]
@@ -456,6 +622,9 @@ fn switching_registered_roots_and_reopening_recovers_the_original_pending_index(
     assert!(!b_root.join(ROOT_MARKER).exists());
     assert_eq!(fs::read_dir(&b_index).unwrap().count(), 0);
 
+    // A and B, under the same parent, can be held and used independently.
+    let a_independent = open_dir(&a.witness_path());
+    let a_authority = a.witness(&a_independent);
     let parent = open_dir(&p.join(AUTHORITY_DIR));
     let witness = FileAuthority::provision(&parent, first.key.profile, uuid(9), b()).unwrap();
     let b_registration = {
@@ -487,7 +656,14 @@ fn switching_registered_roots_and_reopening_recovers_the_original_pending_index(
             a.registry(&a_local).inspect(&authority),
             Err(HoldError::WrongBinding)
         ));
+        let a_pending = a.registry(&a_local).inspect(&a_authority).unwrap();
+        assert_eq!(a_pending.len(), 1);
+        assert_eq!(
+            a_pending.into_iter().next().unwrap().verified.unwrap(),
+            first
+        );
     }
+    drop(a_authority);
     a.assert_root_refused(b(), &first);
     a.assert_first_pending(&first);
     assert_eq!(leaves(&p.join(INDEX_DIR)), a_index);
@@ -626,6 +802,7 @@ fn stale_seal_cannot_certify_a_different_write_at_the_same_inode() {
     let genuine_seal = fs::read(&seal_path).unwrap();
     let original: State = decode(&original, STATE_HEADER).unwrap();
     assert_eq!(authority.current().unwrap(), original.attestation);
+    drop(authority);
 
     // Take an actual framed write with the same binding and phase from an
     // isolated fixture. Stop before sync so this write never gets a seal.
@@ -651,11 +828,14 @@ fn stale_seal_cannot_certify_a_different_write_at_the_same_inode() {
     let frame = fs::read(second.join(state_name(0))).unwrap();
     let new_state: State = decode(&frame, STATE_HEADER).unwrap();
     assert_eq!(new_state.attestation, original.attestation);
+    assert_eq!(new_state.root, original.root);
     assert_ne!(new_state.write_id, original.write_id);
+    drop(different);
 
     // Model inode reuse without depending on filesystem allocation: retain
     // the observed inode and its genuine old seal, but change the write.
     fs::write(&path, &frame).unwrap();
+    let authority = f.witness(&independent);
     let (seen, seen_object) = authority.store.read_bytes(&path).unwrap();
     assert_eq!(seen_object, object);
     assert_eq!(seen, frame);

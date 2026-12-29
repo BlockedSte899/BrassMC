@@ -26,6 +26,7 @@ type Result<T> = std::result::Result<T, HoldError>;
 #[derive(Debug)]
 enum HoldError {
     Io(&'static str, io::Error),
+    RootBusy,
     UntrustedStorage,
     InvalidIntent,
     InvalidRecord,
@@ -41,6 +42,7 @@ impl fmt::Display for HoldError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(step, error) => write!(f, "Restore HOLD: {step}: {error}"),
+            Self::RootBusy => f.write_str("Restore HOLD servers root is already locked"),
             Self::UntrustedStorage => f.write_str("Restore HOLD storage is unsafe or changed"),
             Self::InvalidIntent => f.write_str("Invalid full restore exchange intent"),
             Self::InvalidRecord => f.write_str("Damaged or unsupported restore HOLD record"),

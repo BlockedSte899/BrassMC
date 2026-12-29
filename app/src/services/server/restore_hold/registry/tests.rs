@@ -74,6 +74,11 @@ impl Authority for FixtureAuthority {
         }
         Ok(())
     }
+
+    fn check_selection(&self) -> io::Result<()> {
+        // This abstract fixture has no physical root or external selection.
+        Ok(())
+    }
 }
 
 fn initialized(registry: &Registry<'_>, registered: Registration) -> FixtureAuthority {
