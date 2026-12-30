@@ -30,6 +30,17 @@ pub struct ConsoleSession {
     readers: usize,
 }
 
+// Linux fixture only: the returned closure owns the clean admission's pin
+// until it rechecks and terminates the attempt at the native spawn boundary.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) type RestoreBeforeSpawn = Box<dyn FnOnce() -> String + Send>;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) trait RestoreStartProbe: Send + Sync {
+    fn check_before_java(&self, root: &Path, id: &str) -> Result<RestoreBeforeSpawn, String>;
+    fn substitute_java(&self) -> std::path::PathBuf;
+}
+
 #[derive(Clone, Default)]
 pub struct ProcessManager {
     /// Shared with CoreState; checked under configuration admission and again
@@ -54,6 +65,8 @@ pub struct ProcessManager {
     /// Retained after Stop/exit until replacement/root change; never held
     /// across an await or acquired by a pipe reader through `running`.
     pub console_sessions: ConsoleSessions,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) restore_start_probe: Option<Arc<dyn RestoreStartProbe>>,
 }
 
 impl ProcessManager {
@@ -690,9 +703,22 @@ async fn start_admitted(
     if !jar.exists() {
         return Err(format!("server jar not found: {}", jar.display()));
     }
-    let java =
-        crate::services::server::java::server_java(settings, meta.java_path.as_deref(), meta.java)
-            .await?;
+
+    #[cfg(all(test, target_os = "linux"))]
+    let before_spawn = pm
+        .restore_start_probe
+        .as_ref()
+        .map(|probe| probe.check_before_java(&settings.servers_dir(), requested_id))
+        .transpose()?;
+    let lookup =
+        crate::services::server::java::server_java(settings, meta.java_path.as_deref(), meta.java);
+    #[cfg(all(test, target_os = "linux"))]
+    let java = match &pm.restore_start_probe {
+        Some(probe) => probe.substitute_java(),
+        None => lookup.await?,
+    };
+    #[cfg(not(all(test, target_os = "linux")))]
+    let java = lookup.await?;
 
     pm.check_admission()?;
     if let Some(lease) = reservation {
@@ -717,6 +743,10 @@ async fn start_admitted(
     }
 
     let mut cmd = java_command(&java, meta, &server_dir);
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(stop_before_spawn) = before_spawn {
+        return Err(stop_before_spawn());
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start java: {e}"))?;

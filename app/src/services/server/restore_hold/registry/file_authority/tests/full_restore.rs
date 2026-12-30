@@ -4,8 +4,11 @@ use crate::services::server::{
     restore_hold::Key,
 };
 
+mod start;
+
 const SLOT: &str = "alpha";
-const META: &[u8] = br#"{"id":"alpha","name":"Alpha","core":"vanilla","java":21,"mc_version":"1.20.4","jar":"server.jar","min_ram":512,"max_ram":1024,"created_at":"fixture","is_proxy":false}"#;
+const META: &[u8] = br#"{"id":"alpha","name":"Alpha","core":"vanilla","java":21,"mc_version":"1.20.4","jar":"server.jar","min_ram":512,"max_ram":1024,"created_at":"fixture","is_proxy":false,"auto_start_on_boot":true}"#;
+const JAR: &[u8] = b"fixture jar path, never executed";
 const SNAPSHOT: &[u8] = b"in selected ZIP";
 const CURRENT: &[u8] = b"live before restore";
 const BEFORE: &str = "before-native-exchange";
@@ -39,8 +42,9 @@ fn assert_locked(cwd: &File) {
 fn assert_tree(tree: &File, state: &[u8]) {
     let store = Store::new(tree).unwrap();
     let root = store.anchored_dir();
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
     assert_eq!(store.read_bytes(&root.join("server.json")).unwrap().0, META);
+    assert_eq!(store.read_bytes(&root.join("server.jar")).unwrap().0, JAR);
     assert_eq!(store.read_bytes(&root.join("state")).unwrap().0, state);
 }
 
@@ -79,7 +83,11 @@ impl Scenario {
         let p = fixture.base.path();
         let live = p.join(ROOT_DIR).join(SLOT);
         fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
-        for (leaf, bytes) in [("server.json", META), ("state", SNAPSHOT)] {
+        for (leaf, bytes) in [
+            ("server.json", META),
+            ("server.jar", JAR),
+            ("state", SNAPSHOT),
+        ] {
             let path = live.join(leaf);
             fs::write(&path, bytes).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -231,6 +239,10 @@ fn full_restore_hold_survives_exit_around_native_exchange() {
         panic!("expected abrupt exit around the native exchange, got {result:?}");
     }
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     for (phase, code) in [(BEFORE, EXITED_BEFORE), (AFTER, EXITED_AFTER)] {
         let scenario = Scenario::new();
         let f = &scenario.fixture;
@@ -254,7 +266,9 @@ fn full_restore_hold_survives_exit_around_native_exchange() {
             .env(REGISTRATION, registration);
         let (status, output) = run_witness_child(&mut command, p);
         assert_eq!(status.code(), Some(code), "{phase}: {status}: {output}");
-        scenario.assert_pending(Some(phase == AFTER));
+        let intent = scenario.assert_pending(Some(phase == AFTER));
+        runtime.block_on(start::assert_held(&scenario));
+        assert_eq!(scenario.assert_pending(Some(phase == AFTER)), intent);
     }
 }
 

@@ -76,7 +76,7 @@ accepted as authority.
   unsafe or inconsistent with the indexed intent. Those slots remain
   blocked/unknown. A verified HOLD also blocks its exact logical slot,
   irrespective of what the current live directories or `server.json` say.
-  These are test classification results, not application admission decisions.
+  These results are used only by tests, not for shipped application admission.
 
 ### Write boundary and independent trust
 
@@ -326,7 +326,15 @@ The registered root remains exclusively locked up to each cut.
   the original and staged identities and fixture bytes in the corresponding
   order. The parent independently hashes bounded reads of the raw
   `receipt.json` bytes from the selected and recovery bundles and checks them
-  against the HOLD, without rehashing the ZIPs.
+  against the HOLD, without rehashing the ZIPs. After **each** cut, new
+  `CoreState`/`ProcessManager` instances invoke the real `process::start` and
+  `boot_autostart`, respectively. The gate reacquires the root and reopens both
+  namespaces using the independently retained fixture registrations, not the
+  operation key or a cached pending flag. The witness-backed index identifies
+  the blocked slot and operation. Manual Start returns that refusal; boot's
+  trace proves that it checked the same slot and refused, rather than skipping
+  a non-opted-in, invalid, or absent server. Neither reaches lookup or the
+  spawn boundary. Both leave the evidence and the two trees in place.
 - `full_restore_does_not_exchange_after_failed_hold_readback`: an injected
   HOLD readback error (after file and directory sync, before actual readback)
   must be returned through the test checkpoint as the exact fixture error.
@@ -336,11 +344,35 @@ The registered root remains exclusively locked up to each cut.
   removes the stage. A fresh reopen still verifies the HOLD; readable bytes do
   not retroactively acknowledge the interrupted write or authorize exchange.
 
-Only fresh temporary fixtures are used; no launch admission or live user
-metadata is touched. The new tests use the real exchange, but neither the
-post-exchange process exit nor the injected readback error is a power-loss
-simulation. They do not test actual syscall failures or production admission,
-including the stopped-server reservation. Run the suites through the existing Linux
-`cargo test --workspace --locked` CI gate; it has not run for this increment.
-No Windows record backend or new Windows native test is introduced; the
-existing Windows Worlds ZIP hold regressions remain applicable and unchanged.
+Two Linux admission controls use the same opted-in metadata and jar path:
+
+- `full_restore_start_requires_registered_disk_evidence`: an explicitly
+  enrolled generation-0 root lets manual and boot Start pass the first check,
+  reach the fixture lookup and pass the final disk check. A sentinel deliberately
+  stops both immediately before `spawn`. With either the empty index anchor
+  or the enrolled witness seal missing (separate cases), both Start paths
+  refuse before lookup. Reads do not re-enroll, repair or clear the storage.
+- `full_restore_start_rechecks_disk_evidence_before_spawn`: the fixture lookup
+  removes the enrolled anchor after initial admission. Both Start paths
+  refuse at the final disk check instead of returning the clean sentinel.
+  This is deliberate file loss by the fixture, not a cooperating writer
+  acquiring a second lock. A clean first check carries the same owning pin
+  into the final check; the lock is observed at lookup and immediately before
+  the final read, and a fresh open can acquire it after the attempt returns.
+
+The probe is installed per manager and compiled only for Linux unit tests.
+The entry points and their shared `start_admitted` path are real, but lookup
+returns a nonexistent fixture executable and the pre-spawn branch never invokes
+`spawn`. These tests do not cover real Java discovery, real spawn/publication,
+lock lifetime during actual Java IO or production recovery/admission. They
+neither start the app nor change the user profile. The process exit and injected
+errors are not simulations of power loss or kernel I/O failure. Production
+still needs the independent registration and startup scan, a fence spanning
+Restore and all competing writers/Start through native spawn and publication,
+and a verified recovery/release policy described above. Stop and shutdown
+are not gated by this probe.
+
+Run the suites through the existing Linux `cargo test --workspace --locked` CI
+gate; it has not run for this increment. No Windows record backend or new
+Windows native test is introduced; the existing Windows Worlds ZIP hold
+regressions remain applicable and unchanged.
