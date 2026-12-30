@@ -324,9 +324,9 @@ The registered root remains exclusively locked up to each cut.
   reopen must reacquire the root, confirm witness generation 1 and inspect
   exactly the expected verified HOLD. The observed live and retained trees have
   the original and staged identities and fixture bytes in the corresponding
-  order. The parent independently hashes bounded reads of the raw
-  `receipt.json` bytes from the selected and recovery bundles and checks them
-  against the HOLD, without rehashing the ZIPs. After **each** cut, new
+  order. The fixture checks its known bytes independently, and the read-only
+  assessor below checks both trees against their registered archives. After
+  **each** cut and a positive assessment, new
   `CoreState`/`ProcessManager` instances invoke the real `process::start` and
   `boot_autostart`, respectively. The gate reacquires the root and reopens both
   namespaces using the independently retained fixture registrations, not the
@@ -343,6 +343,56 @@ The registered root remains exclusively locked up to each cut.
   The live identity and contents remain unchanged and ordinary error cleanup
   removes the stage. A fresh reopen still verifies the HOLD; readable bytes do
   not retroactively acknowledge the interrupted write or authorize exchange.
+  With no retained tree, the outcome assessor reports unknown.
+
+### Read-only outcome evidence (Linux fixture only)
+
+Reacquire the registered `RootPin` and keep its exclusive cooperating-writer
+lock through all reads. Require the precise operation key and verified
+witness/index/HOLD, the exact live slot and a unique managed
+`.restore-<uuid>` container whose only child is `live`. The raw `.restore-`
+prefix is reserved even for non-UTF-8 names; malformed names fail closed
+alongside an otherwise valid stage. The two trees' pinned
+device/inode pairs must be distinct and match the intent's original/staged
+roles in one of the two orders; confirm the operation and named roles again
+before returning.
+The fixture requires exactly one registered Manual and one Recovery bundle.
+Read each raw `receipt.json` and match its digest to the corresponding intent
+role; use Restore's receipt-bound reader to verify and consume the ZIP and its
+manifest/layout. Compare the restored tree with the Manual payload and the
+original tree with the Recovery payload, regardless of which is currently
+live. Walk the entire pinned trees with the existing same-mount, no-link,
+bounded inventory. Require a one-to-one match of paths, directory/file kind,
+file lengths and streamed byte digests (including raw `server.json` and nested
+files), explicit empty directories, and the fixture's normalized `0700`
+directory and `0600` or owner-executable `0700` file modes.
+
+Only then report `OriginalLive` or `RestoredLive`. All errors mean unknown.
+The mutation test exercises a wrong operation, a busy root, a stale witness
+prefix with a newer index, missing/corrupt/conflicting HOLD, same-inode
+metadata and nested file edits, both directions of the owner execute-bit
+change, entry-kind edits, a symlink,
+wrong raw receipts and same-size modified ZIPs
+for both bundles, a non-UTF-8 reserved sibling of a valid stage, and a missing
+stage or a same-content substitute at its live leaf. The assessment writes no
+record, moves or deletes nothing, neither
+retries Restore nor clears HOLD, and grants no permission to Start. The test
+Start gate still refuses manual and boot Start after either verified outcome.
+
+This is evidence of **observed** same-boot, same-mount placement and the
+archived content projection, not of which syscall ran, whether it or either
+exchange-parent sync was acknowledged, durability after power loss, or
+Minecraft readiness. The stage container's historical name/identity is not
+in the intent: a moved role outside the required layout is rejected, but a
+prior rename that still leaves the intended object in that layout is not
+distinguishable. The format does not describe arbitrary permissions,
+ownership, timestamps, ACLs or xattrs, and a compatible byte-identical
+replacement of a bundle is not historical identity evidence. This assumes the
+documented fence and trusted namespace selection, not protection against
+concurrent uncooperative edits, deliberate replay or inode reuse. Before
+release, design explicit user authorization and durable, operation-bound
+release evidence under a production writer fence; a release must not start
+the server.
 
 Two Linux admission controls use the same opted-in metadata and jar path:
 

@@ -135,12 +135,15 @@ fn witness_path(base: &Path, binding: Binding) -> PathBuf {
     base.join(AUTHORITY_DIR).join(namespace_name(binding))
 }
 
-fn open_dir(path: &Path) -> File {
+fn try_open_dir(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
-        .unwrap()
+}
+
+fn open_dir(path: &Path) -> File {
+    try_open_dir(path).unwrap()
 }
 
 fn root(base: &Path) -> RootPin {
@@ -148,14 +151,15 @@ fn root(base: &Path) -> RootPin {
 }
 
 fn pin_namespaces(cwd: &File, binding: Binding) -> (File, File) {
-    let fixture = Store::new(cwd).expect("restore witness fixture root rejected");
-    let local = pin_child(&fixture, INDEX_DIR).expect("restore witness fixture index rejected");
-    let parent = pin_child(&fixture, AUTHORITY_DIR)
-        .expect("restore witness fixture authority parent rejected");
-    let parent = Store::new(&parent).expect("restore witness fixture authority parent rejected");
-    let independent = pin_child(&parent, &namespace_name(binding))
-        .expect("restore witness fixture namespace rejected");
-    (local, independent)
+    try_pin_namespaces(cwd, binding).expect("restore witness fixture namespaces rejected")
+}
+
+fn try_pin_namespaces(cwd: &File, binding: Binding) -> Result<(File, File)> {
+    let fixture = Store::new(cwd)?;
+    let local = pin_child(&fixture, INDEX_DIR)?;
+    let parent = pin_child(&fixture, AUTHORITY_DIR)?;
+    let independent = pin_child(&Store::new(&parent)?, &namespace_name(binding))?;
+    Ok((local, independent))
 }
 
 fn second_intent(first: &Intent) -> Intent {

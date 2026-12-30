@@ -1740,13 +1740,16 @@ pub(super) mod test_exchange {
         Ok(())
     }
 
-    fn receipt_hash(target: &Target, store: &Store, selected: &Entry) -> Result<[u8; 32]> {
-        let bundle = verify_entry(target, store, selected)?;
+    fn registered_receipt_hash(bundle: &Dir, selected: &Entry) -> Result<[u8; 32]> {
         let (raw, state) = small_on_mount(&bundle.path().join(RECEIPT), bundle.2)?;
         if state != selected.receipt_stamp {
             return Err(CHANGED.into());
         }
         Ok(Sha256::digest(raw).into())
+    }
+
+    fn receipt_hash(target: &Target, store: &Store, selected: &Entry) -> Result<[u8; 32]> {
+        registered_receipt_hash(&verify_entry(target, store, selected)?, selected)
     }
 
     // Give fixture readers the exact registered bundle, not the HOLD hash.
@@ -1756,6 +1759,98 @@ pub(super) mod test_exchange {
     ) -> Result<File> {
         let store = target.store(false)?.ok_or(CHANGED)?;
         io(verify_entry(target, &store, selected)?.0.try_clone())
+    }
+
+    /// Read-only comparison against the format that Restore actually materializes.
+    /// Require private normalized modes even on the original tree in this fixture;
+    /// a backup does not record that tree's arbitrary POSIX permissions.
+    pub(in crate::services::server) fn verify_tree(
+        target: &Target,
+        selected: &Entry,
+        expected_receipt: [u8; 32],
+        tree: &File,
+    ) -> Result<()> {
+        const TREE_DIFFERS: &str = "tree differs from registered Restore payload";
+        let store = target.store(false)?.ok_or(CHANGED)?;
+        let bundle = verify_entry(target, &store, selected)?;
+        if registered_receipt_hash(&bundle, selected)? != expected_receipt {
+            return Err("registered receipt differs from HOLD".into());
+        }
+
+        let mount = io(mount_id(tree))?;
+        let root = stamp(tree)?;
+        let tree = Dir(Arc::new(io(tree.try_clone())?), root.id, mount);
+        tree.private()?;
+        if mount != target.base.2 || root.mode != (libc::S_IFDIR | 0o700) {
+            return Err(UNSAFE.into());
+        }
+
+        let admit = || Ok(());
+        let mut archive = verify_restore_bytes(&bundle, selected, &admit)?;
+        let length = archive.length;
+        let compare: Result<()> = (|| {
+            let zip = files::distinct_archive_with_length(
+                &mut archive,
+                length,
+                MAX_ZIP_ENTRIES,
+                MAX_DIRECTORY,
+            )?;
+            validate(zip, &selected.receipt.manifest, None, &admit)?;
+
+            // Validate the actual Restore manifest, layout and payload first.
+            // Reopen through the *same* authenticated reader, never a raw ZIP
+            // handle, to compare every path, kind and byte digest without
+            // extracting copies or writing to either of the two trees.
+            let mut zip = files::distinct_archive_with_length(
+                &mut archive,
+                length,
+                MAX_ZIP_ENTRIES,
+                MAX_DIRECTORY,
+            )?;
+            let mut walk = Walk::new(&tree);
+            walk.visit(
+                &tree,
+                "",
+                &mut |name, disk| {
+                    let suffix = if disk.is_none() { "/" } else { "" };
+                    let member = zip
+                        .by_name(&format!("{PAYLOAD}{name}{suffix}"))
+                        .map_err(|_| TREE_DIFFERS)?;
+                    if member.is_dir() != disk.is_none() {
+                        return Err(TREE_DIFFERS.into());
+                    }
+                    if let Some((file, state)) = disk {
+                        let mode =
+                            libc::S_IFREG | 0o600 | (member.unix_mode().ok_or(INVALID)? & 0o100);
+                        if state.len != member.size() || state.mode != mode {
+                            return Err(TREE_DIFFERS.into());
+                        }
+                        let mut expected = Sha256::new();
+                        transfer(member, &mut expected, state.len, &admit)?;
+                        let expected: [u8; 32] = expected.finalize().into();
+                        if digest(file, state.len, &admit)? != expected {
+                            return Err(TREE_DIFFERS.into());
+                        }
+                    }
+                    Ok(())
+                },
+                &admit,
+            )?;
+            if walk.entries.len() + 1 != zip.len()
+                || walk.entries.values().any(|entry| {
+                    entry.mode & libc::S_IFMT == libc::S_IFDIR
+                        && entry.mode != (libc::S_IFDIR | 0o700)
+                })
+                || stamp(&tree.0)? != root
+            {
+                return Err(TREE_DIFFERS.into());
+            }
+            Ok(())
+        })();
+        archive.check()?;
+        compare?;
+        verify_entry(target, &store, selected)?;
+        Ok(())
     }
 
     pub(in crate::services::server) fn run(
@@ -1807,20 +1902,29 @@ pub(super) mod test_exchange {
         for candidate in io(fs::read_dir(store.dir.path()))? {
             let candidate = io(candidate)?;
             let name = candidate.file_name();
-            let Some(id) = name.to_str().and_then(|s| s.strip_prefix(".restore-")) else {
+            // The reserved prefix applies to filenames, not just UTF-8 names.
+            let Some(id) = name.as_encoded_bytes().strip_prefix(b".restore-") else {
                 continue;
             };
+            let id = std::str::from_utf8(id).map_err(|_| CHANGED)?;
             if staged.is_some() || !Uuid::parse_str(id).is_ok_and(|u| u.simple().to_string() == id)
             {
                 return Err(CHANGED.into());
             }
             let stage = private_dir(&candidate.path())?.ok_or(CHANGED)?;
             store_child(&store.dir, &stage, &target.live, &candidate.path())?;
+            let mut children = io(fs::read_dir(stage.path()))?;
+            if io(children.next().ok_or(CHANGED)?)?.file_name() != "live"
+                || children.next().is_some()
+            {
+                return Err(CHANGED.into());
+            }
             let path = stage.path().join("live");
             let tree = private_dir(&path)?.ok_or(CHANGED)?;
             store_child(&stage, &tree, &target.live, &path)?;
             staged = Some(io(tree.0.try_clone())?);
         }
+        store.fresh(target)?;
         Ok(staged)
     }
 }

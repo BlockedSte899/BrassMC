@@ -4,11 +4,13 @@ use crate::services::server::{
     restore_hold::Key,
 };
 
+mod outcome;
 mod start;
 
 const SLOT: &str = "alpha";
 const META: &[u8] = br#"{"id":"alpha","name":"Alpha","core":"vanilla","java":21,"mc_version":"1.20.4","jar":"server.jar","min_ram":512,"max_ram":1024,"created_at":"fixture","is_proxy":false,"auto_start_on_boot":true}"#;
 const JAR: &[u8] = b"fixture jar path, never executed";
+const REGION: &[u8] = b"nested world data";
 const SNAPSHOT: &[u8] = b"in selected ZIP";
 const CURRENT: &[u8] = b"live before restore";
 const BEFORE: &str = "before-native-exchange";
@@ -17,6 +19,10 @@ const EXITED_BEFORE: i32 = 90;
 const EXITED_AFTER: i32 = 91;
 const REGISTRATION: &str = "ZINCMC_TEST_FULL_RESTORE_REGISTRATION";
 const FAILED_ACK: &str = "fixture HOLD readback not acknowledged";
+const ARGS: [&str; 2] = [
+    "--exact",
+    "services::server::restore_hold::registry::file_authority::tests::full_restore::full_restore_hold_survives_exit_around_native_exchange",
+];
 
 fn object(dir: &File) -> Object {
     Object::from(&dir.metadata().unwrap())
@@ -42,10 +48,34 @@ fn assert_locked(cwd: &File) {
 fn assert_tree(tree: &File, state: &[u8]) {
     let store = Store::new(tree).unwrap();
     let root = store.anchored_dir();
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
     assert_eq!(store.read_bytes(&root.join("server.json")).unwrap().0, META);
     assert_eq!(store.read_bytes(&root.join("server.jar")).unwrap().0, JAR);
     assert_eq!(store.read_bytes(&root.join("state")).unwrap().0, state);
+    assert_eq!(
+        fs::symlink_metadata(root.join("state"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+    let world = pin_child(&store, "world").unwrap();
+    let world = Store::new(&world).unwrap();
+    assert_eq!(fs::read_dir(world.anchored_dir()).unwrap().count(), 2);
+    let region = world.anchored_dir().join("region.dat");
+    assert_eq!(world.read_bytes(&region).unwrap().0, REGION);
+    assert_eq!(
+        fs::symlink_metadata(region).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let empty = pin_child(&world, "empty").unwrap();
+    assert_eq!(
+        fs::read_dir(Store::new(&empty).unwrap().anchored_dir())
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 fn fixture_receipt_digest(target: &backups::Target, entry: &Entry) -> [u8; 32] {
@@ -77,21 +107,32 @@ struct Scenario {
     source: [u8; 32],
 }
 
+fn write_tree(live: &Path, state: &[u8]) {
+    fs::set_permissions(live, fs::Permissions::from_mode(0o700)).unwrap();
+    for dir in ["world", "world/empty"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(live.join(dir))
+            .unwrap();
+    }
+    for (leaf, bytes, mode) in [
+        ("server.json", META, 0o600),
+        ("server.jar", JAR, 0o600),
+        ("state", state, 0o600),
+        ("world/region.dat", REGION, 0o700), // Inert payload; exercises the owner execute bit.
+    ] {
+        let path = live.join(leaf);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
 impl Scenario {
     fn new() -> Self {
         let fixture = Fixture::new();
         let p = fixture.base.path();
         let live = p.join(ROOT_DIR).join(SLOT);
-        fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
-        for (leaf, bytes) in [
-            ("server.json", META),
-            ("server.jar", JAR),
-            ("state", SNAPSHOT),
-        ] {
-            let path = live.join(leaf);
-            fs::write(&path, bytes).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        write_tree(&live, SNAPSHOT);
         let (original, source) = {
             let cwd = open_dir(p);
             let (local, independent) = pin_namespaces(&cwd, fixture.index.binding);
@@ -187,12 +228,34 @@ fn selected(target: &backups::Target) -> Entry {
     only
 }
 
+fn interrupted(phase: &str, code: i32) -> Scenario {
+    let scenario = Scenario::new();
+    let f = &scenario.fixture;
+    let p = f.base.path();
+    let registration = serde_json::to_string(&(
+        f.index.binding,
+        f.index.directory,
+        f.index.mount,
+        f.witness.directory,
+        f.witness.mount,
+        &scenario.key,
+    ))
+    .unwrap();
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args(ARGS)
+        .current_dir(p)
+        .env_clear()
+        .env(CHILD_PHASE, phase)
+        .env(CHILD_TOKEN, child_marker(p))
+        .env(REGISTRATION, registration);
+    let (status, output) = run_witness_child(&mut command, p);
+    assert_eq!(status.code(), Some(code), "{phase}: {status}: {output}");
+    scenario
+}
+
 #[test]
 fn full_restore_hold_survives_exit_around_native_exchange() {
-    const ARGS: [&str; 2] = [
-        "--exact",
-        "services::server::restore_hold::registry::file_authority::tests::full_restore::full_restore_hold_survives_exit_around_native_exchange",
-    ];
     if let Some((phase, cwd)) = child_fixture(ARGS, &[BEFORE, AFTER]) {
         let (binding, index_dir, index_mount, witness_dir, witness_mount, key) =
             serde_json::from_str(&env::var(REGISTRATION).expect("missing fixture registration"))
@@ -244,31 +307,25 @@ fn full_restore_hold_survives_exit_around_native_exchange() {
         .build()
         .unwrap();
     for (phase, code) in [(BEFORE, EXITED_BEFORE), (AFTER, EXITED_AFTER)] {
-        let scenario = Scenario::new();
-        let f = &scenario.fixture;
-        let p = f.base.path();
-        let registration = serde_json::to_string(&(
-            f.index.binding,
-            f.index.directory,
-            f.index.mount,
-            f.witness.directory,
-            f.witness.mount,
-            &scenario.key,
-        ))
-        .unwrap();
-        let mut command = Command::new(env::current_exe().unwrap());
-        command
-            .args(ARGS)
-            .current_dir(p)
-            .env_clear()
-            .env(CHILD_PHASE, phase)
-            .env(CHILD_TOKEN, child_marker(p))
-            .env(REGISTRATION, registration);
-        let (status, output) = run_witness_child(&mut command, p);
-        assert_eq!(status.code(), Some(code), "{phase}: {status}: {output}");
+        let scenario = interrupted(phase, code);
         let intent = scenario.assert_pending(Some(phase == AFTER));
+        let f = &scenario.fixture;
+        let journals = || {
+            (
+                leaves(&f.base.path().join(INDEX_DIR)),
+                leaves(&f.witness_path()),
+            )
+        };
+        let before = journals();
+        let observed = if phase == AFTER {
+            outcome::Observed::RestoredLive
+        } else {
+            outcome::Observed::OriginalLive
+        };
+        assert_eq!(outcome::assess(&scenario, &scenario.key), Ok(observed));
         runtime.block_on(start::assert_held(&scenario));
         assert_eq!(scenario.assert_pending(Some(phase == AFTER)), intent);
+        assert_eq!(journals(), before);
     }
 }
 
@@ -309,4 +366,8 @@ fn full_restore_does_not_exchange_after_failed_hold_readback() {
     };
     // Readable bytes after the failed acknowledgment still block that slot.
     assert_eq!(scenario.assert_pending(None), expected);
+    assert_eq!(
+        outcome::assess(&scenario, &scenario.key).unwrap_err(),
+        outcome::NO_RETAINED_TREE
+    );
 }

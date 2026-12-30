@@ -2,6 +2,7 @@
 //! which physical root and marker were enrolled; the root cannot enroll itself.
 
 use super::{at, decode, encode, fs, Binding, File, HoldError, Object, OpenOptions, Result, Store};
+use crate::services::server::backups;
 use serde::{Deserialize, Serialize};
 use std::{fs::TryLockError, io, os::unix::fs::OpenOptionsExt};
 
@@ -65,6 +66,19 @@ impl RootPin {
             return Err(HoldError::WrongBinding);
         }
         Ok(())
+    }
+
+    /// Pin the live slot relative to this lock's root and corroborate the
+    /// backup target's handles without exposing the owning lock descriptor.
+    pub(super) fn pin_live_for(
+        &self,
+        target: &backups::Target,
+    ) -> std::result::Result<File, String> {
+        self.check_selection().map_err(|e| e.to_string())?;
+        let root = Store::new(&self.dir).map_err(|e| e.to_string())?;
+        let live = pin_child(&root, &target.id).map_err(|e| e.to_string())?;
+        backups::test_exchange::check_target(target, &self.dir, &live)?;
+        Ok(live)
     }
 
     pub(super) fn require_unmarked(&self) -> Result<()> {
