@@ -1529,6 +1529,8 @@ pub(crate) struct RestoreOps {
     sync_stage: fn(&File) -> io::Result<()>,
     before_cleanup: fn(&Path) -> io::Result<()>,
     open_work: OpenWork,
+    #[cfg(test)]
+    retain_operation: Option<Uuid>,
 }
 impl RestoreOps {
     pub(crate) const NATIVE: Self = Self {
@@ -1537,6 +1539,8 @@ impl RestoreOps {
         sync_stage: File::sync_all,
         before_cleanup: |_| Ok(()),
         open_work: private_dir,
+        #[cfg(test)]
+        retain_operation: None,
     };
 
     #[cfg(test)]
@@ -1562,6 +1566,7 @@ enum RestorePhase {
         store: ((u64, u64), u64),
         staged: (u64, u64),
         recovery: Uuid,
+        retention: Option<test_retention::Binding>,
     },
 }
 
@@ -1583,6 +1588,12 @@ fn restore_with(
     let mut archive = verify_restore_bytes(&dir, expected, &admit)?;
     before(RestorePhase::ArchiveVerified)?;
     store.fresh(t)?;
+    #[cfg(test)]
+    let mut stage = match ops.retain_operation {
+        Some(operation) => test_retention::create_stage(t, operation, &ops.open_work)?,
+        None => WorkDir::new(&store.dir, ".restore-", &ops.open_work)?,
+    };
+    #[cfg(not(test))]
     let mut stage = WorkDir::new(&store.dir, ".restore-", &ops.open_work)?;
     stage.fresh()?;
     let mut restored = StagePayload {
@@ -1657,11 +1668,25 @@ fn restore_with(
     // Exact boundary for the Linux HOLD fixture; the earlier phase hook
     // deliberately runs before the final inventory and freshness checks.
     #[cfg(test)]
+    let retention = ops
+        .retain_operation
+        .map(|operation| test_retention::sync_stage(t, &stage, &restored.root, operation))
+        .transpose()?;
+    #[cfg(test)]
     before(RestorePhase::ExchangeReady {
         store: (store.dir.1, store.dir.2),
         staged: restored.root.dir.1,
         recovery: recovery.snapshot_id,
+        retention,
     })?;
+    #[cfg(test)]
+    if retention.is_some() {
+        test_retention::check_layout(t, &stage.name, &stage.dir, &restored.root.dir)?;
+        // HOLD was acknowledged and the roles still match. From this point
+        // even a missing syscall reply must never trigger either Drop cleanup.
+        restored.root.disarm();
+        stage.disarm();
+    }
     (ops.exchange)(
         &stage.dir,
         OsStr::new("live"),
@@ -1669,12 +1694,26 @@ fn restore_with(
         OsStr::new(&t.id),
         libc::RENAME_EXCHANGE,
     )
-    .map_err(|_| ATOMIC)?;
+    .map_err(|_| {
+        #[cfg(test)]
+        if retention.is_some() {
+            return test_retention::EXCHANGE_UNKNOWN;
+        }
+        ATOMIC
+    })?;
     // From this point on, only the explicitly pinned old live tree can
     // be cleaned, and only after both exchange parents have synced.
     restored.root.disarm();
     stage.disarm();
     exchanged();
+    #[cfg(test)]
+    if retention.is_some() {
+        // Acknowledgment isn't a retained-tree report and doesn't clear HOLD.
+        return (ops.sync_parent)(&t.base.0)
+            .and_then(|_| (ops.sync_stage)(&stage.dir.0))
+            .map(|()| RestoreOutcome::Applied)
+            .map_err(|_| test_retention::SYNC_UNKNOWN.into());
+    }
     let issue = if (ops.sync_parent)(&t.base.0)
         .and_then(|_| (ops.sync_stage)(&stage.dir.0))
         .is_err()
@@ -1712,6 +1751,9 @@ fn restore_with(
 }
 
 #[cfg(test)]
+pub(super) mod test_retention;
+
+#[cfg(test)]
 pub(super) mod test_exchange {
     use super::*;
 
@@ -1725,6 +1767,7 @@ pub(super) mod test_exchange {
         pub(in crate::services::server) staged: (u64, u64),
         pub(in crate::services::server) source_receipt: [u8; 32],
         pub(in crate::services::server) recovery_receipt: [u8; 32],
+        pub(in crate::services::server) retention: Option<test_retention::Binding>,
     }
 
     pub(in crate::services::server) fn check_target(
@@ -1761,7 +1804,8 @@ pub(super) mod test_exchange {
         io(verify_entry(target, &store, selected)?.0.try_clone())
     }
 
-    /// Read-only comparison against the format that Restore actually materializes.
+    /// Read-only comparison against the format that Restore actually materializes;
+    /// on success, the bounded logical size of the verified tree.
     /// Require private normalized modes even on the original tree in this fixture;
     /// a backup does not record that tree's arbitrary POSIX permissions.
     pub(in crate::services::server) fn verify_tree(
@@ -1769,7 +1813,7 @@ pub(super) mod test_exchange {
         selected: &Entry,
         expected_receipt: [u8; 32],
         tree: &File,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         const TREE_DIFFERS: &str = "tree differs from registered Restore payload";
         let store = target.store(false)?.ok_or(CHANGED)?;
         let bundle = verify_entry(target, &store, selected)?;
@@ -1788,7 +1832,7 @@ pub(super) mod test_exchange {
         let admit = || Ok(());
         let mut archive = verify_restore_bytes(&bundle, selected, &admit)?;
         let length = archive.length;
-        let compare: Result<()> = (|| {
+        let compare: Result<u64> = (|| {
             let zip = files::distinct_archive_with_length(
                 &mut archive,
                 length,
@@ -1845,12 +1889,12 @@ pub(super) mod test_exchange {
             {
                 return Err(TREE_DIFFERS.into());
             }
-            Ok(())
+            Ok(walk.bytes)
         })();
         archive.check()?;
-        compare?;
+        let bytes = compare?;
         verify_entry(target, &store, selected)?;
-        Ok(())
+        Ok(bytes)
     }
 
     pub(in crate::services::server) fn run(
@@ -1871,6 +1915,7 @@ pub(super) mod test_exchange {
                     store,
                     staged,
                     recovery,
+                    retention,
                 } = phase
                 else {
                     return Ok(());
@@ -1889,6 +1934,7 @@ pub(super) mod test_exchange {
                     staged,
                     source_receipt: receipt_hash(target, &reopened, selected)?,
                     recovery_receipt: receipt_hash(target, &reopened, &recovery)?,
+                    retention,
                 })
             },
             exchanged,

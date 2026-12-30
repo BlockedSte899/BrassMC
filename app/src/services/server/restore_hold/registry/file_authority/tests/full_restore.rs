@@ -6,6 +6,7 @@ use crate::services::server::{
 
 mod outcome;
 mod release;
+mod retention;
 mod start;
 
 const SLOT: &str = "alpha";

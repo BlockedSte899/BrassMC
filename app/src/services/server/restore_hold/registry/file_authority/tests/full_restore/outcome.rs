@@ -16,7 +16,7 @@ pub(super) struct Assessment {
 
 pub(super) type Observation<T> = std::result::Result<T, String>;
 
-fn exact_intent(
+pub(super) fn exact_intent(
     registry: &Registry<'_>,
     authority: &FileAuthority<'_>,
     key: &Key,
@@ -34,8 +34,16 @@ fn exact_intent(
     Ok((attestation, only.verified.map_err(|e| e.to_string())?))
 }
 
-fn id(tree: &File) -> Observation<Object> {
+pub(super) fn id(tree: &File) -> Observation<Object> {
     Ok(Object::from(&tree.metadata().map_err(|e| e.to_string())?))
+}
+
+pub(super) fn registered_pair(bundles: &[Entry]) -> Observation<(&Entry, &Entry)> {
+    match bundles {
+        [a, b] if (a.kind(), b.kind()) == (Kind::Manual, Kind::Recovery) => Ok((a, b)),
+        [a, b] if (a.kind(), b.kind()) == (Kind::Recovery, Kind::Manual) => Ok((b, a)),
+        _ => Err("no unique registered source and recovery bundles".into()),
+    }
 }
 
 pub(super) fn assess(scenario: &Scenario, key: &Key) -> Observation<Observed> {
@@ -95,11 +103,7 @@ pub(super) fn verify_locked(
     // List the actual registered bundles independently of the intent digests.
     // This fixture has exactly one Manual source and one Recovery.
     let (_, bundles) = backups::load(&target)?;
-    let (source, recovery) = match bundles.as_slice() {
-        [a, b] if (a.kind(), b.kind()) == (Kind::Manual, Kind::Recovery) => (a, b),
-        [a, b] if (a.kind(), b.kind()) == (Kind::Recovery, Kind::Manual) => (b, a),
-        _ => return Err("no unique registered source and recovery bundles".into()),
-    };
+    let (source, recovery) = registered_pair(&bundles)?;
 
     let retained = test_exchange::retained_stage(&target)?.ok_or(NO_RETAINED_TREE)?;
     let positions = (id(&live)?, id(&retained)?);

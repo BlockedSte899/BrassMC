@@ -5,7 +5,7 @@ append-only registry in `restore_hold/registry.rs`, and its file-backed witness
 and servers-root binding are compiled only in the Linux test target. **The
 shipped manager does not open, initialize, read or write this registry,
 witness or root marker and does not bar Start after an uncertain full Restore
-across restarts.** Full Restore, its cleanup, the Windows Worlds ZIP hold,
+across restarts.** Shipped full Restore and its cleanup, the Windows Worlds ZIP hold,
 settings, CLI and UI are unchanged.
 
 ## What the record proves
@@ -477,6 +477,50 @@ still needs the independent registration and startup scan, a fence spanning
 Restore and all competing writers/Start through native spawn and publication,
 and a verified recovery/release policy described above. Stop and shutdown
 are not gated by this probe.
+
+### Opt-in full Restore retention (Linux fixture only)
+
+This separate fixture uses the actual `restore_with` extraction, recovery
+publication, final checks and native exchange. The existing test and shipped
+Restore flows keep their existing stage location, results and cleanup. The
+retention fixture exclusively creates an operation-bound
+`<selected servers root>/.new-job-retained-<operation UUID>/live` stage.
+The name is in the already reserved server-discovery namespace and is outside
+the live server, the registered full-backup store and Worlds ZIP history. A
+collision is a refusal, not an adoption. The fixture keeps the cooperating
+`RootPin`, checks the private same-mount root, container and payload leaf,
+and syncs the container followed by the servers root before preparing HOLD.
+Only after HOLD is acknowledged and the named roles are rechecked does it
+disarm **both** cleanup guards, before entering the native exchange wrapper.
+Past this boundary it never rolls back or removes either tree, whether
+the exchange result is known or unknown or either post-exchange parent
+sync fails. Before the boundary, the checked unused stage may still be
+removed; failed HOLD acknowledgment never authorizes the live exchange.
+
+The Restore call acknowledges exchange plus both parent syncs or returns an
+error without a result path. A separate read-only assessment reacquires the
+registered `RootPin`, checks the exact indexed HOLD, reopens the exact
+operation-derived name with the fixture's independently remembered container
+identity, and checks both physical roles and their payloads against the
+registered Manual and Recovery bundles. Only observing the original tree at
+that checked retained leaf produces an absolute path and logical byte count.
+The count is the sum of regular file lengths from the bounded, same-mount,
+no-link verification walk, not disk allocation, an archive size or a guessed
+zero. These are observations under the lock, not proof of the syscall result
+or of durability. The container binding is remembered by the fixture only;
+it is not added to the HOLD format or reconstructed from a name on restart.
+There is no change to admission or release, no automatic cleanup, and no
+explicit retained-tree deletion operation in this increment.
+
+Three new synthetic tests exercise successful native exchange and sync, a
+refused exchange wrapper and one that actually exchanges then returns an
+injected error, injected failure at each post-exchange parent sync, failed
+HOLD readback and name collision before the boundary, and refusal to report
+substituted names/objects or damaged payloads. They check both tree roles,
+ordinary discovery/history, and immutable still-pending HOLD on reopen. These
+are injected errors with fresh handles, **not** abrupt retention-fixture exits
+or tests of power loss. The earlier authenticated child still separately tests
+same-boot process exit on either side of the legacy native exchange boundary.
 
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new
