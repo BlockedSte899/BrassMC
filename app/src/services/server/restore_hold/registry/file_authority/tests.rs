@@ -7,7 +7,7 @@ use super::root::ROOT_MARKER;
 use super::*;
 use std::{
     collections::BTreeMap,
-    env,
+    env, fmt,
     io::{Read, Seek},
     os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -151,14 +151,27 @@ fn root(base: &Path) -> RootPin {
 }
 
 fn pin_namespaces(cwd: &File, binding: Binding) -> (File, File) {
-    try_pin_namespaces(cwd, binding).expect("restore witness fixture namespaces rejected")
+    try_pin_namespaces(cwd, binding).unwrap_or_else(|error| panic!("{error}"))
 }
 
-fn try_pin_namespaces(cwd: &File, binding: Binding) -> Result<(File, File)> {
-    let fixture = Store::new(cwd)?;
-    let local = pin_child(&fixture, INDEX_DIR)?;
-    let parent = pin_child(&fixture, AUTHORITY_DIR)?;
-    let independent = pin_child(&Store::new(&parent)?, &namespace_name(binding))?;
+struct FixturePinError(&'static str, HoldError);
+
+impl fmt::Display for FixturePinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "restore witness fixture {} rejected: {}", self.0, self.1)
+    }
+}
+
+fn try_pin_namespaces(
+    cwd: &File,
+    binding: Binding,
+) -> std::result::Result<(File, File), FixturePinError> {
+    let reject = |part| move |error| FixturePinError(part, error);
+    let fixture = Store::new(cwd).map_err(reject("root"))?;
+    let local = pin_child(&fixture, INDEX_DIR).map_err(reject("index"))?;
+    let parent = pin_child(&fixture, AUTHORITY_DIR).map_err(reject("authority parent"))?;
+    let parent = Store::new(&parent).map_err(reject("authority parent"))?;
+    let independent = pin_child(&parent, &namespace_name(binding)).map_err(reject("namespace"))?;
     Ok((local, independent))
 }
 
