@@ -33,7 +33,9 @@ if the bytes were written.
 An interrupted create is not removed or overwritten. A later complete read
 is only HOLD evidence, not proof that sync succeeded, that an exchange ran,
 or that it is safe to retry or launch. A missing, stale, damaged or unreadable
-expected record is an error, not a clean result. There is no release operation.
+expected record is an error, not a clean result. The HOLD primitive has no
+release operation; the single-operation Linux fixture uses a separate index
+entry and independent witness confirmation described below.
 
 The HOLD primitive alone cannot find an expected operation whose key has been
 lost, detect a rollback of the whole profile, or defend against a writer that
@@ -61,13 +63,14 @@ accepted as authority.
   is read-only. Lack of readable authority, lack of settings, a missing
   registry and an empty directory are not grants.
 - `restore-index-NNN.idx` is an immutable, versioned, checksummed file of at
-  most 2 KiB. Generation 0 has no operation; generations 1–128 each add one
-  exact HOLD key and a digest of its canonical validated intent. All entries
-  repeat the registration binding and their own generation. Reads require
-  every generation through the independently specified one and reject
+  most 2 KiB. Generation 0 has no operation; an ordinary append at generations
+  1–128 adds one exact HOLD key and a digest of its canonical validated intent.
+  All entries repeat the registration binding and their own generation. Reads
+  require every generation through the independently specified one and reject
   duplicate operations or slots and unexpected objects (including orphan
-  HOLDs and later index entries). There is no overwrite, compaction, release
-  or automatic cleanup; a full registry cannot append.
+  HOLDs and later index entries). The release fixture recognizes a single
+  terminal entry, not slot reuse. There is no overwrite, compaction or
+  automatic cleanup; a full registry cannot append.
 - Independently confirmed enrollment at generation 0 plus a validated empty
   anchor with no other objects is distinct from an unknown registry (including
   interrupted enrollment and missing, partial, corrupt, stale, foreign,
@@ -100,7 +103,8 @@ provisioning and appending have different acknowledgment rules:
    under the same rules as the anchor. Only then write the HOLD under the
    same rules. Only success of **both** writes in the original call
    acknowledges that exact intent. The component never executes an exchange
-   or cleanup.
+   or cleanup. A release is distinct from HOLD preparation and uses the
+   opposite ordering: local publication and readback before witness confirmation.
 
 If the reference advanced but the local index did not survive, the expected
 generation is unknown rather than silently downgraded. If the index survived
@@ -145,6 +149,9 @@ generation if the authority enforces the compare-and-advance contract.
   objects; missing, malformed or mismatched evidence fails closed.
   Transitions compare the full attestation and may only advance
   `UnusedGrant → Provisioning → Enrolled(0) → Enrolled(1) → … → Enrolled(128)`.
+  The explicit release fixture may instead advance an enrolled generation
+  to terminal `Released` at the next generation, with the device/inode and
+  frame digest of the verified release entry in the sealed state.
   There is no overwrite, repair, reuse of an interrupted leaf or automatic cleanup.
 - The seal is not even created until the state file **and its directory**
   have synced successfully and exact bytes and object have passed readback.
@@ -196,7 +203,8 @@ other acquisition failures stop the call without fallback. Neither outcome
 classifies the registry as clean. `RootPin` owns the private close-on-exec
 descriptor and `FileAuthority` owns that pin through registration checks,
 marker and witness publication, and registry initialization, inspection and
-intent preparation, including journal sync and readback.
+intent preparation or explicit fixture release, including journal sync and
+readback.
 Use a fresh pin for a new inspection or transaction. Closing the owner (or
 exiting the process) releases only the lock, not any persistent HOLD. Distinct
 physical roots can be used concurrently; this is not a profile-wide lock.
@@ -250,7 +258,7 @@ writer fence or recovery policy here; the shipped app does not acquire this lock
 | `lib.rs` loads `Settings::load()` and creates `servers_dir`; `save_settings` may create and activate another root. A missing/malformed settings file falls back to defaults. The profile is currently the config directory (with a working-directory fallback), not a registered root authority. | Establish restart-stable external registration, witness placement and ownership, authorization of first enrollment, and failure/recovery policy. Establish that authority before trusting the registry; do not derive it from the registry or settings. Do not auto-register unknown or legacy roots as clean; resolve aliases, root replacement/remount and A→B→A before activating a root. If independent freshness cannot be established, refuse automatic admission. |
 | `backups::restore_reserved` holds a process-local stopped lease. `restore_with` has a phase callback *before* final inventory/verification, then `ops.exchange`, parent sync and cleanup. Success or a warning is not independent reconciliation evidence. Linux CLI authority is a same-UID IPC endpoint, not physical-root ownership across profiles, launches/namespaces or other writers. | Own the physical root for the whole transition, fence all writers and live children, and durably link the pending operation to the known index before the first risky syscall. Check binding and the stopped lease at the actual boundary, after the final awaits/rechecks. Do not infer “not applied” after a lost response, sync error or worker exit. |
 | GUI Start/Restart, `boot_autostart` and the scheduler call `process::start`; the watchdog and Linux CLI Start (with its reservation) also reach `start_admitted`. Quit admission and existing directory pins do not consult durable Restore state. Backup maintenance can already begin on its first interval tick. | Start in an unscanned state. Classify before IPC readiness, UI mutations or background work; check the common Start path both before Java discovery and immediately before `spawn` under the same authority. Fence `runtime::reserve` and mutation paths outside it (including root changes, delete, import/create, files and both backup/retention paths). Identify established process instances for Stop and shutdown without depending on readable metadata or a clean registry; do not use a permanent operation reservation as HOLD. |
-| There is no verified completion/unblock path. The current Restore result and warning are not a durable release. | Keep the intent immutable. Independently verify the outcome under the writer fence (both roles, restored contents/metadata and recovery evidence) and persist a separate release tied to the exact operation and verified result, or apply an explicit review policy when proof is unavailable. A verified successful Restore must have a safe path back to ordinary Start; neither a warning dismissal nor apparent freshness clears uncertainty. No automatic Start as a side effect of release. |
+| There is no shipped verified completion/unblock path. The current Restore result and warning are not a durable release. | Establish production authorization and independent outcome verification under the writer fence (both roles, restored contents/metadata and recovery evidence). Keep the intent immutable and persist separate release evidence tied to the exact operation and verified result, or apply an explicit review policy when proof is unavailable. A verified successful Restore must have a safe path back to ordinary Start; neither a warning dismissal nor apparent freshness clears uncertainty. No automatic Start as a side effect of release. |
 
 ## Verification
 
@@ -390,9 +398,57 @@ ownership, timestamps, ACLs or xattrs, and a compatible byte-identical
 replacement of a bundle is not historical identity evidence. This assumes the
 documented fence and trusted namespace selection, not protection against
 concurrent uncooperative edits, deliberate replay or inode reuse. Before
-release, design explicit user authorization and durable, operation-bound
-release evidence under a production writer fence; a release must not start
-the server.
+any production release, explicit user authorization and a production writer
+fence are still required.
+
+### Explicit operation-bound release (Linux fixture only)
+
+A review returns the verified intent, enrolled attestation and observed
+placement. The fixture separately approves that exact assessment; the read
+alone conveys no authorization. Release reopens the registered journals and
+acquires a fresh exclusive `RootPin`. Under **that same pin** it repeats the
+assessment and requires the same registration, witnessed generation, exact
+key and intent (including both receipt digests and tree identities), and
+`OriginalLive` or `RestoredLive` placement. Unknown or changed evidence means
+no write. Approval is not a production user interaction or a persisted grant.
+
+Under the uninterrupted fence, release exclusively creates a separate entry
+at the next index generation, recording the previous generation, exact key,
+canonical intent digest and approved placement. It syncs the file and directory
+and reads back the exact frame and device/inode **before** asking the independent
+witness to compare-and-advance. The witness seals a terminal reference to that
+generation, object and frame digest. The original HOLD and prior index/witness
+entries, both trees and their receipts are retained. Nothing launches, rolls
+back, retries Restore or does cleanup. This fixture supports exactly one
+operation and one terminal release; it does not reopen a slot for new operations.
+
+A missing, altered or orphan release entry is unknown, not clean. If local
+publication/readback fails, no witness transition is attempted. If witness
+publication fails, the release call reports failure without resuming or
+promoting readable local bytes. On reopen, an unsealed witness is unknown.
+A complete matching witness state and seal may corroborate the release even
+if the final acknowledgment was lost; this does not retroactively acknowledge
+the original call or establish that the seal's own sync was acknowledged.
+If the seal subsequently disappears, the unsealed state blocks again.
+
+Only the exact selected slot can use this reference in the per-manager test
+Start gate. Both before Java lookup and immediately before the spawn sentinel,
+the gate verifies the witness, full index prefix, immutable HOLD and both
+trees against the two receipts, including that the approved placement still
+matches. The ordinary HOLD reader cannot interpret a release as an empty
+registry. The gate never uses the previous call's acknowledgment or an
+in-memory cleared flag as evidence. None of this establishes power-loss
+durability, reboot-stable identity, or protection against hostile rollback.
+
+Four Linux regressions cover both approved outcomes, independently reopened
+manual and boot Start attempts, refusal after stale approval, same-inode data
+edits or a verified role swap, and loss of the original HOLD, release entry,
+retained tree or either receipt.
+They also cover a stale witnessed prefix, conflicting checksummed release
+bytes or replacement of the witnessed object, release-entry loss between
+checks, local partial writes and readback errors, and witness state/seal
+readback errors. The latter distinguishes an unsealed state from a fresh
+corroborated read after a lost final reply.
 
 Two Linux admission controls use the same opted-in metadata and jar path:
 

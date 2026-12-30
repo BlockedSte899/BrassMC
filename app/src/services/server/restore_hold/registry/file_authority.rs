@@ -177,6 +177,11 @@ impl<'a> FileAuthority<'a> {
             if state.write_id.is_nil() || sequence(state.attestation.enrollment) != Some(seq) {
                 return Err(HoldError::EnrollmentState);
             }
+            if matches!(state.attestation.enrollment, Enrollment::Released(_))
+                && seq + 1 != leaves / 2
+            {
+                return Err(HoldError::EnrollmentState);
+            }
             let (raw, _) = self.store.read_bytes(&dir.join(seal_name(seq)))?;
             if decode::<Seal>(&raw, SEAL_HEADER)?
                 != Seal::for_state(self.binding, seq, object, &frame)
@@ -198,6 +203,7 @@ impl<'a> FileAuthority<'a> {
     ) -> io::Result<()> {
         let current = self.observe().map_err(witness_io)?;
         if current.attestation != expected
+            || matches!(current.attestation.enrollment, Enrollment::Released(_))
             || sequence(current.attestation.enrollment).map(|seq| seq + 1) != sequence(next)
         {
             return Err(io::Error::other(
@@ -267,7 +273,10 @@ fn sequence(enrollment: Enrollment) -> Option<u32> {
         Enrollment::UnusedGrant => Some(0),
         Enrollment::Provisioning => Some(1),
         Enrollment::Enrolled(g) if g <= MAX_GENERATION => Some(g + 2),
-        Enrollment::Enrolled(_) => None,
+        Enrollment::Released(r) if (2..=MAX_GENERATION).contains(&r.generation) => {
+            Some(r.generation + 2)
+        }
+        Enrollment::Enrolled(_) | Enrollment::Released(_) => None,
     }
 }
 

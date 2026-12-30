@@ -8,46 +8,88 @@ const NO_OPERATION: &str = "no exact registered Restore operation";
 const TREE_DIFFERS: &str = "tree differs from registered Restore payload";
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Observed {
-    OriginalLive,
-    RestoredLive,
+pub(super) struct Assessment {
+    pub(super) attestation: Attestation,
+    pub(super) intent: Intent,
+    pub(super) observed: Observed,
 }
 
-type Observation<T> = std::result::Result<T, String>;
+pub(super) type Observation<T> = std::result::Result<T, String>;
 
 fn exact_intent(
     registry: &Registry<'_>,
     authority: &FileAuthority<'_>,
     key: &Key,
-) -> Observation<Intent> {
-    let pending = registry.inspect(authority).map_err(|e| e.to_string())?;
+) -> Observation<(Attestation, Intent)> {
+    let attestation = registry.attestation(authority).map_err(|e| e.to_string())?;
+    let generation = attestation.generation().map_err(|e| e.to_string())?;
+    let pending = registry
+        .inspect_generation(generation)
+        .map_err(|e| e.to_string())?;
+    Registry::check_selection(authority).map_err(|e| e.to_string())?;
     let [only] = <[_; 1]>::try_from(pending).map_err(|_| NO_OPERATION)?;
     if &only.key != key {
         return Err(NO_OPERATION.into());
     }
-    only.verified.map_err(|e| e.to_string())
+    Ok((attestation, only.verified.map_err(|e| e.to_string())?))
 }
 
 fn id(tree: &File) -> Observation<Object> {
     Ok(Object::from(&tree.metadata().map_err(|e| e.to_string())?))
 }
 
-/// An error means Unknown, never clean. Positive evidence describes names
-/// and materialized payloads under this same lock, not a release or a receipt
-/// for the exchange syscall or syncs.
 pub(super) fn assess(scenario: &Scenario, key: &Key) -> Observation<Observed> {
-    let fixture = &scenario.fixture;
+    review(scenario, key).map(|assessment| assessment.observed)
+}
+
+pub(super) fn review(scenario: &Scenario, key: &Key) -> Observation<Assessment> {
+    with_journals(&scenario.fixture, |cwd, registry, authority| {
+        assess_held(cwd, registry, authority, key)
+    })
+}
+
+pub(super) fn with_journals<T>(
+    fixture: &Fixture,
+    run: impl FnOnce(&File, &Registry<'_>, &mut FileAuthority<'_>) -> Observation<T>,
+) -> Observation<T> {
     let cwd = try_open_dir(fixture.base.path()).map_err(|e| e.to_string())?;
     let root = RootPin::open(&cwd, ROOT_DIR).map_err(|e| e.to_string())?;
     let (local, independent) =
         try_pin_namespaces(&cwd, fixture.index.binding).map_err(|e| e.to_string())?;
-    let authority = FileAuthority::open(&independent, fixture.witness, fixture.index, root)
+    let mut authority = FileAuthority::open(&independent, fixture.witness, fixture.index, root)
         .map_err(|e| e.to_string())?;
     let registry = Registry::new(&local, fixture.index).map_err(|e| e.to_string())?;
-    let intent = exact_intent(&registry, &authority, key)?;
+    run(&cwd, &registry, &mut authority)
+}
 
-    let base = Store::new(&cwd).map_err(|e| e.to_string())?;
-    let target = backups::Target::open(&base.anchored_dir().join(ROOT_DIR), &key.slot)?;
+pub(super) fn assess_held(
+    cwd: &File,
+    registry: &Registry<'_>,
+    authority: &FileAuthority<'_>,
+    key: &Key,
+) -> Observation<Assessment> {
+    let (attestation, intent) = exact_intent(registry, authority, key)?;
+    let observed = verify_locked(cwd, authority, &intent, || {
+        let (current, selected) = exact_intent(registry, authority, key)?;
+        Ok(current == attestation && selected == intent)
+    })?;
+    Ok(Assessment {
+        attestation,
+        intent,
+        observed,
+    })
+}
+
+/// An error means Unknown. Positive evidence describes placements and
+/// payloads under this lock, not acknowledgment of the exchange or its syncs.
+pub(super) fn verify_locked(
+    cwd: &File,
+    authority: &FileAuthority<'_>,
+    intent: &Intent,
+    recheck_records: impl FnOnce() -> Observation<bool>,
+) -> Observation<Observed> {
+    let base = Store::new(cwd).map_err(|e| e.to_string())?;
+    let target = backups::Target::open(&base.anchored_dir().join(ROOT_DIR), &intent.key.slot)?;
     let live = authority.root.pin_live_for(&target)?;
 
     // List the actual registered bundles independently of the intent digests.
@@ -74,16 +116,16 @@ pub(super) fn assess(scenario: &Scenario, key: &Key) -> Observation<Observed> {
 
     // Confirm the operation and placements under the original RootPin before
     // returning. This is not an atomic fence against uncooperative writers.
-    let selected = exact_intent(&registry, &authority, key)?;
+    let same_records = recheck_records()?;
     let named_live = authority.root.pin_live_for(&target)?;
     let named_retained = test_exchange::retained_stage(&target)?.ok_or(NO_RETAINED_TREE)?;
-    if selected != intent || (id(&named_live)?, id(&named_retained)?) != positions {
+    if !same_records || (id(&named_live)?, id(&named_retained)?) != positions {
         return Err(WRONG_ROLES.into());
     }
     Ok(observed)
 }
 
-fn edit_in_place(path: &Path, patch: impl FnOnce(&mut Vec<u8>), check: impl FnOnce()) {
+pub(super) fn edit_in_place(path: &Path, patch: impl FnOnce(&mut Vec<u8>), check: impl FnOnce()) {
     let original = fs::read(path).unwrap();
     let inode = Object::from(&fs::metadata(path).unwrap());
     let mut edited = original.clone();

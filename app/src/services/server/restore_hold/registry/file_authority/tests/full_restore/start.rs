@@ -50,6 +50,7 @@ fn held(slot: &str, operation: Uuid) -> String {
 impl Probe {
     fn check(
         &self,
+        base: &File,
         local: &File,
         independent: &File,
         root: RootPin,
@@ -58,6 +59,9 @@ impl Probe {
         let authority =
             FileAuthority::open(independent, self.witness, self.index, root).map_err(unknown)?;
         let registry = Registry::new(local, self.index).map_err(unknown)?;
+        if release::admit(base, &registry, &authority, id).map_err(|e| format!("{UNKNOWN}{e}"))? {
+            return Ok(authority.root);
+        }
         for pending in registry.inspect(&authority).map_err(unknown)? {
             if pending.key.slot == id {
                 // The independently expected key blocks even if its HOLD is unreadable.
@@ -80,13 +84,13 @@ impl Probe {
         let independent =
             pin_child(&parent, &namespace_name(self.witness.binding)).map_err(unknown)?;
 
-        let root = self.check(&local, &independent, root, id)?;
+        let root = self.check(&base, &local, &independent, root, id)?;
         let probe = self.clone();
         let id = id.to_owned();
         Ok(Box::new(move || {
             // Re-read under the very same lock, not from the earlier verdict.
             assert_locked(&base);
-            let checked = probe.check(&local, &independent, root, &id);
+            let checked = probe.check(&base, &local, &independent, root, &id);
             let error = match &checked {
                 Ok(_) => SPAWN_SENTINEL.to_owned(),
                 Err(error) => error.clone(),
@@ -217,6 +221,25 @@ async fn assert_both(f: &Fixture, end: End<'_>) {
 pub(super) async fn assert_held(scenario: &Scenario) {
     let expected = held(SLOT, scenario.key.operation);
     assert_both(&scenario.fixture, End::BeforeJava(&expected)).await;
+}
+
+pub(super) async fn assert_released(scenario: &Scenario) {
+    assert_both(&scenario.fixture, End::BeforeSpawn(SPAWN_SENTINEL)).await;
+}
+
+pub(super) async fn assert_unknown(scenario: &Scenario, reason: &str) {
+    let expected = format!("{UNKNOWN}{reason}");
+    assert_both(&scenario.fixture, End::BeforeJava(&expected)).await;
+}
+
+pub(super) async fn assert_release_lost_at_lookup(scenario: &Scenario, path: PathBuf) {
+    assert_attempt(
+        &scenario.fixture,
+        false,
+        End::BeforeSpawn(MISSING_INDEX),
+        Some(path),
+    )
+    .await;
 }
 
 #[tokio::test]

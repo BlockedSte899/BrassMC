@@ -15,6 +15,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod release;
+use release::{ReleaseEntry, ReleaseRef};
+
 const INDEX_HEADER: &[u8] = b"ZMCRI\x01";
 const MAX_GENERATION: u32 = 128;
 
@@ -46,6 +49,7 @@ enum Enrollment {
     UnusedGrant,
     Provisioning,
     Enrolled(u32),
+    Released(ReleaseRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +80,7 @@ trait Authority {
     fn check_selection(&self) -> io::Result<()>;
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExpectedHold {
     key: Key,
@@ -95,6 +99,7 @@ struct IndexEntry {
 enum IndexContent {
     Empty,
     Pending(ExpectedHold),
+    Released(ReleaseEntry),
 }
 
 struct Pending {
@@ -171,10 +176,13 @@ impl<'a> Registry<'a> {
     }
 
     fn inspect_generation(&self, generation: u32) -> Result<Vec<Pending>> {
+        self.inspect_prefix(generation, HashSet::new())
+    }
+
+    fn inspect_prefix(&self, generation: u32, mut names: HashSet<String>) -> Result<Vec<Pending>> {
         if generation > MAX_GENERATION {
             return Err(HoldError::InvalidIndex);
         }
-        let mut names = HashSet::new();
         let mut slots = HashSet::new();
         let mut expected = Vec::new();
         for seq in 0..=generation {

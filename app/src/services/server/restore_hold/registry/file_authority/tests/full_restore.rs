@@ -1,10 +1,11 @@
 use super::*;
 use crate::services::server::{
     backups::{self, test_exchange, Entry, Kind},
-    restore_hold::Key,
+    restore_hold::{registry::release::Observed, Key},
 };
 
 mod outcome;
+mod release;
 mod start;
 
 const SLOT: &str = "alpha";
@@ -318,9 +319,9 @@ fn full_restore_hold_survives_exit_around_native_exchange() {
         };
         let before = journals();
         let observed = if phase == AFTER {
-            outcome::Observed::RestoredLive
+            Observed::RestoredLive
         } else {
-            outcome::Observed::OriginalLive
+            Observed::OriginalLive
         };
         assert_eq!(outcome::assess(&scenario, &scenario.key), Ok(observed));
         runtime.block_on(start::assert_held(&scenario));
