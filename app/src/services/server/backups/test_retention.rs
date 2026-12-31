@@ -6,7 +6,8 @@ pub(in crate::services::server) const EXCHANGE_UNKNOWN: &str =
 pub(in crate::services::server) const SYNC_UNKNOWN: &str =
     "Live exchange parent sync not acknowledged; neither tree was cleaned";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::services::server) struct Binding {
     operation: Uuid,
     container: ((u64, u64), u64),

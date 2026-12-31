@@ -519,15 +519,40 @@ it is not added to the HOLD format or reconstructed from a name on restart.
 There is no change to admission or release, no automatic cleanup, and no
 explicit retained-tree deletion operation in this increment.
 
-Three new synthetic tests exercise successful native exchange and sync, a
+Three synthetic tests exercise successful native exchange and sync, a
 refused exchange wrapper and one that actually exchanges then returns an
 injected error, injected failure at each post-exchange parent sync, failed
 HOLD readback and name collision before the boundary, and refusal to report
 substituted names/objects or damaged payloads. They check both tree roles,
 ordinary discovery/history, and immutable still-pending HOLD on reopen. These
-are injected errors with fresh handles, **not** abrupt retention-fixture exits
-or tests of power loss. The earlier authenticated child still separately tests
-same-boot process exit on either side of the legacy native exchange boundary.
+error cases are injections, not abrupt exits or tests of power loss.
+
+`full_restore_retention_survives_exit_at_native_boundary` separately uses
+three fresh synthetic fixtures and the authenticated, time-bounded child
+runner. The child exits without unwinding while owning the registered
+`RootPin`: after both pre-exchange directory syncs and acknowledged HOLD but
+before native live exchange (92); after successful native exchange but before
+either post-exchange parent sync (93); or after both post-exchange syncs
+return successfully to the child, without sending a Restore result to the
+parent (94). The unique statuses identify the cuts. While still holding the
+pin and before exchanging, the child checks both named trees and flushes one
+bounded line of fixture evidence to the redirected test log. The parent only
+parses it after the expected exit status. This in-test handoff carries the
+exact intent, retained container binding and HOLD identity/frame digest; it
+is not a durable witness and does not select the registration or infer the
+container identity from its name.
+
+The parent reacquires the original registered `RootPin` and independently
+checks the witness, index, HOLD and both receipt-bound payloads. The first
+cut shows `OriginalLive` with no retained-old report; the latter two show
+`RestoredLive` with the verified absolute retained path and logical byte
+count. Discovery and both histories remain unchanged by the assessment or
+the following Start attempts. Fresh manual and boot Start attempts both
+refuse the pending slot before Java lookup; checks after both attempts
+confirm the journals and tree identities and fixture bytes are unchanged.
+The earlier authenticated child still tests the legacy stage separately.
+This is same-boot process-exit evidence, not power-loss durability,
+production restart registration, release or production Start wiring.
 
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new

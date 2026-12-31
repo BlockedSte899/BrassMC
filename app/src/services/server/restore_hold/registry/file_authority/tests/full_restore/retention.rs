@@ -14,6 +14,8 @@ use crate::services::{
 use std::ffi::OsString;
 use test_retention::{Binding as RetentionBinding, Fault, Pinned, EXCHANGE_UNKNOWN, SYNC_UNKNOWN};
 
+mod crash;
+
 const WRONG_ROLES: &str = "retention tree identities/placement do not match HOLD";
 
 #[derive(Debug, PartialEq, Eq)]

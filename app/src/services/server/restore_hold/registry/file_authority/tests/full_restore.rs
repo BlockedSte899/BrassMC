@@ -230,8 +230,7 @@ fn selected(target: &backups::Target) -> Entry {
     only
 }
 
-fn interrupted(phase: &str, code: i32) -> Scenario {
-    let scenario = Scenario::new();
+fn run_restore_child(scenario: &Scenario, args: [&str; 2], phase: &str, code: i32) -> String {
     let f = &scenario.fixture;
     let p = f.base.path();
     let registration = serde_json::to_string(&(
@@ -245,7 +244,7 @@ fn interrupted(phase: &str, code: i32) -> Scenario {
     .unwrap();
     let mut command = Command::new(env::current_exe().unwrap());
     command
-        .args(ARGS)
+        .args(args)
         .current_dir(p)
         .env_clear()
         .env(CHILD_PHASE, phase)
@@ -253,55 +252,70 @@ fn interrupted(phase: &str, code: i32) -> Scenario {
         .env(REGISTRATION, registration);
     let (status, output) = run_witness_child(&mut command, p);
     assert_eq!(status.code(), Some(code), "{phase}: {status}: {output}");
+    output
+}
+
+fn interrupted(phase: &str, code: i32) -> Scenario {
+    let scenario = Scenario::new();
+    run_restore_child(&scenario, ARGS, phase, code);
     scenario
+}
+
+fn with_child_registration(
+    cwd: &File,
+    run: impl FnOnce(Key, &Registry<'_>, &mut FileAuthority<'_>),
+) {
+    let (binding, index_dir, index_mount, witness_dir, witness_mount, key) =
+        serde_json::from_str(&env::var(REGISTRATION).expect("missing fixture registration"))
+            .unwrap();
+    let key: Key = key;
+    assert_eq!(key.slot, SLOT);
+    let index = Registration {
+        binding,
+        directory: index_dir,
+        mount: index_mount,
+    };
+    let witness = WitnessRegistration {
+        binding,
+        directory: witness_dir,
+        mount: witness_mount,
+    };
+    let (local, independent) = pin_namespaces(cwd, binding);
+    let root = RootPin::open(cwd, ROOT_DIR).unwrap();
+    let mut authority = FileAuthority::open(&independent, witness, index, root).unwrap();
+    let registry = Registry::new(&local, index).unwrap();
+    assert!(registry.inspect(&authority).unwrap().is_empty());
+    run(key, &registry, &mut authority);
 }
 
 #[test]
 fn full_restore_hold_survives_exit_around_native_exchange() {
     if let Some((phase, cwd)) = child_fixture(ARGS, &[BEFORE, AFTER]) {
-        let (binding, index_dir, index_mount, witness_dir, witness_mount, key) =
-            serde_json::from_str(&env::var(REGISTRATION).expect("missing fixture registration"))
-                .unwrap();
-        let key: Key = key;
-        assert_eq!(key.slot, SLOT);
-        let index = Registration {
-            binding,
-            directory: index_dir,
-            mount: index_mount,
-        };
-        let witness = WitnessRegistration {
-            binding,
-            directory: witness_dir,
-            mount: witness_mount,
-        };
-        let (local, independent) = pin_namespaces(&cwd, binding);
-        let root = RootPin::open(&cwd, ROOT_DIR).unwrap();
-        let mut authority = FileAuthority::open(&independent, witness, index, root).unwrap();
-        let registry = Registry::new(&local, index).unwrap();
-        assert!(registry.inspect(&authority).unwrap().is_empty());
-        let (target, _) = open_target(&cwd, &authority.root);
-        let result = test_exchange::run(
-            &target,
-            &selected(&target),
-            |evidence| {
-                let intent = intent_at(key, evidence);
-                registry.prepare(&mut authority, &intent).unwrap();
-                assert_locked(&cwd);
-                if phase == BEFORE {
-                    process::exit(EXITED_BEFORE);
-                }
-                Ok(())
-            },
-            || {
-                assert_eq!(phase, AFTER);
-                assert_locked(&cwd);
-                // Native exchange returned success; neither exchange parent
-                // has had its post-exchange sync, nor has cleanup begun.
-                process::exit(EXITED_AFTER);
-            },
-            &backups::RestoreOps::NATIVE,
-        );
-        panic!("expected abrupt exit around the native exchange, got {result:?}");
+        with_child_registration(&cwd, |key, registry, authority| {
+            let (target, _) = open_target(&cwd, &authority.root);
+            let result = test_exchange::run(
+                &target,
+                &selected(&target),
+                |evidence| {
+                    let intent = intent_at(key, evidence);
+                    registry.prepare(authority, &intent).unwrap();
+                    assert_locked(&cwd);
+                    if phase == BEFORE {
+                        process::exit(EXITED_BEFORE);
+                    }
+                    Ok(())
+                },
+                || {
+                    assert_eq!(phase, AFTER);
+                    assert_locked(&cwd);
+                    // Native exchange returned success; neither exchange parent
+                    // has had its post-exchange sync, nor has cleanup begun.
+                    process::exit(EXITED_AFTER);
+                },
+                &backups::RestoreOps::NATIVE,
+            );
+            panic!("expected abrupt exit around the native exchange, got {result:?}");
+        });
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
