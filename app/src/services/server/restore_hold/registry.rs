@@ -49,7 +49,15 @@ enum Enrollment {
     UnusedGrant,
     Provisioning,
     Enrolled(u32),
+    // Terminal pending state for the first and only retention operation.
+    RetainedPending { intent_digest: [u8; DIGEST_LEN] },
     Released(ReleaseRef),
+}
+
+impl Enrollment {
+    fn terminal(self) -> bool {
+        matches!(self, Self::RetainedPending { .. } | Self::Released(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +68,8 @@ struct Attestation {
 }
 
 impl Attestation {
+    // RetainedPending is readable through its own digest-bound path. It is
+    // not an ordinary generation from which to append or publish a release.
     fn generation(self) -> Result<u32> {
         match self.enrollment {
             Enrollment::Enrolled(generation) => Ok(generation),
@@ -167,19 +177,32 @@ impl<'a> Registry<'a> {
 
     /// Observe an exact generation from the independent authority. An empty
     /// vector is validated empty. A failed scan leaves the entire root
-    /// unknown. Every returned key blocks its slot, with or without verified
-    /// intent evidence. No result of this method authorizes exchange/retry.
+    /// unknown. Every returned key blocks its slot. An ordinary slot can be
+    /// pending without the HOLD; the retained digest requires the exact intent
+    /// to corroborate its key. No result authorizes exchange/retry.
     fn inspect(&self, authority: &impl Authority) -> Result<Vec<Pending>> {
-        let pending = self.inspect_generation(self.attestation(authority)?.generation()?)?;
+        let pending = self.inspect_attested(self.attestation(authority)?)?;
         Self::check_selection(authority)?;
         Ok(pending)
     }
 
-    fn inspect_generation(&self, generation: u32) -> Result<Vec<Pending>> {
-        self.inspect_prefix(generation, HashSet::new())
+    fn inspect_attested(&self, attestation: Attestation) -> Result<Vec<Pending>> {
+        if attestation.binding != self.binding {
+            return Err(HoldError::WrongBinding);
+        }
+        let (generation, retained_digest) = match attestation.enrollment {
+            Enrollment::RetainedPending { intent_digest } => (1, Some(intent_digest)),
+            _ => (attestation.generation()?, None),
+        };
+        self.inspect_prefix(generation, HashSet::new(), retained_digest)
     }
 
-    fn inspect_prefix(&self, generation: u32, mut names: HashSet<String>) -> Result<Vec<Pending>> {
+    fn inspect_prefix(
+        &self,
+        generation: u32,
+        mut names: HashSet<String>,
+        retained_digest: Option<[u8; DIGEST_LEN]>,
+    ) -> Result<Vec<Pending>> {
         if generation > MAX_GENERATION {
             return Err(HoldError::InvalidIndex);
         }
@@ -214,22 +237,46 @@ impl<'a> Registry<'a> {
             }
         }
         self.check_names(names)?;
-        Ok(expected
+        if retained_digest.is_some_and(
+            |digest| !matches!(expected.as_slice(), [only] if only.intent_digest == digest),
+        ) {
+            return Err(HoldError::OperationConflict);
+        }
+        expected
             .into_iter()
             .map(|hold| {
-                let verified = self.store.read(&hold.key).and_then(|intent| {
+                let read = self.store.read(&hold.key);
+                // A regular pending or released prefix must not admit a
+                // locally injected retention intent, even with a matching index.
+                if retained_digest.is_none()
+                    && read.as_ref().is_ok_and(|intent| intent.retention.is_some())
+                {
+                    return Err(HoldError::OperationConflict);
+                }
+                let verified = read.and_then(|intent| {
                     let digest: [u8; DIGEST_LEN] = Sha256::digest(intent.body()?).into();
-                    if digest != hold.intent_digest {
+                    if digest != hold.intent_digest
+                        || retained_digest.is_some_and(|expected| {
+                            intent.retention.is_none() || digest != expected
+                        })
+                    {
                         return Err(HoldError::OperationConflict);
                     }
                     Ok(intent)
                 });
-                Pending {
+                let verified = match (retained_digest, verified) {
+                    // Without the matching intent, the copied digest alone
+                    // cannot authenticate the slot named by the local index.
+                    // Leave the entire root unknown rather than trusting it.
+                    (Some(_), Err(error)) => return Err(error),
+                    (_, verified) => verified,
+                };
+                Ok(Pending {
                     key: hold.key,
                     verified,
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 
     fn prepare(&self, authority: &mut impl Authority, intent: &Intent) -> Result<()> {
@@ -252,24 +299,33 @@ impl<'a> Registry<'a> {
         }
         self.check_key(&intent.key)?;
         let hold_body = intent.body()?;
-        for pending in self.inspect_generation(generation)? {
+        let intent_digest = Sha256::digest(&hold_body).into();
+        let next = generation + 1;
+        let next_enrollment = if intent.retention.is_some() {
+            if generation != 0 {
+                return Err(HoldError::EnrollmentState);
+            }
+            Enrollment::RetainedPending { intent_digest }
+        } else {
+            Enrollment::Enrolled(next)
+        };
+        for pending in self.inspect_attested(current)? {
             pending.verified?;
             if pending.key.slot == intent.key.slot || pending.key.operation == intent.key.operation
             {
                 return Err(HoldError::OperationConflict);
             }
         }
-        let next = generation + 1;
         let index_body = self.index_body(
             next,
             IndexContent::Pending(ExpectedHold {
                 key: intent.key.clone(),
-                intent_digest: Sha256::digest(&hold_body).into(),
+                intent_digest,
             }),
         )?;
         at(
             "advance trusted registry generation",
-            authority.transition(current, Enrollment::Enrolled(next)),
+            authority.transition(current, next_enrollment),
         )?;
         Self::check_selection(authority)?;
         self.publish_index(next, &index_body, |step| before(Target::Index, step))?;

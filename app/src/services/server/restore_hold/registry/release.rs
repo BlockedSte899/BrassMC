@@ -29,12 +29,27 @@ impl Registry<'_> {
     // Publish local evidence only. A successful readback here isn't a release.
     pub(super) fn publish_release(
         &self,
+        authority: &impl Authority,
         entry: ReleaseEntry,
         before: impl FnMut(Before) -> io::Result<()>,
     ) -> Result<ReleaseRef> {
+        // Only a legacy enrolled prefix may be released. In particular, the
+        // retained-pending witness cannot authorize even a local release leaf.
+        let attestation = self.attestation(authority)?;
+        if attestation.generation()? != entry.previous_generation {
+            return Err(HoldError::EnrollmentState);
+        }
         if entry.previous_generation >= MAX_GENERATION {
             return Err(HoldError::IndexFull);
         }
+        let [pending] = <[_; 1]>::try_from(self.inspect_attested(attestation)?)
+            .map_err(|_| HoldError::OperationConflict)?;
+        let intent = pending.verified?;
+        let digest: [u8; DIGEST_LEN] = Sha256::digest(intent.body()?).into();
+        if entry.hold.key != pending.key || entry.hold.intent_digest != digest {
+            return Err(HoldError::OperationConflict);
+        }
+        Self::check_selection(authority)?;
         let generation = entry.previous_generation + 1;
         let body = self.index_body(generation, IndexContent::Released(entry))?;
         let (frame, object) = self.store.publish(
@@ -83,9 +98,11 @@ impl Registry<'_> {
         {
             return Err(HoldError::InvalidIndex);
         }
-        let [pending] = <[_; 1]>::try_from(
-            self.inspect_prefix(entry.previous_generation, HashSet::from([name]))?,
-        )
+        let [pending] = <[_; 1]>::try_from(self.inspect_prefix(
+            entry.previous_generation,
+            HashSet::from([name]),
+            None,
+        )?)
         .map_err(|_| HoldError::OperationConflict)?;
         let intent = pending.verified?;
         let intent_digest: [u8; DIGEST_LEN] = Sha256::digest(intent.body()?).into();

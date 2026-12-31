@@ -2,6 +2,8 @@
 //! bundles in the per-server store participate in history or maintenance.
 //! Linux: no-follow handles and a same-filesystem atomic exchange; no fallback
 //! that temporarily removes the live server.
+#[cfg(test)]
+use super::restore_hold::RetentionBinding;
 use super::{files, manager, runtime, worlds};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1566,7 +1568,7 @@ enum RestorePhase {
         store: ((u64, u64), u64),
         staged: (u64, u64),
         recovery: Uuid,
-        retention: Option<test_retention::Binding>,
+        retention: Option<RetentionBinding>,
     },
 }
 
@@ -1767,7 +1769,7 @@ pub(super) mod test_exchange {
         pub(in crate::services::server) staged: (u64, u64),
         pub(in crate::services::server) source_receipt: [u8; 32],
         pub(in crate::services::server) recovery_receipt: [u8; 32],
-        pub(in crate::services::server) retention: Option<test_retention::Binding>,
+        pub(in crate::services::server) retention: Option<RetentionBinding>,
     }
 
     pub(in crate::services::server) fn check_target(

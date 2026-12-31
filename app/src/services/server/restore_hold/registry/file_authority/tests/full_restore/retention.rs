@@ -12,11 +12,13 @@ use crate::services::{
     settings::Settings,
 };
 use std::ffi::OsString;
-use test_retention::{Binding as RetentionBinding, Fault, Pinned, EXCHANGE_UNKNOWN, SYNC_UNKNOWN};
+use test_retention::{Fault, Pinned, EXCHANGE_UNKNOWN, SYNC_UNKNOWN};
 
 mod crash;
+mod witness;
 
 const WRONG_ROLES: &str = "retention tree identities/placement do not match HOLD";
+const NO_RETENTION: &str = "no independently confirmed retained Restore binding";
 
 #[derive(Debug, PartialEq, Eq)]
 struct RetainedOld {
@@ -24,13 +26,10 @@ struct RetainedOld {
     logical_bytes: u64,
 }
 
-fn observe(
-    scenario: &Scenario,
-    key: &Key,
-    binding: RetentionBinding,
-) -> Observation<(Observed, Option<RetainedOld>)> {
+fn observe(scenario: &Scenario, key: &Key) -> Observation<(Observed, Option<RetainedOld>)> {
     with_journals(&scenario.fixture, |cwd, registry, authority| {
-        let (attestation, intent) = exact_intent(registry, authority, key)?;
+        let (attestation, intent) = exact_retention(registry, authority, key)?;
+        let binding = intent.retention.ok_or(NO_RETENTION)?;
         let fixture = Store::new(cwd).map_err(|e| e.to_string())?;
         let target = backups::Target::open(&fixture.anchored_dir().join(ROOT_DIR), &key.slot)?;
         let live = authority.root.pin_live_for(&target)?;
@@ -53,7 +52,7 @@ fn observe(
             intent.recovery_receipt_sha256,
             original,
         )?;
-        if exact_intent(registry, authority, key)? != (attestation, intent)
+        if exact_retention(registry, authority, key)? != (attestation, intent)
             || id(&authority.root.pin_live_for(&target)?)? != positions.0
         {
             return Err(WRONG_ROLES.into());
@@ -67,6 +66,18 @@ fn observe(
             }),
         ))
     })
+}
+
+fn exact_retention(
+    registry: &Registry<'_>,
+    authority: &FileAuthority<'_>,
+    key: &Key,
+) -> Observation<(Attestation, Intent)> {
+    let (attestation, intent) = exact_intent(registry, authority, key)?;
+    if !matches!(attestation.enrollment, Enrollment::RetainedPending { .. }) {
+        return Err(NO_RETENTION.into());
+    }
+    Ok((attestation, intent))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +98,6 @@ fn journals(scenario: &Scenario) -> Journals {
 }
 
 struct Prepared {
-    binding: RetentionBinding,
     intent: Intent,
     journals: Journals,
 }
@@ -108,8 +118,8 @@ fn run(
             fault,
             |evidence| {
                 assert_locked(cwd);
-                let binding = evidence.retention.expect("retention binding at boundary");
                 let intent = intent_at(scenario.key.clone(), evidence);
+                assert!(intent.retention.is_some(), "retention binding at boundary");
                 let write = registry.prepare_at(authority, &intent, |target, step| {
                     if fail_readback && (target, step) == (Target::Hold, Before::Readback) {
                         return Err(io::Error::other(FAILED_ACK));
@@ -117,7 +127,6 @@ fn run(
                     Ok(())
                 });
                 prepared = Some(Prepared {
-                    binding,
                     intent,
                     journals: journals(scenario),
                 });
@@ -151,8 +160,7 @@ fn container(scenario: &Scenario) -> PathBuf {
 
 fn assert_pending(scenario: &Scenario, prepared: &Prepared) {
     with_journals(&scenario.fixture, |_, registry, authority| {
-        let (attestation, intent) = exact_intent(registry, authority, &scenario.key)?;
-        assert_eq!(attestation.enrollment, Enrollment::Enrolled(1));
+        let (_, intent) = exact_retention(registry, authority, &scenario.key)?;
         assert_eq!(intent, prepared.intent);
         assert_eq!(intent.live_before, scenario.original);
         assert_eq!(intent.source_receipt_sha256, scenario.source);
@@ -163,7 +171,7 @@ fn assert_pending(scenario: &Scenario, prepared: &Prepared) {
 }
 
 fn assert_retained(scenario: &Scenario, prepared: &Prepared, swapped: bool) {
-    let observed = observe(scenario, &scenario.key, prepared.binding).unwrap();
+    let observed = observe(scenario, &scenario.key).unwrap();
     let live_path = selected_root(scenario).join(SLOT);
     let retained_path = container(scenario).join("live");
     let live = open_dir(&live_path);
@@ -232,7 +240,7 @@ fn full_restore_retention_pre_boundary_failure_only_cleans_owned_stage() {
     assert_tree(&live, CURRENT);
     let prepared = prepared.unwrap();
     assert_pending(&scenario, &prepared);
-    assert!(observe(&scenario, &scenario.key, prepared.binding).is_err());
+    assert!(observe(&scenario, &scenario.key).is_err());
 
     let scenario = Scenario::new();
     let colliding = container(&scenario);
@@ -265,12 +273,12 @@ fn full_restore_retention_report_rejects_substitution_and_payload_damage() {
     assert_eq!(call, Ok(RestoreOutcome::Applied));
     let prepared = prepared.unwrap();
     assert_retained(&scenario, &prepared, true);
-    let report = || observe(&scenario, &scenario.key, prepared.binding);
+    let report = || observe(&scenario, &scenario.key);
     let different_key = Key {
         operation: Uuid::new_v4(),
         ..scenario.key.clone()
     };
-    assert!(observe(&scenario, &different_key, prepared.binding).is_err());
+    assert!(observe(&scenario, &different_key).is_err());
 
     let root = selected_root(&scenario);
     let container = container(&scenario);

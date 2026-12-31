@@ -99,6 +99,7 @@ fn intent_at(key: Key, evidence: test_exchange::Evidence) -> Intent {
         staged_before: object(evidence.staged),
         source_receipt_sha256: evidence.source_receipt,
         recovery_receipt_sha256: evidence.recovery_receipt,
+        retention: evidence.retention,
     }
 }
 
@@ -230,7 +231,7 @@ fn selected(target: &backups::Target) -> Entry {
     only
 }
 
-fn run_restore_child(scenario: &Scenario, args: [&str; 2], phase: &str, code: i32) -> String {
+fn run_restore_child(scenario: &Scenario, args: [&str; 2], phase: &str, code: i32) {
     let f = &scenario.fixture;
     let p = f.base.path();
     let registration = serde_json::to_string(&(
@@ -252,7 +253,6 @@ fn run_restore_child(scenario: &Scenario, args: [&str; 2], phase: &str, code: i3
         .env(REGISTRATION, registration);
     let (status, output) = run_witness_child(&mut command, p);
     assert_eq!(status.code(), Some(code), "{phase}: {status}: {output}");
-    output
 }
 
 fn interrupted(phase: &str, code: i32) -> Scenario {

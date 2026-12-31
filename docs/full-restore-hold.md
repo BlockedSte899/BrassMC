@@ -15,9 +15,12 @@ root ID, exact logical server slot and operation UUID. Only the operation UUID
 forms the filename. The v1 format has one meaning: intent to exchange the live
 and staged trees for full Restore. It records the observed device/inode of
 each role before exchange and SHA-256 digests of the source and recovery
-receipts. It does not resolve either tree or validate the receipts. Exchanging
-a directory, changing its `server.json` or reusing its slot does not change
-the key by which the registry looks up a HOLD.
+receipts. For the retention fixture only, it also records the operation UUID
+and the observed device/inode and mount ID of the retention container. It
+contains no path; absent this binding, the canonical legacy intent bytes and
+digest are unchanged. The record does not resolve either tree or validate
+the receipts. Exchanging a directory, changing its `server.json` or reusing
+its slot does not change the key by which the registry looks up a HOLD.
 
 The caller must supply an already-open, durable, app-owned directory outside
 the replaceable root and backup history. The component trusts Linux procfs:
@@ -74,9 +77,9 @@ accepted as authority.
 - Independently confirmed enrollment at generation 0 plus a validated empty
   anchor with no other objects is distinct from an unknown registry (including
   interrupted enrollment and missing, partial, corrupt, stale, foreign,
-  gapped, or unsafe storage). A
-  valid index enumerates expected keys even if some HOLDs are absent, invalid,
-  unsafe or inconsistent with the indexed intent. Those slots remain
+  gapped, or unsafe storage). A valid ordinary index enumerates expected keys
+  even if some HOLDs are absent, invalid, unsafe or inconsistent with the
+  indexed intent. Those slots remain
   blocked/unknown. A verified HOLD also blocks its exact logical slot,
   irrespective of what the current live directories or `server.json` say.
   These results are used only by tests, not for shipped application admission.
@@ -102,15 +105,20 @@ provisioning and appending have different acknowledgment rules:
    writing the next index entry. Exclusively create, sync and read it back
    under the same rules as the anchor. Only then write the HOLD under the
    same rules. Only success of **both** writes in the original call
-   acknowledges that exact intent. The component never executes an exchange
-   or cleanup. A release is distinct from HOLD preparation and uses the
-   opposite ordering: local publication and readback before witness confirmation.
+   acknowledges that exact intent. For the retained operation, advance only
+   from `Enrolled(0)` to `RetainedPending` at generation 1: the witness must
+   seal the canonical intent digest before either local write. The component
+   never executes an exchange or cleanup. A legacy release is distinct from
+   HOLD preparation and uses the opposite ordering: local publication and
+   readback before witness confirmation.
 
 If the reference advanced but the local index did not survive, the expected
 generation is unknown rather than silently downgraded. If the index survived
-but the HOLD did not, its slot is still expected and blocked. If both files
-are readable after an error or lost reply, they are evidence of a HOLD, not
-acknowledgment or evidence of exchange, rollback, retry safety, or release.
+but the HOLD did not, an ordinary index still blocks its expected slot. A
+retained operation leaves the entire root unknown because its index slot
+cannot be corroborated without the intent. If both files are readable after
+an error or lost reply, they are evidence of a HOLD, not acknowledgment or
+evidence of exchange, rollback, retry safety, or release.
 Prior operations/slots cannot be reused; an inconclusive scan or missing HOLD
 also prevents another append. A stale caller cannot write using an older
 generation if the authority enforces the compare-and-advance contract.
@@ -148,8 +156,11 @@ generation if the authority enforces the compare-and-advance contract.
   Inspection requires the entire contiguous sequence of pairs without extra
   objects; missing, malformed or mismatched evidence fails closed.
   Transitions compare the full attestation and may only advance
-  `UnusedGrant → Provisioning → Enrolled(0) → Enrolled(1) → … → Enrolled(128)`.
-  The explicit release fixture may instead advance an enrolled generation
+   `UnusedGrant → Provisioning → Enrolled(0) → Enrolled(1) → … → Enrolled(128)`.
+   The retention fixture instead advances `Enrolled(0)` to terminal
+   `RetainedPending`, bound to the exact intent digest, with no transition
+   out of that phase (including release).
+   The explicit release fixture may instead advance an enrolled generation
   to terminal `Released` at the next generation, with the device/inode and
   frame digest of the verified release entry in the sealed state.
   There is no overwrite, repair, reuse of an interrupted leaf or automatic cleanup.
@@ -506,18 +517,27 @@ removed; failed HOLD acknowledgment never authorizes the live exchange.
 
 The Restore call acknowledges exchange plus both parent syncs or returns an
 error without a result path. A separate read-only assessment reacquires the
-registered `RootPin`, checks the exact indexed HOLD, reopens the exact
-operation-derived name with the fixture's independently remembered container
-identity, and checks both physical roles and their payloads against the
-registered Manual and Recovery bundles. Only observing the original tree at
-that checked retained leaf produces an absolute path and logical byte count.
+registered `RootPin`. The sealed witness digest must match both the single
+pending index entry and the canonical, validated HOLD intent. A legacy
+witness cannot corroborate an injected retention binding. A coordinated
+rewrite of both local records cannot change what the intact witness confirms.
+Nor can a local index reuse the witnessed digest and substitute a different
+slot: an absent or unverifiable retained HOLD leaves the entire root unknown
+rather than trusting the uncorroborated index key.
+The assessor derives the only candidate name from the verified operation
+and opens it against the witnessed device/inode and mount ID carried by HOLD.
+It checks both physical roles and their payloads against the registered
+Manual and Recovery bundles. Only observing the original tree at that
+checked retained leaf produces an absolute path and logical byte count.
 The count is the sum of regular file lengths from the bounded, same-mount,
 no-link verification walk, not disk allocation, an archive size or a guessed
-zero. These are observations under the lock, not proof of the syscall result
-or of durability. The container binding is remembered by the fixture only;
-it is not added to the HOLD format or reconstructed from a name on restart.
-There is no change to admission or release, no automatic cleanup, and no
-explicit retained-tree deletion operation in this increment.
+zero. These are observations under the cooperating-writer lock on the same
+boot and mounts, not proof of the syscall result or of durability. The binding
+is never reconstructed from a name. Missing or incompatible evidence means
+no report and no Start for the affected slot (or root if the scan is unknown).
+There is no release for `RetainedPending`, no automatic cleanup or explicit
+retained-tree deletion operation, and no change to legacy release or shipped
+admission in this increment.
 
 Three synthetic tests exercise successful native exchange and sync, a
 refused exchange wrapper and one that actually exchanges then returns an
@@ -535,15 +555,14 @@ before native live exchange (92); after successful native exchange but before
 either post-exchange parent sync (93); or after both post-exchange syncs
 return successfully to the child, without sending a Restore result to the
 parent (94). The unique statuses identify the cuts. While still holding the
-pin and before exchanging, the child checks both named trees and flushes one
-bounded line of fixture evidence to the redirected test log. The parent only
-parses it after the expected exit status. This in-test handoff carries the
-exact intent, retained container binding and HOLD identity/frame digest; it
-is not a durable witness and does not select the registration or infer the
-container identity from its name.
+pin and before exchanging, the child reads back the corroborated intent and
+checks both named trees. No intent or container binding is sent back through
+child output; the log is only for failed-invocation diagnostics.
 
-The parent reacquires the original registered `RootPin` and independently
-checks the witness, index, HOLD and both receipt-bound payloads. The first
+The parent knows the selected registration, operation key and original
+fixture tree. It reacquires the original registered `RootPin` and obtains
+the retention binding and role evidence only from the on-disk witness,
+index and HOLD, then checks both receipt-bound payloads. The first
 cut shows `OriginalLive` with no retained-old report; the latter two show
 `RestoredLive` with the verified absolute retained path and logical byte
 count. Discovery and both histories remain unchanged by the assessment or
@@ -551,6 +570,14 @@ the following Start attempts. Fresh manual and boot Start attempts both
 refuse the pending slot before Java lookup; checks after both attempts
 confirm the journals and tree identities and fixture bytes are unchanged.
 The earlier authenticated child still tests the legacy stage separately.
+Additional regressions cover the unchanged legacy encoding and invalid
+retention bindings. They also replace the container while preserving the
+genuine old tree and rewrite both local records with valid checksums, strip
+the binding, inject a different index slot with the original digest, and lose
+HOLD or corrupt, remove or roll back the witness tail.
+Those cases cannot report retention or admit Start. An ordinary witness
+rejects the injected retention binding, and the terminal retained witness
+blocks any later append or release.
 This is same-boot process-exit evidence, not power-loss durability,
 production restart registration, release or production Start wiring.
 

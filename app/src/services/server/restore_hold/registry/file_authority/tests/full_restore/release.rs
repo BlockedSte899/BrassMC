@@ -49,7 +49,9 @@ fn record_at(
         // The same RootPin is still owned by authority. No witness write
         // before local exclusive creation, sync of file/name and readback.
         let reference = registry
-            .publish_release(entry.clone(), |step| before(Location::Local, step))
+            .publish_release(authority, entry.clone(), |step| {
+                before(Location::Local, step)
+            })
             .map_err(|e| e.to_string())?;
         at(
             "acknowledge restore release",

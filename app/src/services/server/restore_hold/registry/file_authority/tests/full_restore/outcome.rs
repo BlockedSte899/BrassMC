@@ -22,9 +22,8 @@ pub(super) fn exact_intent(
     key: &Key,
 ) -> Observation<(Attestation, Intent)> {
     let attestation = registry.attestation(authority).map_err(|e| e.to_string())?;
-    let generation = attestation.generation().map_err(|e| e.to_string())?;
     let pending = registry
-        .inspect_generation(generation)
+        .inspect_attested(attestation)
         .map_err(|e| e.to_string())?;
     Registry::check_selection(authority).map_err(|e| e.to_string())?;
     let [only] = <[_; 1]>::try_from(pending).map_err(|_| NO_OPERATION)?;
@@ -96,6 +95,9 @@ pub(super) fn verify_locked(
     intent: &Intent,
     recheck_records: impl FnOnce() -> Observation<bool>,
 ) -> Observation<Observed> {
+    if intent.retention.is_some() {
+        return Err("legacy Restore assessment cannot release a retention HOLD".into());
+    }
     let base = Store::new(cwd).map_err(|e| e.to_string())?;
     let target = backups::Target::open(&base.anchored_dir().join(ROOT_DIR), &intent.key.slot)?;
     let live = authority.root.pin_live_for(&target)?;

@@ -112,6 +112,19 @@ struct Intent {
     staged_before: Object,
     source_receipt_sha256: [u8; DIGEST_LEN],
     recovery_receipt_sha256: [u8; DIGEST_LEN],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention: Option<RetentionBinding>,
+}
+
+/// Same-boot identity of the exact operation's private retention container.
+/// The relative name is derived from the operation UUID, never persisted here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetentionBinding {
+    pub(super) operation: Uuid,
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) mount: u64,
 }
 
 impl Intent {
@@ -122,6 +135,16 @@ impl Intent {
             || self.live_before.inode == 0
             || self.staged_before.inode == 0
         {
+            return Err(HoldError::InvalidIntent);
+        }
+        if self.retention.is_some_and(|binding| {
+            binding.operation != self.key.operation
+                || binding.device != self.live_before.device
+                || binding.inode == 0
+                || binding.inode == self.live_before.inode
+                || binding.inode == self.staged_before.inode
+                || binding.mount == 0
+        }) {
             return Err(HoldError::InvalidIntent);
         }
         Ok(())

@@ -54,6 +54,7 @@ pub(super) fn intent(p: &Path) -> Intent {
         staged_before: object("staged"),
         source_receipt_sha256: digest("source.receipt"),
         recovery_receipt_sha256: digest("recovery.receipt"),
+        retention: None,
     }
 }
 
@@ -63,6 +64,61 @@ pub(super) fn profile(p: &Path) -> File {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(p.join("profile"))
         .unwrap()
+}
+
+#[test]
+fn retention_binding_is_validated_and_legacy_hold_bytes_are_unchanged() {
+    let base = fixture();
+    let mut expected = intent(base.path());
+    let legacy = format!(
+        r#"{{"key":{},"live_before":{},"staged_before":{},"source_receipt_sha256":{},"recovery_receipt_sha256":{}}}"#,
+        serde_json::to_string(&expected.key).unwrap(),
+        serde_json::to_string(&expected.live_before).unwrap(),
+        serde_json::to_string(&expected.staged_before).unwrap(),
+        serde_json::to_string(&expected.source_receipt_sha256).unwrap(),
+        serde_json::to_string(&expected.recovery_receipt_sha256).unwrap(),
+    );
+    assert_eq!(expected.body().unwrap().as_slice(), legacy.as_bytes());
+    let dir = profile(base.path());
+    let store = Store::new(&dir).unwrap();
+    let binding = RetentionBinding {
+        operation: expected.key.operation,
+        device: expected.live_before.device,
+        inode: dir.metadata().unwrap().ino(),
+        mount: store.mount,
+    };
+    expected.retention = Some(binding);
+    store.persist(&expected).unwrap();
+    assert_eq!(store.read(&expected.key).unwrap(), expected);
+    for invalid in [
+        RetentionBinding {
+            operation: uuid(4),
+            ..binding
+        },
+        RetentionBinding {
+            device: binding.device ^ 1,
+            ..binding
+        },
+        RetentionBinding {
+            inode: expected.live_before.inode,
+            ..binding
+        },
+        RetentionBinding {
+            inode: expected.staged_before.inode,
+            ..binding
+        },
+        RetentionBinding {
+            inode: 0,
+            ..binding
+        },
+        RetentionBinding {
+            mount: 0,
+            ..binding
+        },
+    ] {
+        expected.retention = Some(invalid);
+        assert!(matches!(expected.body(), Err(HoldError::InvalidIntent)));
+    }
 }
 
 #[test]

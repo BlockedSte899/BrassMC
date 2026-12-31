@@ -209,8 +209,6 @@ impl Authority for Interrupted<'_, '_> {
     }
 }
 
-const CHILD_LOG_LIMIT: u64 = 16 * 1024;
-
 fn run_witness_child(command: &mut Command, fixture_dir: &Path) -> (ExitStatus, String) {
     // Keep diagnostics in the fixture, without a blocking pipe read or wait.
     let mut log = tempfile::NamedTempFile::new_in(fixture_dir).unwrap();
@@ -239,7 +237,7 @@ fn run_witness_child(command: &mut Command, fixture_dir: &Path) -> (ExitStatus, 
     let log = log.as_file_mut();
     log.rewind().unwrap();
     let mut bytes = Vec::new();
-    log.take(CHILD_LOG_LIMIT).read_to_end(&mut bytes).unwrap();
+    log.take(16 * 1024).read_to_end(&mut bytes).unwrap();
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 

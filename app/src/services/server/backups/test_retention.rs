@@ -6,13 +6,6 @@ pub(in crate::services::server) const EXCHANGE_UNKNOWN: &str =
 pub(in crate::services::server) const SYNC_UNKNOWN: &str =
     "Live exchange parent sync not acknowledged; neither tree was cleaned";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::services::server) struct Binding {
-    operation: Uuid,
-    container: ((u64, u64), u64),
-}
-
 fn name(operation: Uuid) -> OsString {
     format!(".new-job-retained-{}", operation.simple()).into()
 }
@@ -42,16 +35,19 @@ pub(super) fn sync_stage(
     stage: &WorkDir,
     leaf: &WorkDir,
     operation: Uuid,
-) -> Result<Binding> {
+) -> Result<RetentionBinding> {
     if stage.name != name(operation) {
         return Err(CHANGED.into());
     }
     check_layout(t, &stage.name, &stage.dir, &leaf.dir)?;
     io(stage.dir.0.sync_all())?; // publish the already-synced staged payload name
     io(t.base.0.sync_all())?; // publish the retention container name, before HOLD
-    Ok(Binding {
+    let (device, inode) = stage.dir.1;
+    Ok(RetentionBinding {
         operation,
-        container: (stage.dir.1, stage.dir.2),
+        device,
+        inode,
+        mount: stage.dir.2,
     })
 }
 
@@ -65,7 +61,7 @@ impl Pinned {
     pub(in crate::services::server) fn open(
         t: &Target,
         operation: Uuid,
-        binding: Binding,
+        binding: RetentionBinding,
     ) -> Result<Self> {
         if binding.operation != operation {
             return Err(CHANGED.into());
@@ -73,7 +69,7 @@ impl Pinned {
         let name = name(operation);
         let path = t.base.path().join(&name);
         let container = private_dir(&path)?.ok_or(CHANGED)?;
-        if (container.1, container.2) != binding.container {
+        if (container.1, container.2) != ((binding.device, binding.inode), binding.mount) {
             return Err(CHANGED.into());
         }
         store_child(&t.base, &container, &t.live, &path)?;
