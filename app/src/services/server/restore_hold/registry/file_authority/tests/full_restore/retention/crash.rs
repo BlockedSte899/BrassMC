@@ -60,6 +60,16 @@ fn child_cut(cwd: &File, phase: &str) {
     });
 }
 
+pub(super) fn interrupted(observed: Observed) -> Scenario {
+    let (phase, code) = match observed {
+        Observed::OriginalLive => (PRE_EXCHANGE, EXIT_PRE_EXCHANGE),
+        Observed::RestoredLive => (POST_EXCHANGE, EXIT_POST_EXCHANGE),
+    };
+    let scenario = Scenario::new();
+    run_restore_child(&scenario, ARGS, phase, code);
+    scenario
+}
+
 #[test]
 fn full_restore_retention_survives_exit_at_native_boundary() {
     if let Some((phase, cwd)) = child_fixture(ARGS, &[PRE_EXCHANGE, POST_EXCHANGE, POST_SYNC]) {

@@ -26,17 +26,18 @@ pub(super) struct ReleaseEntry {
 }
 
 impl Registry<'_> {
-    // Publish local evidence only. A successful readback here isn't a release.
+    // Publish local evidence only. Return the exact witness step still
+    // required for release, never permission to use the operation.
     pub(super) fn publish_release(
         &self,
         authority: &impl Authority,
+        approved: Attestation,
         entry: ReleaseEntry,
         before: impl FnMut(Before) -> io::Result<()>,
-    ) -> Result<ReleaseRef> {
-        // Only a legacy enrolled prefix may be released. In particular, the
-        // retained-pending witness cannot authorize even a local release leaf.
+    ) -> Result<Enrollment> {
         let attestation = self.attestation(authority)?;
-        if attestation.generation()? != entry.previous_generation {
+        if attestation != approved || attestation.pending_generation()? != entry.previous_generation
+        {
             return Err(HoldError::EnrollmentState);
         }
         if entry.previous_generation >= MAX_GENERATION {
@@ -58,10 +59,17 @@ impl Registry<'_> {
             &body,
             before,
         )?;
-        Ok(ReleaseRef {
+        let reference = ReleaseRef {
             generation,
             object,
             frame_sha256: Sha256::digest(frame).into(),
+        };
+        Ok(match attestation.enrollment {
+            Enrollment::RetainedPending { intent_digest } => Enrollment::RetainedReleased {
+                intent_digest,
+                reference,
+            },
+            _ => Enrollment::Released(reference),
         })
     }
 
@@ -71,11 +79,18 @@ impl Registry<'_> {
         &self,
         authority: &impl Authority,
     ) -> Result<Option<(ReleaseEntry, Intent)>> {
-        let Enrollment::Released(reference) = self.attestation(authority)?.enrollment else {
-            return Ok(None);
+        let (reference, retained_digest) = match self.attestation(authority)?.enrollment {
+            Enrollment::Released(reference) => (reference, None),
+            Enrollment::RetainedReleased {
+                intent_digest,
+                reference,
+            } => (reference, Some(intent_digest)),
+            _ => return Ok(None),
         };
         let generation = reference.generation;
-        if !(2..=MAX_GENERATION).contains(&generation) {
+        if !(2..=MAX_GENERATION).contains(&generation)
+            || (retained_digest.is_some() && generation != 2)
+        {
             return Err(HoldError::InvalidIndex);
         }
         let name = index_name(generation);
@@ -101,7 +116,7 @@ impl Registry<'_> {
         let [pending] = <[_; 1]>::try_from(self.inspect_prefix(
             entry.previous_generation,
             HashSet::from([name]),
-            None,
+            retained_digest,
         )?)
         .map_err(|_| HoldError::OperationConflict)?;
         let intent = pending.verified?;

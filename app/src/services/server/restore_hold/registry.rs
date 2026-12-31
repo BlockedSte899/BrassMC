@@ -49,14 +49,20 @@ enum Enrollment {
     UnusedGrant,
     Provisioning,
     Enrolled(u32),
-    // Terminal pending state for the first and only retention operation.
-    RetainedPending { intent_digest: [u8; DIGEST_LEN] },
+    // The first and only retention operation; only its exact release may follow.
+    RetainedPending {
+        intent_digest: [u8; DIGEST_LEN],
+    },
     Released(ReleaseRef),
+    RetainedReleased {
+        intent_digest: [u8; DIGEST_LEN],
+        reference: ReleaseRef,
+    },
 }
 
 impl Enrollment {
     fn terminal(self) -> bool {
-        matches!(self, Self::RetainedPending { .. } | Self::Released(_))
+        matches!(self, Self::Released(_) | Self::RetainedReleased { .. })
     }
 }
 
@@ -68,12 +74,18 @@ struct Attestation {
 }
 
 impl Attestation {
-    // RetainedPending is readable through its own digest-bound path. It is
-    // not an ordinary generation from which to append or publish a release.
+    // RetainedPending is not an ordinary generation from which to append.
     fn generation(self) -> Result<u32> {
         match self.enrollment {
             Enrollment::Enrolled(generation) => Ok(generation),
             _ => Err(HoldError::EnrollmentState),
+        }
+    }
+
+    fn pending_generation(self) -> Result<u32> {
+        match self.enrollment {
+            Enrollment::RetainedPending { .. } => Ok(1),
+            _ => self.generation(),
         }
     }
 }
@@ -190,11 +202,15 @@ impl<'a> Registry<'a> {
         if attestation.binding != self.binding {
             return Err(HoldError::WrongBinding);
         }
-        let (generation, retained_digest) = match attestation.enrollment {
-            Enrollment::RetainedPending { intent_digest } => (1, Some(intent_digest)),
-            _ => (attestation.generation()?, None),
+        let retained_digest = match attestation.enrollment {
+            Enrollment::RetainedPending { intent_digest } => Some(intent_digest),
+            _ => None,
         };
-        self.inspect_prefix(generation, HashSet::new(), retained_digest)
+        self.inspect_prefix(
+            attestation.pending_generation()?,
+            HashSet::new(),
+            retained_digest,
+        )
     }
 
     fn inspect_prefix(

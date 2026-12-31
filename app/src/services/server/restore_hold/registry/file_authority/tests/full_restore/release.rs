@@ -8,25 +8,26 @@ use crate::services::server::{
     },
 };
 
-const CHANGED: &str = "Restore release approval no longer matches the verified assessment";
+pub(super) const CHANGED: &str =
+    "Restore release approval no longer matches the verified assessment";
 
 /// Test operator's affirmative decision for this exact witnessed assessment,
 /// not a side effect of reading either journal or verifying the two trees.
-struct Approval(outcome::Assessment);
+pub(super) struct Approval(outcome::Assessment);
 
 impl Approval {
-    fn approve(reviewed: outcome::Assessment) -> Self {
+    pub(super) fn approve(reviewed: outcome::Assessment) -> Self {
         Self(reviewed)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Location {
+pub(super) enum Location {
     Local,
     Witness(Part),
 }
 
-fn record_at(
+pub(super) fn record_at(
     scenario: &Scenario,
     approval: &Approval,
     mut before: impl FnMut(Location, Before) -> io::Result<()>,
@@ -37,7 +38,10 @@ fn record_at(
             return Err(CHANGED.into());
         }
         let entry = ReleaseEntry {
-            previous_generation: fresh.attestation.generation().map_err(|e| e.to_string())?,
+            previous_generation: fresh
+                .attestation
+                .pending_generation()
+                .map_err(|e| e.to_string())?,
             hold: ExpectedHold {
                 key: fresh.intent.key.clone(),
                 intent_digest: Sha256::digest(fresh.intent.body().map_err(|e| e.to_string())?)
@@ -48,18 +52,16 @@ fn record_at(
         Registry::check_selection(authority).map_err(|e| e.to_string())?;
         // The same RootPin is still owned by authority. No witness write
         // before local exclusive creation, sync of file/name and readback.
-        let reference = registry
-            .publish_release(authority, entry.clone(), |step| {
+        let next = registry
+            .publish_release(authority, fresh.attestation, entry.clone(), |step| {
                 before(Location::Local, step)
             })
             .map_err(|e| e.to_string())?;
         at(
             "acknowledge restore release",
-            authority.transition_at(
-                fresh.attestation,
-                Enrollment::Released(reference),
-                |p, s| before(Location::Witness(p), s),
-            ),
+            authority.transition_at(fresh.attestation, next, |p, s| {
+                before(Location::Witness(p), s)
+            }),
         )
         .map_err(|e| e.to_string())?;
         // Never reinterpret a failed transition as a successful release call.
@@ -91,7 +93,7 @@ pub(super) fn admit(
     if entry.hold.key.slot != slot {
         return Err("Restore release does not cover the selected slot".into());
     }
-    let observed = outcome::verify_locked(cwd, authority, &intent, || {
+    let (observed, _) = outcome::verify_locked(cwd, authority, &intent, || {
         Ok(read()?.is_some_and(|(next, selected)| next == entry && selected == intent))
     })?;
     if observed != entry.observed {
@@ -320,8 +322,7 @@ async fn start_requires_exact_release_and_retained_evidence() {
     assert!(!entry.exists());
 }
 
-#[tokio::test]
-async fn release_errors_do_not_acknowledge_or_resume_publication() {
+pub(super) async fn assert_release_errors(fixture: impl Fn() -> Scenario) {
     const FAILED: &str = "fixture lost release acknowledgment";
     for (location, step) in [
         (Location::Local, Before::WriteBody),
@@ -329,7 +330,7 @@ async fn release_errors_do_not_acknowledge_or_resume_publication() {
         (Location::Witness(Part::State), Before::Readback),
         (Location::Witness(Part::Seal), Before::Readback),
     ] {
-        let scenario = interrupted(BEFORE, EXITED_BEFORE);
+        let scenario = fixture();
         let f = &scenario.fixture;
         let witness = f.witness_path();
         let old_witness = leaves(&witness);
@@ -354,11 +355,18 @@ async fn release_errors_do_not_acknowledge_or_resume_publication() {
                     // Both files currently corroborate the reference; only a
                     // fresh inspection and assessment can use that evidence.
                     start::assert_released(&scenario).await;
-                    let seq = sequence(Enrollment::Enrolled(2)).unwrap();
+                    let confirmed = f.witness(&open_dir(&witness)).current().unwrap();
+                    assert!(confirmed.enrollment.terminal());
+                    let seq = sequence(confirmed.enrollment).unwrap();
                     fs::remove_file(witness.join(seal_name(seq))).unwrap();
                 }
                 start::assert_unknown(&scenario, blocked).await;
             }
         }
     }
+}
+
+#[tokio::test]
+async fn release_errors_do_not_acknowledge_or_resume_publication() {
+    assert_release_errors(|| interrupted(BEFORE, EXITED_BEFORE)).await;
 }

@@ -242,6 +242,22 @@ pub(super) async fn assert_release_lost_at_lookup(scenario: &Scenario, path: Pat
     .await;
 }
 
+pub(super) async fn assert_evidence_lost_at_lookup(
+    scenario: &Scenario,
+    boot: bool,
+    path: PathBuf,
+    reason: &str,
+) {
+    let expected = format!("{UNKNOWN}{reason}");
+    assert_attempt(
+        &scenario.fixture,
+        boot,
+        End::BeforeSpawn(&expected),
+        Some(path),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn full_restore_start_requires_registered_disk_evidence() {
     let scenario = Scenario::new();

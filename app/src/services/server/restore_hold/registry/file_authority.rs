@@ -167,7 +167,7 @@ impl<'a> FileAuthority<'a> {
         }
         // Requiring exactly two distinct expected names for each step rejects
         // gaps, orphan leaves and unrelated objects; do not pick a high name.
-        let mut current = None;
+        let mut current: Option<State> = None;
         for seq in 0..leaves / 2 {
             let (frame, object) = self.store.read_bytes(&dir.join(state_name(seq)))?;
             let state: State = decode(&frame, STATE_HEADER)?;
@@ -177,14 +177,19 @@ impl<'a> FileAuthority<'a> {
             if state.write_id.is_nil() || sequence(state.attestation.enrollment) != Some(seq) {
                 return Err(HoldError::EnrollmentState);
             }
-            if state.attestation.enrollment.terminal() && seq + 1 != leaves / 2 {
-                return Err(HoldError::EnrollmentState);
-            }
             let (raw, _) = self.store.read_bytes(&dir.join(seal_name(seq)))?;
             if decode::<Seal>(&raw, SEAL_HEADER)?
                 != Seal::for_state(self.binding, seq, object, &frame)
             {
                 return Err(HoldError::UntrustedStorage);
+            }
+            if current.as_ref().is_some_and(|previous| {
+                !next_step(
+                    previous.attestation.enrollment,
+                    state.attestation.enrollment,
+                )
+            }) {
+                return Err(HoldError::EnrollmentState);
             }
             current = Some(state);
         }
@@ -200,10 +205,7 @@ impl<'a> FileAuthority<'a> {
         before: impl FnMut(Part, Before) -> io::Result<()>,
     ) -> io::Result<()> {
         let current = self.observe().map_err(witness_io)?;
-        if current.attestation != expected
-            || current.attestation.enrollment.terminal()
-            || sequence(current.attestation.enrollment).map(|seq| seq + 1) != sequence(next)
-        {
+        if current.attestation != expected || !next_step(current.attestation.enrollment, next) {
             return Err(io::Error::other(
                 "stale or illegal restore witness transition",
             ));
@@ -275,7 +277,33 @@ fn sequence(enrollment: Enrollment) -> Option<u32> {
         Enrollment::Released(r) if (2..=MAX_GENERATION).contains(&r.generation) => {
             Some(r.generation + 2)
         }
-        Enrollment::Enrolled(_) | Enrollment::Released(_) => None,
+        Enrollment::RetainedReleased { reference, .. } if reference.generation == 2 => Some(4),
+        Enrollment::Enrolled(_) | Enrollment::Released(_) | Enrollment::RetainedReleased { .. } => {
+            None
+        }
+    }
+}
+
+/// Check the link as well as the sequence number, on both publication and
+/// replay. A separately valid seal cannot give a release the wrong predecessor.
+fn next_step(previous: Enrollment, next: Enrollment) -> bool {
+    if previous.terminal()
+        || !sequence(previous)
+            .zip(sequence(next))
+            .is_some_and(|(from, to)| from + 1 == to)
+    {
+        return false;
+    }
+    match (previous, next) {
+        (
+            Enrollment::RetainedPending { intent_digest },
+            Enrollment::RetainedReleased {
+                intent_digest: released,
+                ..
+            },
+        ) => intent_digest == released,
+        (Enrollment::RetainedPending { .. }, _) | (_, Enrollment::RetainedReleased { .. }) => false,
+        _ => true,
     }
 }
 

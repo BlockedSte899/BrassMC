@@ -1,9 +1,11 @@
 use super::*;
-use crate::services::server::{manager::BACKUP_STORE, restore_hold::hold_name};
+use crate::services::server::{
+    backups::test_retention::Pinned, manager::BACKUP_STORE, restore_hold::hold_name,
+};
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
 pub(super) const NO_RETAINED_TREE: &str = "no retained Restore tree";
-const WRONG_ROLES: &str = "Restore tree identities/placement do not match HOLD";
+pub(super) const WRONG_ROLES: &str = "Restore tree identities/placement do not match HOLD";
 const NO_OPERATION: &str = "no exact registered Restore operation";
 const TREE_DIFFERS: &str = "tree differs from registered Restore payload";
 
@@ -15,6 +17,26 @@ pub(super) struct Assessment {
 }
 
 pub(super) type Observation<T> = std::result::Result<T, String>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RetainedOld {
+    pub(super) absolute_path: PathBuf,
+    pub(super) logical_bytes: u64,
+}
+
+enum RetainedTree {
+    Legacy(File),
+    Bound(Pinned),
+}
+
+impl RetainedTree {
+    fn tree(&self) -> &File {
+        match self {
+            Self::Legacy(tree) => tree,
+            Self::Bound(pinned) => pinned.tree(),
+        }
+    }
+}
 
 pub(super) fn exact_intent(
     registry: &Registry<'_>,
@@ -33,11 +55,11 @@ pub(super) fn exact_intent(
     Ok((attestation, only.verified.map_err(|e| e.to_string())?))
 }
 
-pub(super) fn id(tree: &File) -> Observation<Object> {
+fn id(tree: &File) -> Observation<Object> {
     Ok(Object::from(&tree.metadata().map_err(|e| e.to_string())?))
 }
 
-pub(super) fn registered_pair(bundles: &[Entry]) -> Observation<(&Entry, &Entry)> {
+fn registered_pair(bundles: &[Entry]) -> Observation<(&Entry, &Entry)> {
     match bundles {
         [a, b] if (a.kind(), b.kind()) == (Kind::Manual, Kind::Recovery) => Ok((a, b)),
         [a, b] if (a.kind(), b.kind()) == (Kind::Recovery, Kind::Manual) => Ok((b, a)),
@@ -76,7 +98,7 @@ pub(super) fn assess_held(
     key: &Key,
 ) -> Observation<Assessment> {
     let (attestation, intent) = exact_intent(registry, authority, key)?;
-    let observed = verify_locked(cwd, authority, &intent, || {
+    let (observed, _) = verify_locked(cwd, authority, &intent, || {
         let (current, selected) = exact_intent(registry, authority, key)?;
         Ok(current == attestation && selected == intent)
     })?;
@@ -94,10 +116,7 @@ pub(super) fn verify_locked(
     authority: &FileAuthority<'_>,
     intent: &Intent,
     recheck_records: impl FnOnce() -> Observation<bool>,
-) -> Observation<Observed> {
-    if intent.retention.is_some() {
-        return Err("legacy Restore assessment cannot release a retention HOLD".into());
-    }
+) -> Observation<(Observed, Option<RetainedOld>)> {
     let base = Store::new(cwd).map_err(|e| e.to_string())?;
     let target = backups::Target::open(&base.anchored_dir().join(ROOT_DIR), &intent.key.slot)?;
     let live = authority.root.pin_live_for(&target)?;
@@ -107,28 +126,49 @@ pub(super) fn verify_locked(
     let (_, bundles) = backups::load(&target)?;
     let (source, recovery) = registered_pair(&bundles)?;
 
-    let retained = test_exchange::retained_stage(&target)?.ok_or(NO_RETAINED_TREE)?;
-    let positions = (id(&live)?, id(&retained)?);
+    let retained = match intent.retention {
+        Some(binding) => RetainedTree::Bound(Pinned::open(&target, intent.key.operation, binding)?),
+        None => {
+            RetainedTree::Legacy(test_exchange::retained_stage(&target)?.ok_or(NO_RETAINED_TREE)?)
+        }
+    };
+    let positions = (id(&live)?, id(retained.tree())?);
     let roles = (intent.live_before, intent.staged_before);
     let (observed, original, restored) = if positions == roles {
-        (Observed::OriginalLive, &live, &retained)
+        (Observed::OriginalLive, &live, retained.tree())
     } else if positions == (roles.1, roles.0) {
-        (Observed::RestoredLive, &retained, &live)
+        (Observed::RestoredLive, retained.tree(), &live)
     } else {
         return Err(WRONG_ROLES.into());
     };
     test_exchange::verify_tree(&target, source, intent.source_receipt_sha256, restored)?;
-    test_exchange::verify_tree(&target, recovery, intent.recovery_receipt_sha256, original)?;
+    let logical_bytes =
+        test_exchange::verify_tree(&target, recovery, intent.recovery_receipt_sha256, original)?;
 
     // Confirm the operation and placements under the original RootPin before
     // returning. This is not an atomic fence against uncooperative writers.
     let same_records = recheck_records()?;
     let named_live = authority.root.pin_live_for(&target)?;
-    let named_retained = test_exchange::retained_stage(&target)?.ok_or(NO_RETAINED_TREE)?;
-    if !same_records || (id(&named_live)?, id(&named_retained)?) != positions {
+    if !same_records || id(&named_live)? != positions.0 {
         return Err(WRONG_ROLES.into());
     }
-    Ok(observed)
+    let report = match retained {
+        RetainedTree::Bound(pinned) => {
+            let absolute_path = pinned.checked_path(&target)?;
+            (observed == Observed::RestoredLive).then_some(RetainedOld {
+                absolute_path,
+                logical_bytes,
+            })
+        }
+        RetainedTree::Legacy(_) => {
+            let named_retained = test_exchange::retained_stage(&target)?.ok_or(NO_RETAINED_TREE)?;
+            if id(&named_retained)? != positions.1 {
+                return Err(WRONG_ROLES.into());
+            }
+            None
+        }
+    };
+    Ok((observed, report))
 }
 
 pub(super) fn edit_in_place(path: &Path, patch: impl FnOnce(&mut Vec<u8>), check: impl FnOnce()) {

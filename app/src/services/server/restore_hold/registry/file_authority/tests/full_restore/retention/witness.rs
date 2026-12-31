@@ -31,7 +31,7 @@ fn rewrite_frame(path: &Path, header: &[u8], body: &[u8]) {
 
 // Deliberate fixture corruption: change both local records coherently, without
 // access to the sealed witness. These are still valid files and checksums.
-fn rewrite_local_pair(scenario: &Scenario, intent: &Intent) {
+pub(super) fn rewrite_local_pair(scenario: &Scenario, intent: &Intent) {
     with_journals(&scenario.fixture, |_, registry, _| {
         let body = intent.body().unwrap();
         let index = registry
@@ -80,18 +80,22 @@ async fn full_restore_retention_witness_refuses_local_rewrite_and_lost_evidence(
             registry.prepare(authority, &next),
             Err(HoldError::EnrollmentState)
         ));
-        let terminal = authority.current().unwrap();
+        let pending = authority.current().unwrap();
         assert!(authority
-            .transition(terminal, Enrollment::Enrolled(2))
+            .transition(pending, Enrollment::Enrolled(2))
             .is_err());
+        let mut different = expected_hold(&prepared.intent);
+        different.intent_digest[0] ^= 1;
         let entry = ReleaseEntry {
             previous_generation: 1,
-            hold: expected_hold(&prepared.intent),
+            hold: different,
             observed: Observed::RestoredLive,
         };
         assert!(matches!(
-            registry.publish_release(authority, entry, |_| panic!("wrote retained release")),
-            Err(HoldError::EnrollmentState)
+            registry.publish_release(authority, pending, entry, |_| panic!(
+                "wrote mismatched release"
+            )),
+            Err(HoldError::OperationConflict)
         ));
         assert!(registry.inspect_release(authority).unwrap().is_none());
         Ok(())

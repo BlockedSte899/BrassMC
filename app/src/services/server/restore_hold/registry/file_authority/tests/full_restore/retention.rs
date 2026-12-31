@@ -1,5 +1,8 @@
 use super::{
-    outcome::{edit_in_place, exact_intent, id, registered_pair, with_journals, Observation},
+    outcome::{
+        edit_in_place, exact_intent, verify_locked, with_journals, Observation, RetainedOld,
+        WRONG_ROLES,
+    },
     *,
 };
 use crate::services::{
@@ -15,56 +18,18 @@ use std::ffi::OsString;
 use test_retention::{Fault, Pinned, EXCHANGE_UNKNOWN, SYNC_UNKNOWN};
 
 mod crash;
+mod released;
 mod witness;
 
-const WRONG_ROLES: &str = "retention tree identities/placement do not match HOLD";
 const NO_RETENTION: &str = "no independently confirmed retained Restore binding";
-
-#[derive(Debug, PartialEq, Eq)]
-struct RetainedOld {
-    absolute_path: PathBuf,
-    logical_bytes: u64,
-}
 
 fn observe(scenario: &Scenario, key: &Key) -> Observation<(Observed, Option<RetainedOld>)> {
     with_journals(&scenario.fixture, |cwd, registry, authority| {
         let (attestation, intent) = exact_retention(registry, authority, key)?;
-        let binding = intent.retention.ok_or(NO_RETENTION)?;
-        let fixture = Store::new(cwd).map_err(|e| e.to_string())?;
-        let target = backups::Target::open(&fixture.anchored_dir().join(ROOT_DIR), &key.slot)?;
-        let live = authority.root.pin_live_for(&target)?;
-        let retained = Pinned::open(&target, key.operation, binding)?;
-        let positions = (id(&live)?, id(retained.tree())?);
-        let roles = (intent.live_before, intent.staged_before);
-        let (observed, original, restored) = if positions == roles {
-            (Observed::OriginalLive, &live, retained.tree())
-        } else if positions == (roles.1, roles.0) {
-            (Observed::RestoredLive, retained.tree(), &live)
-        } else {
-            return Err(WRONG_ROLES.into());
-        };
-        let (_, bundles) = backups::load(&target)?;
-        let (source, recovery) = registered_pair(&bundles)?;
-        test_exchange::verify_tree(&target, source, intent.source_receipt_sha256, restored)?;
-        let logical_bytes = test_exchange::verify_tree(
-            &target,
-            recovery,
-            intent.recovery_receipt_sha256,
-            original,
-        )?;
-        if exact_retention(registry, authority, key)? != (attestation, intent)
-            || id(&authority.root.pin_live_for(&target)?)? != positions.0
-        {
-            return Err(WRONG_ROLES.into());
-        }
-        let absolute_path = retained.checked_path(&target)?;
-        Ok((
-            observed,
-            (observed == Observed::RestoredLive).then_some(RetainedOld {
-                absolute_path,
-                logical_bytes,
-            }),
-        ))
+        verify_locked(cwd, authority, &intent, || {
+            let (current, selected) = exact_retention(registry, authority, key)?;
+            Ok(current == attestation && selected == intent)
+        })
     })
 }
 

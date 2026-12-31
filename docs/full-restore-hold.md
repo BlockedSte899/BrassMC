@@ -108,7 +108,7 @@ provisioning and appending have different acknowledgment rules:
    acknowledges that exact intent. For the retained operation, advance only
    from `Enrolled(0)` to `RetainedPending` at generation 1: the witness must
    seal the canonical intent digest before either local write. The component
-   never executes an exchange or cleanup. A legacy release is distinct from
+   never executes an exchange or cleanup. An explicit release is distinct from
    HOLD preparation and uses the opposite ordering: local publication and
    readback before witness confirmation.
 
@@ -157,12 +157,14 @@ generation if the authority enforces the compare-and-advance contract.
   objects; missing, malformed or mismatched evidence fails closed.
   Transitions compare the full attestation and may only advance
    `UnusedGrant → Provisioning → Enrolled(0) → Enrolled(1) → … → Enrolled(128)`.
-   The retention fixture instead advances `Enrolled(0)` to terminal
-   `RetainedPending`, bound to the exact intent digest, with no transition
-   out of that phase (including release).
-   The explicit release fixture may instead advance an enrolled generation
-  to terminal `Released` at the next generation, with the device/inode and
-  frame digest of the verified release entry in the sealed state.
+  The retention fixture instead advances `Enrolled(0)` to `RetainedPending`
+  at generation 1, bound to the exact intent digest. Its only successor is
+  `RetainedReleased` at generation 2 with the same digest. The legacy release
+  instead advances a regular enrolled generation to `Released` at the next
+  generation. Both release states are terminal and seal the device/inode
+  and frame digest of the verified release entry. The writer and reader
+  enforce the predecessor and digest link; individually valid state/seal
+  pairs in a different sequence do not authorize release.
   There is no overwrite, repair, reuse of an interrupted leaf or automatic cleanup.
 - The seal is not even created until the state file **and its directory**
   have synced successfully and exact bytes and object have passed readback.
@@ -427,15 +429,20 @@ alone conveys no authorization. Release reopens the registered journals and
 acquires a fresh exclusive `RootPin`. Under **that same pin** it repeats the
 assessment and requires the same registration, witnessed generation, exact
 key and intent (including both receipt digests and tree identities), and
-`OriginalLive` or `RestoredLive` placement. Unknown or changed evidence means
-no write. Approval is not a production user interaction or a persisted grant.
+`OriginalLive` or `RestoredLive` placement. For a retained intent, the
+assessment checks the sealed intent digest, exact slot and operation-derived
+container identity/mount in addition to both tree roles and receipts. Unknown
+or changed evidence means no write. Approval is not a production user
+interaction or a persisted grant.
 
 Under the uninterrupted fence, release exclusively creates a separate entry
 at the next index generation, recording the previous generation, exact key,
 canonical intent digest and approved placement. It syncs the file and directory
 and reads back the exact frame and device/inode **before** asking the independent
-witness to compare-and-advance. The witness seals a terminal reference to that
-generation, object and frame digest. The original HOLD and prior index/witness
+witness to compare-and-advance. The retained release reuses the same local
+release entry format. Its terminal reference must follow the matching sealed
+`RetainedPending`; a legacy `Released` reference cannot follow or clear it.
+The original HOLD and prior index/witness
 entries, both trees and their receipts are retained. Nothing launches, rolls
 back, retries Restore or does cleanup. This fixture supports exactly one
 operation and one terminal release; it does not reopen a slot for new operations.
@@ -453,12 +460,15 @@ Only the exact selected slot can use this reference in the per-manager test
 Start gate. Both before Java lookup and immediately before the spawn sentinel,
 the gate verifies the witness, full index prefix, immutable HOLD and both
 trees against the two receipts, including that the approved placement still
-matches. The ordinary HOLD reader cannot interpret a release as an empty
+matches. It selects the retained or legacy layout from the verified intent,
+not from names present on disk. A retained release always requires both the
+original sealed intent digest and the release frame and object. The ordinary
+HOLD reader cannot interpret a release as an empty
 registry. The gate never uses the previous call's acknowledgment or an
 in-memory cleared flag as evidence. None of this establishes power-loss
 durability, reboot-stable identity, or protection against hostile rollback.
 
-Four Linux regressions cover both approved outcomes, independently reopened
+Four legacy Linux regressions cover both approved outcomes, independently reopened
 manual and boot Start attempts, refusal after stale approval, same-inode data
 edits or a verified role swap, and loss of the original HOLD, release entry,
 retained tree or either receipt.
@@ -467,6 +477,18 @@ bytes or replacement of the witnessed object, release-entry loss between
 checks, local partial writes and readback errors, and witness state/seal
 readback errors. The latter distinguishes an unsealed state from a fresh
 corroborated read after a lost final reply.
+
+Five retained-release tests separately approve each placement left by
+authenticated child exit and exercise the real manual and boot entry points
+through the pre-spawn sentinel. They reject changed payload, placement or
+container before release, and reject a legacy successor, changed digest
+or ordinary predecessor even when independently shaped state/seal pairs
+are present. They also cover lost HOLD, binding, release entry, retained
+tree or either receipt, a changed file mode or placement after release,
+and retained payload loss between the two admission checks. Local and
+witness publication fault cases share the legacy matrix: orphan/unsealed
+evidence blocks; a fresh explicit Start can use a matching state and seal
+after a lost final reply but the failed release call is not acknowledged.
 
 Two Linux admission controls use the same opted-in metadata and jar path:
 
@@ -535,9 +557,9 @@ zero. These are observations under the cooperating-writer lock on the same
 boot and mounts, not proof of the syscall result or of durability. The binding
 is never reconstructed from a name. Missing or incompatible evidence means
 no report and no Start for the affected slot (or root if the scan is unknown).
-There is no release for `RetainedPending`, no automatic cleanup or explicit
-retained-tree deletion operation, and no change to legacy release or shipped
-admission in this increment.
+Only the separately approved and witnessed fixture release can permit a
+later Start check. There is no automatic cleanup or explicit retained-tree
+deletion operation, and no change to legacy bytes or shipped admission.
 
 Three synthetic tests exercise successful native exchange and sync, a
 refused exchange wrapper and one that actually exchanges then returns an
@@ -576,10 +598,10 @@ genuine old tree and rewrite both local records with valid checksums, strip
 the binding, inject a different index slot with the original digest, and lose
 HOLD or corrupt, remove or roll back the witness tail.
 Those cases cannot report retention or admit Start. An ordinary witness
-rejects the injected retention binding, and the terminal retained witness
-blocks any later append or release.
+rejects the injected retention binding. A retained witness blocks new appends
+and does not allow any release other than the exact approved transition above.
 This is same-boot process-exit evidence, not power-loss durability,
-production restart registration, release or production Start wiring.
+production restart registration, or production release or Start wiring.
 
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new
