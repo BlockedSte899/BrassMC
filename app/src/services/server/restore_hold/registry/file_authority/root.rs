@@ -20,8 +20,7 @@ pub(super) struct PhysicalRoot {
 }
 
 pub(super) struct RootPin {
-    // Fresh open file description. Only this pin owns the locked descriptor;
-    // there is no explicit unlock or way to hand out or duplicate that FD.
+    // Fresh open file description. The owning descriptor stays private.
     dir: File,
     parent: File,
     anchor: Object,
@@ -32,11 +31,14 @@ pub(super) struct RootPin {
 impl RootPin {
     /// Exclusively lock one exact child of a separately trusted private parent.
     /// The caller still owns the selection and placement of external storage.
-    /// Closing this pin releases the lock on this object, not on its name.
+    /// Dropping this pin unlocks the physical object, not its name.
     pub(super) fn open(anchor: &File, leaf: &str) -> Result<Self> {
         let parent = Store::new(anchor)?;
         let dir = pin_child(&parent, leaf)?;
         let directory = Object::from(&at("stat candidate servers root", dir.metadata())?);
+        let parent = at("retain trusted servers-root parent", anchor.try_clone())?;
+        let anchor = Object::from(&at("stat trusted servers-root parent", parent.metadata())?);
+        let leaf = leaf.to_owned();
         match dir.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(HoldError::RootBusy),
@@ -46,9 +48,9 @@ impl RootPin {
         }
         let pin = Self {
             dir,
-            parent: at("retain trusted servers-root parent", anchor.try_clone())?,
-            anchor: Object::from(&at("stat trusted servers-root parent", anchor.metadata())?),
-            leaf: leaf.into(),
+            parent,
+            anchor,
+            leaf,
             directory,
         };
         pin.check_selection()?;
@@ -129,6 +131,14 @@ impl RootPin {
     }
 }
 
+impl Drop for RootPin {
+    fn drop(&mut self) {
+        // Closing alone waits for all duplicates of this open file description,
+        // including a descriptor temporarily inherited between fork and exec.
+        let _ = self.dir.unlock();
+    }
+}
+
 /// Deliberately narrower than path resolution through settings, and never
 /// follows a symlink or permits a mount traversal. Walk trusted parents
 /// one component at a time before calling this on the configured leaf.
@@ -152,4 +162,32 @@ pub(super) fn pin_child(parent: &Store<'_>, leaf: &str) -> Result<File> {
         return Err(HoldError::UntrustedStorage);
     }
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn dropping_root_pin_unlocks_even_with_a_live_descriptor_duplicate() {
+        let base = tempfile::tempdir().unwrap();
+        fs::set_permissions(base.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(base.path().join("servers"))
+            .unwrap();
+        let parent = File::open(base.path()).unwrap();
+        let open = || RootPin::open(&parent, "servers");
+
+        let owner = open().unwrap();
+        let inherited = owner.dir.try_clone().unwrap();
+        assert!(matches!(open(), Err(HoldError::RootBusy)));
+
+        drop(owner);
+        let next = open().expect("a live duplicate must not outlast the owner's lock");
+        drop(inherited);
+        assert!(matches!(open(), Err(HoldError::RootBusy)));
+        drop(next);
+    }
 }

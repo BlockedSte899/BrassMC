@@ -205,9 +205,12 @@ descriptor and `FileAuthority` owns that pin through registration checks,
 marker and witness publication, and registry initialization, inspection and
 intent preparation or explicit fixture release, including journal sync and
 readback.
-Use a fresh pin for a new inspection or transaction. Closing the owner (or
-exiting the process) releases only the lock, not any persistent HOLD. Distinct
-physical roots can be used concurrently; this is not a profile-wide lock.
+Use a fresh pin for a new inspection or transaction. Normal drop explicitly
+unlocks before closing, so a duplicate inherited by a concurrent fork does
+not prolong the lock until exec. Close-on-exec applies at successful exec, not
+at fork. On abrupt exit without drop, the lock lasts until the last descriptor
+for that open file description closes. Neither path clears persistent HOLD.
+Distinct physical roots can be used concurrently; this is not a profile-wide lock.
 
 The pin keeps the trusted parent handle. It reopens the exact leaf after
 acquisition and rechecks selection before marker and journal publication and
@@ -286,6 +289,10 @@ HOLDs, orphans, wrong parent/binding, stale/copied/gapped generations, invalid
 frames and unsafe file objects, same-bytes readback substitution, failures
 injected at each index/HOLD write boundary, and loss of the independent
 advance acknowledgment with the directory unchanged.
+
+A focused root-lock test keeps a descriptor duplicate alive across owner drop,
+without a child or timing dependency. A fresh open is blocked before drop and
+succeeds after it; closing the old duplicate does not unlock the fresh pin.
 
 Fifteen file-backed authority tests use two external on-disk namespaces and
 independently reopened handles. A child independently opens the same root while
