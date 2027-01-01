@@ -9,7 +9,7 @@ use crate::services::{
     server::{export, manager},
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-fn archive(entries: Vec<(&str, Vec<u8>)>) -> tempfile::NamedTempFile {
+pub(crate) fn archive(entries: Vec<(&str, Vec<u8>)>) -> tempfile::NamedTempFile {
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
     {
         let mut w = zip::ZipWriter::new(tmp.as_file_mut());

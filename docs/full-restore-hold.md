@@ -644,11 +644,62 @@ fixture copies on both tracks. With HOLD or unknown evidence, neither tick
 creates or prunes a copy; the fixture compares the server tree, both histories
 and journal bytes before and after.
 
-No shipped HOLD or mutation probe is enabled. This does not cover direct
-mutators that bypass `runtime::reserve`, settings or enrollment changes,
-GUI Kill, scheduler execution, or writers outside the cooperating fixture
-such as long-lived Java children. Same-boot fixture only; no power-loss or
-production restart guarantee.
+### Provisioning admission (Linux fixture only)
+
+Real Create and Import share a root-only check on the same per-manager
+mutation probe. There is no exact destination yet: the existing publication
+loop can select a suffix. The check therefore requires an independently
+verified empty registry and refuses even an unrelated pending slot. A
+release is still Start-only. Under the existing settings/configuration
+admission, a blocking worker corroborates the selected root against the
+fixture's independently retained directory identity and mount before taking
+the nonblocking `RootPin`, then verifies the registered witness and index.
+It does not enroll a root or lock a same-spelling substitute. A denial comes
+before the `new-job` operation reservation, package inspection, stage
+creation or core I/O. The pre-existing shutdown job registration remains
+unchanged and is released on denial.
+
+The detached worker holds `Admission` during import inspection. It moves
+that owner into the staging allocation worker and groups it with the
+temporary directory from creation through finalization and native
+no-clobber publication. For a known temporary directory, the cleanup attempt
+finishes before the owner releases admission, including when a worker returns
+an error. This does not change the production cancellation rules.
+
+The guarded variant independently pins the original private, same-mount
+staging directory without following links. It compares both the root and
+the named staging leaf with the pinned objects before finalization,
+before writing metadata, and immediately before each rename attempt.
+Direct finalization and metadata writes enter through the pinned staging
+directory; the Velocity config helper resolves it back to a pathname.
+An uncertain root or staging name permanently disarms pathname cleanup and
+leaves the occupants untouched. These are point-in-time checks under a
+cooperating-writer lock, not a pathname compare-and-swap; earlier package
+extraction, download and installer interfaces still take paths, and
+standalone GUI pack preview does not enter the provisioning gate.
+
+Six synthetic tests exercise the real Create and Import entry points.
+They refuse both before work on a retained HOLD after authenticated child
+exit, on its separately witnessed release, and on missing witness evidence.
+They check no stage events or backend calls, no changed fixture bytes and
+no leftover jobs or operations. Clean cases materialize an embedded pack
+and publish a new server with a suffix without overwriting the occupied
+slot. The latter aborts the async caller at the fake installer gate;
+the detached job still owns the lock and reaches publication, while a
+second manager's Import is refused without inspecting its package. At the
+`publishing` checkpoint, separate tests replace only the stage or replace
+the root with a foreign stage at the same name; both must leave the original
+and replacement identities and bytes intact without publishing. A fresh
+request will not lock the substitute root. Another test observes temporary
+directory cleanup before unlock on transfer error, blocking finalization
+error, and cancellation in the publication worker. No Java, network
+backend, UI or native notifications are used.
+
+No shipped HOLD or mutation probe is enabled. Other direct mutators that
+bypass `runtime::reserve`, settings/root switches, enrollment changes,
+GUI Kill, scheduler execution, and writers outside the cooperating fixture
+such as long-lived Java children are not covered. Same-boot fixture only;
+no power-loss or production restart guarantee.
 
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new

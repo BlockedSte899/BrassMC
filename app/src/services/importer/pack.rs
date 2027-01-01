@@ -1162,4 +1162,4 @@ pub async fn materialize(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

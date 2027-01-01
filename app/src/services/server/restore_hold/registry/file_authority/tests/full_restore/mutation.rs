@@ -6,7 +6,11 @@ use crate::{
         server::{
             manager,
             process::{self as server_process, ControlAction},
-            runtime::{self, ExactDirectory, RestoreMutationGuard, RestoreMutationProbe},
+            restore_hold::registry::Pending,
+            runtime::{
+                self, ExactDirectory, RestoreMutationGuard, RestoreMutationProbe,
+                RestoreProvisionGuard, RestoreProvisionRoot,
+            },
             worlds,
         },
         settings::Settings,
@@ -25,10 +29,17 @@ const MISSING_INDEX: &str = "Restore HOLD: find expected record:";
 const ENROLLMENT: &str = "Restore HOLD registry enrollment is not authorized";
 const DEADLINE: Duration = Duration::from_secs(5);
 
+mod provision;
+
+fn unknown(error: HoldError) -> String {
+    format!("{UNKNOWN}{error}")
+}
+
 struct Probe {
     base: PathBuf,
     index: Registration,
     witness: WitnessRegistration,
+    selected_root: Arc<File>,
     attempts: Mutex<Vec<Option<String>>>,
 }
 
@@ -38,6 +49,7 @@ impl Probe {
             base: fixture.base.path().into(),
             index: fixture.index,
             witness: fixture.witness,
+            selected_root: fixture.selected_root.clone(),
             attempts: Mutex::default(),
         })
     }
@@ -48,12 +60,34 @@ impl Probe {
         id: &str,
         directory: &ExactDirectory,
     ) -> Result<RootPin, String> {
-        let unknown = |error: HoldError| format!("{UNKNOWN}{error}");
+        self.with_registry(selected, |pending, root| {
+            if let Some(held) = pending.iter().find(|hold| hold.key.slot == id) {
+                return Err(start::held(id, held.key.operation));
+            }
+            for hold in pending {
+                hold.verified.map_err(unknown)?;
+            }
+            root.check_operation_directory(id, directory)
+                .map_err(unknown)
+        })
+    }
+
+    fn with_registry(
+        &self,
+        selected: &Path,
+        admit: impl FnOnce(Vec<Pending>, &RootPin) -> Result<(), String>,
+    ) -> Result<RootPin, String> {
         if selected != self.base.join(ROOT_DIR).as_path() {
             return Err(unknown(HoldError::WrongBinding));
         }
         let cwd = try_open_dir(&self.base).map_err(|e| format!("{UNKNOWN}{e}"))?;
-        let root = RootPin::open(&cwd, ROOT_DIR).map_err(unknown)?;
+        let registered = Store::new(&self.selected_root).map_err(unknown)?;
+        let metadata = self
+            .selected_root
+            .metadata()
+            .map_err(|e| format!("{UNKNOWN}{e}"))?;
+        let expected = (Object::from(&metadata), registered.mount);
+        let root = RootPin::open_registered(&cwd, ROOT_DIR, expected).map_err(unknown)?;
         let (local, independent) =
             try_pin_namespaces(&cwd, self.index.binding).map_err(|e| format!("{UNKNOWN}{e}"))?;
         let authority =
@@ -63,16 +97,7 @@ impl Probe {
         // terminal witness fails the pending/empty scan, even when Start can
         // independently revalidate the release for this slot.
         let pending = registry.inspect(&authority).map_err(unknown)?;
-        if let Some(held) = pending.iter().find(|hold| hold.key.slot == id) {
-            return Err(start::held(id, held.key.operation));
-        }
-        for hold in pending {
-            hold.verified.map_err(unknown)?;
-        }
-        authority
-            .root
-            .check_operation_directory(id, directory)
-            .map_err(unknown)?;
+        admit(pending, &authority.root)?;
         Ok(authority.root)
     }
 }
@@ -90,6 +115,28 @@ impl RestoreMutationProbe for Probe {
             .unwrap()
             .push(checked.as_ref().err().cloned());
         Ok(Box::new(checked?))
+    }
+
+    fn check_provision(&self, root: &Path) -> Result<RestoreProvisionGuard, String> {
+        let pin = self.with_registry(root, |pending, pin| {
+            // A future suffix is not a known slot. Even an unrelated HOLD
+            // prevents publication until the whole namespace is proven empty.
+            if let Some(held) = pending.first() {
+                return Err(start::held(&held.key.slot, held.key.operation));
+            }
+            pin.check_configured_selection(root).map_err(unknown)
+        })?;
+        Ok(Box::new(pin))
+    }
+}
+
+impl RestoreProvisionRoot for RootPin {
+    fn check_root(&self, root: &Path) -> Result<(), String> {
+        self.check_configured_selection(root).map_err(unknown)
+    }
+
+    fn pin_stage(&self, root: &Path, stage: &Path) -> Result<File, String> {
+        self.pin_provision_stage(root, stage).map_err(unknown)
     }
 }
 

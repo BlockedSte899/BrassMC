@@ -17,6 +17,19 @@ mod delete_linux;
 pub(crate) type RestoreMutationGuard = Box<dyn Send + Sync>;
 
 #[cfg(all(test, target_os = "linux"))]
+pub(crate) trait RestoreProvisionRoot: Send + Sync {
+    fn check_root(&self, root: &std::path::Path) -> Result<(), String>;
+    fn pin_stage(
+        &self,
+        root: &std::path::Path,
+        stage: &std::path::Path,
+    ) -> Result<std::fs::File, String>;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) type RestoreProvisionGuard = Box<dyn RestoreProvisionRoot>;
+
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) trait RestoreMutationProbe: Send + Sync {
     fn check_mutation(
         &self,
@@ -24,6 +37,8 @@ pub(crate) trait RestoreMutationProbe: Send + Sync {
         id: &str,
         directory: &ExactDirectory,
     ) -> Result<RestoreMutationGuard, String>;
+
+    fn check_provision(&self, root: &std::path::Path) -> Result<RestoreProvisionGuard, String>;
 }
 
 #[derive(Clone, Debug)]

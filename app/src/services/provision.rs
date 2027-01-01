@@ -22,6 +22,9 @@ use std::{
     },
 };
 
+mod staging;
+use staging::Staging;
+
 pub const CORES: [&str; 10] = [
     "velocity", "paper", "purpur", "spigot", "bukkit", "vanilla", "fabric", "quilt", "forge",
     "neoforge",
@@ -264,9 +267,13 @@ impl Default for Dependencies {
 struct Admission {
     core: Arc<CoreState>,
     id: String,
+    #[cfg(all(test, target_os = "linux"))]
+    restore_pin: Option<runtime::RestoreProvisionGuard>,
 }
 impl Drop for Admission {
     fn drop(&mut self) {
+        #[cfg(all(test, target_os = "linux"))]
+        drop(self.restore_pin.take());
         self.core
             .process
             .operations
@@ -287,6 +294,18 @@ async fn admission(
     if expected_epoch.is_some_and(|e| e != core.directory_epoch.load(Ordering::Acquire)) {
         return Err("Settings changed; reopen the form".into());
     }
+    #[cfg(all(test, target_os = "linux"))]
+    let restore_pin = if let Some(probe) = &core.process.restore_mutation_probe {
+        let probe = probe.clone();
+        let selected = settings.servers_dir();
+        let pin = tokio::task::spawn_blocking(move || probe.check_provision(&selected))
+            .await
+            .map_err(|_| "Restore provisioning admission worker failed".to_owned())??;
+        core.process.check_admission()?;
+        Some(pin)
+    } else {
+        None
+    };
     let key = format!("new-job:{id}");
     if !core
         .process
@@ -303,6 +322,8 @@ async fn admission(
         Admission {
             core: core.clone(),
             id: key,
+            #[cfg(all(test, target_os = "linux"))]
+            restore_pin,
         },
     );
     Ok(result)
@@ -456,20 +477,7 @@ async fn finish(
     let root = settings.servers_dir();
     let staging = tokio::task::spawn_blocking({
         let root = root.clone();
-        move || {
-            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-            if std::fs::symlink_metadata(&root)
-                .map_err(|e| e.to_string())?
-                .file_type()
-                .is_symlink()
-            {
-                return Err("Servers directory cannot be a symlink".into());
-            }
-            tempfile::Builder::new()
-                .prefix(".new-job-")
-                .tempdir_in(root)
-                .map_err(|e| e.to_string())
-        }
+        move || Staging::allocate(root, guard)
     })
     .await
     .map_err(|_| "Staging worker failed")??;
@@ -515,13 +523,18 @@ async fn finish(
         .await?;
     check_cancel(&c.cancel)?;
     let c2 = c.clone();
-    let s = settings.clone();
     let req2 = req.clone();
     let (mut meta, staging) = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
+        #[cfg(all(test, target_os = "linux"))]
+        let staging = {
+            let mut staging = staging;
+            staging.recheck()?;
+            staging
+        };
+        let checked_dir = staging.io_path();
         let runtime = jar.strip_prefix('@').unwrap_or(&jar);
         pack::relative(runtime)?;
-        let artifact = dir.join(runtime);
+        let artifact = checked_dir.join(runtime);
         let m = std::fs::symlink_metadata(&artifact)
             .map_err(|_| "Installed server runtime is missing")?;
         if !m.file_type().is_file() || m.len() == 0 {
@@ -541,7 +554,7 @@ async fn finish(
             if !text.contains("libraries/") {
                 return Err("Runtime argument file does not reference loader libraries".into());
             }
-            validate_tree(&dir.join("libraries"), 0, &mut 0)?;
+            validate_tree(&checked_dir.join("libraries"), 0, &mut 0)?;
         } else {
             let f = std::fs::File::open(&artifact).map_err(|e| e.to_string())?;
             let mut archive =
@@ -579,23 +592,23 @@ async fn finish(
                 }
             }
             if matches!(req2.core.as_str(), "fabric" | "quilt") {
-                let server = std::fs::symlink_metadata(dir.join("server.jar"))
+                let server = std::fs::symlink_metadata(checked_dir.join("server.jar"))
                     .map_err(|_| "Installer did not produce the Minecraft server.jar")?;
                 if !server.file_type().is_file() || server.len() == 0 {
                     return Err("Missing Minecraft runtime artifact".into());
                 }
             }
         }
-        std::fs::write(dir.join("eula.txt"), "eula=true\n").map_err(|e| e.to_string())?;
+        std::fs::write(checked_dir.join("eula.txt"), "eula=true\n").map_err(|e| e.to_string())?;
         if req2.core == "velocity" {
             let config = crate::services::server::velocity::VelocityConfig {
                 forwarding_secret: crate::services::server::velocity::generate_secret(),
                 ..Default::default()
             };
-            crate::services::server::velocity::write(&dir, &config)?;
-        } else if !dir.join("server.properties").exists() {
+            crate::services::server::velocity::write(&checked_dir, &config)?;
+        } else if !checked_dir.join("server.properties").exists() {
             crate::services::utils::props::write_properties(
-                &dir.join("server.properties"),
+                &checked_dir.join("server.properties"),
                 &manager::default_server_properties(&req2.name),
             )?;
         }
@@ -629,8 +642,7 @@ async fn finish(
             auto_restart_on_crash: false,
             schedule: Vec::new(),
         };
-        // Guard must survive the blocking work AND commit. Return it alongside
-        // staging rather than dropping while waiting for the config lock.
+        // Return the owner, including admission, to the publication worker.
         meta.id = if meta.id == "exports" {
             "exports-server".into()
         } else if meta.id.is_empty() {
@@ -639,11 +651,10 @@ async fn finish(
             meta.id
         };
         check_cancel(&c2.cancel)?;
-        Ok::<_, String>((meta, (staging, _guard, s)))
+        Ok::<_, String>((meta, staging))
     })
     .await
     .map_err(|_| "Finalization worker failed")??;
-    let (staging, guard, _) = staging;
     let committed = core.settings.lock().await;
     let configuration = core.process.configuration.lock().await;
     runtime::check_directory(&configuration, &settings)?;
@@ -659,22 +670,27 @@ async fn finish(
     // network/installer or slow extraction occurs under it.
     let cancel = c.cancel.clone();
     meta = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
+        #[cfg(target_os = "linux")]
+        let mut staging = staging;
         let base = meta.id.clone();
         for suffix in 0..10000 {
             check_cancel(&cancel)?;
+            #[cfg(all(test, target_os = "linux"))]
+            staging.recheck()?;
             meta.id = if suffix == 0 {
                 base.clone()
             } else {
                 format!("{base}-{suffix}")
             };
-            manager::save_meta(staging.path(), &meta)?;
+            manager::save_meta(&staging.io_path(), &meta)?;
+            #[cfg(all(test, target_os = "linux"))]
+            staging.recheck()?;
             match publish_directory(staging.path(), &root.join(&meta.id)) {
                 Ok(()) => {
                     // After rename this temporary pathname no longer belongs
                     // to us; Drop must not remove a later foreign occupant.
                     #[cfg(target_os = "linux")]
-                    let _published_source = staging.keep();
+                    staging.keep();
                     return Ok(meta);
                 }
                 Err(e)

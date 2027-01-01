@@ -26,6 +26,7 @@ struct Fixture {
     base: tempfile::TempDir,
     index: Registration,
     witness: WitnessRegistration,
+    selected_root: std::sync::Arc<File>,
 }
 
 impl Fixture {
@@ -39,9 +40,19 @@ impl Fixture {
         )
         .unwrap();
         File::open(base.path()).unwrap().sync_all().unwrap();
-        let witness =
-            FileAuthority::provision(&open_dir(&parent), uuid(1), uuid(2), root(base.path()))
-                .unwrap();
+        let pin = root(base.path());
+        // Keep an independently opened, unlocked reference to the enrolled
+        // root. Its inode cannot be recycled while the fixture retains it.
+        let anchor = open_dir(base.path());
+        let selected_root = pin_child(&Store::new(&anchor).unwrap(), ROOT_DIR).unwrap();
+        assert_eq!(
+            pin.identity().unwrap(),
+            (
+                Object::from(&selected_root.metadata().unwrap()),
+                Store::new(&selected_root).unwrap().mount,
+            )
+        );
+        let witness = FileAuthority::provision(&open_dir(&parent), uuid(1), uuid(2), pin).unwrap();
         let dir = profile(base.path());
         let index = Registration {
             binding: witness.binding,
@@ -52,6 +63,7 @@ impl Fixture {
             base,
             index,
             witness,
+            selected_root: std::sync::Arc::new(selected_root),
         }
     }
 

@@ -4,7 +4,7 @@
 use super::{at, decode, encode, fs, Binding, File, HoldError, Object, OpenOptions, Result, Store};
 use crate::services::server::{backups, runtime::ExactDirectory};
 use serde::{Deserialize, Serialize};
-use std::{fs::TryLockError, io, os::unix::fs::OpenOptionsExt};
+use std::{ffi::OsStr, fs::TryLockError, io, os::unix::fs::OpenOptionsExt, path::Path};
 
 pub(super) const ROOT_MARKER: &str = ".restore-hold-root";
 const MARKER_HEADER: &[u8] = b"ZMCRR\x01";
@@ -33,9 +33,26 @@ impl RootPin {
     /// The caller still owns the selection and placement of external storage.
     /// Dropping this pin unlocks the physical object, not its name.
     pub(super) fn open(anchor: &File, leaf: &str) -> Result<Self> {
+        Self::open_checked(anchor, leaf, None)
+    }
+
+    /// The fixture retained this identity at provisioning, not from the
+    /// current settings or a rediscovered name. Compare before flock.
+    pub(super) fn open_registered(
+        anchor: &File,
+        leaf: &str,
+        registered: (Object, u64),
+    ) -> Result<Self> {
+        Self::open_checked(anchor, leaf, Some(registered))
+    }
+
+    fn open_checked(anchor: &File, leaf: &str, registered: Option<(Object, u64)>) -> Result<Self> {
         let parent = Store::new(anchor)?;
         let dir = pin_child(&parent, leaf)?;
         let directory = Object::from(&at("stat candidate servers root", dir.metadata())?);
+        if registered.is_some_and(|expected| expected != (directory, parent.mount)) {
+            return Err(HoldError::WrongBinding);
+        }
         let parent = at("retain trusted servers-root parent", anchor.try_clone())?;
         let anchor = Object::from(&at("stat trusted servers-root parent", parent.metadata())?);
         let leaf = leaf.to_owned();
@@ -55,6 +72,63 @@ impl RootPin {
         };
         pin.check_selection()?;
         Ok(pin)
+    }
+
+    pub(super) fn identity(&self) -> Result<(Object, u64)> {
+        Ok((self.directory, Store::new(&self.dir)?.mount))
+    }
+
+    /// Check the original parent/name and the current configured spelling.
+    /// This is point-in-time evidence, not an atomic pathname publish.
+    pub(super) fn check_configured_selection(&self, path: &Path) -> Result<()> {
+        self.check_selection()?;
+        let parent = path.parent().ok_or(HoldError::WrongBinding)?;
+        if path.file_name().and_then(|name| name.to_str()) != Some(self.leaf.as_str()) {
+            return Err(HoldError::WrongBinding);
+        }
+        let parent = at(
+            "open configured servers-root parent",
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(parent),
+        )?;
+        let store = Store::new(&parent)?;
+        let named = pin_child(&store, &self.leaf)?;
+        if Object::from(&at(
+            "stat configured servers-root parent",
+            parent.metadata(),
+        )?) != self.anchor
+            || (
+                Object::from(&at("stat configured servers root", named.metadata())?),
+                store.mount,
+            ) != self.identity()?
+        {
+            return Err(HoldError::WrongBinding);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pin_provision_stage(&self, root: &Path, path: &Path) -> Result<File> {
+        self.check_configured_selection(root)?;
+        let leaf = path.file_name().ok_or(HoldError::WrongBinding)?;
+        if path.parent() != Some(root) || !leaf.as_encoded_bytes().starts_with(b".new-job-") {
+            return Err(HoldError::WrongBinding);
+        }
+        let parent = Store::new(&self.dir)?;
+        let dir = pin_exact_child(&parent, leaf)?;
+        let id = Object::from(&at("stat provision staging directory", dir.metadata())?);
+        let named = parent.anchored_dir().join(leaf);
+        if id == self.directory
+            || Object::from(&at(
+                "recheck provision staging directory",
+                fs::symlink_metadata(named),
+            )?) != id
+        {
+            return Err(HoldError::WrongBinding);
+        }
+        self.check_configured_selection(root)?;
+        Ok(dir)
     }
 
     /// A point-in-time comparison, not an atomic fence against rename.
@@ -175,6 +249,11 @@ pub(super) fn pin_child(parent: &Store<'_>, leaf: &str) -> Result<File> {
     {
         return Err(HoldError::UntrustedStorage);
     }
+    pin_exact_child(parent, OsStr::new(leaf))
+}
+
+// The caller validated a single component; never open a path from a record.
+fn pin_exact_child(parent: &Store<'_>, leaf: &OsStr) -> Result<File> {
     parent.check_dir()?;
     let dir = at(
         "pin private restore directory",
