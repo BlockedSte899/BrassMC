@@ -15,6 +15,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod scheduler;
+
 const UNKNOWN: &str = "Restore HOLD storage cannot be verified: ";
 const MISSING_INDEX: &str =
     "Restore HOLD storage cannot be verified: Restore HOLD: find expected record:";
@@ -147,29 +149,13 @@ enum End<'a> {
 }
 
 async fn assert_attempt(f: &Fixture, boot: bool, end: End<'_>, remove_at_lookup: Option<PathBuf>) {
-    let mut settings = Settings {
-        servers_dir: f.base.path().join(ROOT_DIR).to_str().unwrap().into(),
-        notify_desktop: false,
-        ..Default::default()
-    };
+    let (core, probe) = fixture_core(f, remove_at_lookup);
+    let settings = core.settings.lock().await.clone();
     let listed = manager::list_servers(&settings);
     let [meta] = listed.as_slice() else {
         panic!("expected exactly the registered fixture server, got {listed:?}");
     };
-    assert_eq!(meta.id, SLOT);
     assert!(meta.auto_start_on_boot);
-    assert!(settings.server_folder(SLOT).join(&meta.jar).is_file());
-    // A broken/missing test seam must not fall back to system Java discovery.
-    let absent = f.base.path().join(JAVA_STUB);
-    assert!(meta.java_path.is_none() && !absent.exists());
-    settings
-        .java_overrides
-        .insert(meta.java, absent.to_str().unwrap().into());
-
-    let probe = Probe::new(f, remove_at_lookup);
-    let mut core = CoreState::new(settings.clone());
-    core.process.restore_start_probe = Some(probe.clone());
-    let core = Arc::new(core);
     let (sink, mut events) = ChannelSink::channel();
     let sink: SharedSink = Arc::new(sink);
     let manual_error = if boot {
@@ -195,24 +181,53 @@ async fn assert_attempt(f: &Fixture, boot: bool, end: End<'_>, remove_at_lookup:
     assert!(events.try_recv().is_err());
     // A fresh lock can be acquired after refusal; there is no permanent lease.
     drop(root(f.base.path()));
-
     let steps = probe.steps.lock().unwrap();
-    let (id, error, expected) = match (end, steps.as_slice()) {
+    let error = assert_steps(&steps, end);
+    if let Some(error_from_start) = manual_error {
+        assert_eq!(error_from_start, error);
+    }
+}
+
+fn fixture_core(f: &Fixture, remove_at_lookup: Option<PathBuf>) -> (Arc<CoreState>, Arc<Probe>) {
+    let mut settings = Settings {
+        servers_dir: f.base.path().join(ROOT_DIR).to_str().unwrap().into(),
+        notify_desktop: false,
+        ..Default::default()
+    };
+    let listed = manager::list_servers(&settings);
+    let [meta] = listed.as_slice() else {
+        panic!("expected exactly the registered fixture server, got {listed:?}");
+    };
+    assert_eq!(meta.id, SLOT);
+    assert!(settings.server_folder(SLOT).join(&meta.jar).is_file());
+    // A broken/missing test seam must not fall back to system Java discovery.
+    let absent = f.base.path().join(JAVA_STUB);
+    assert!(meta.java_path.is_none() && !absent.exists());
+    settings
+        .java_overrides
+        .insert(meta.java, absent.to_str().unwrap().into());
+
+    let probe = Probe::new(f, remove_at_lookup);
+    let mut core = CoreState::new(settings);
+    core.process.restore_start_probe = Some(probe.clone());
+    (Arc::new(core), probe)
+}
+
+fn assert_steps<'a>(steps: &'a [Step], end: End<'_>) -> &'a str {
+    let (id, error, expected) = match (end, steps) {
         (End::BeforeJava(expected), [Step::BeforeJava(id, Some(error))])
         | (
             End::BeforeSpawn(expected),
             [Step::BeforeJava(id, None), Step::Java, Step::BeforeSpawn(error)],
         ) => (id, error, expected),
-        _ => panic!("boot={boot}: unexpected start checkpoints: {steps:?}"),
+        _ => panic!("unexpected Start checkpoints: {steps:?}"),
     };
     assert_eq!(id.as_str(), SLOT);
     assert!(
         error.starts_with(expected),
-        "boot={boot}: expected {expected:?}, got {error:?}"
+        "expected {expected:?}, got {error:?}"
     );
-    if let Some(error_from_start) = manual_error {
-        assert_eq!(&error_from_start, error);
-    }
+    error
 }
 
 async fn assert_both(f: &Fixture, end: End<'_>) {

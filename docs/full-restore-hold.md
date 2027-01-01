@@ -732,11 +732,27 @@ replacement during fake login and check rollback, and show that same-root
 preference saving leaves a missing root absent. No production registration,
 settings load, startup scan or boot admission is added.
 
-No shipped HOLD or mutation probe is enabled. Other direct mutators that
-bypass `runtime::reserve`, enrollment changes, GUI Kill, scheduler execution,
-and writers outside the cooperating fixture such as long-lived Java children
-are not covered. Same-boot fixture only; no power-loss or production restart
-guarantee.
+### Scheduled Start (Linux fixture only)
+
+Three synthetic tests call the real `scheduler_tick` at fixed local times.
+Both receipt-bound trees contain the same due `every` Start rules before
+either backup is written. The tests require the exact `fired` key and Start
+probe trace, not just an empty running map. A retained HOLD after an
+authenticated child exit refuses before Java, a second tick in the same
+minute does not reattempt, and the next due rule sees a deliberately missing
+HOLD from disk and refuses before Java. A verified empty registry and a
+separately witnessed release both reach only the pre-spawn sentinel.
+Release itself does not launch anything. In a released fixture, losing a
+payload file at substituted Java lookup is detected by the final check
+under the same pin. The tests compare fixture identities and bytes, allowing
+only the test's explicit removals or the release's append-only records.
+
+No shipped HOLD or mutation probe is enabled. These tests do not run the
+scheduler loop, scheduled Stop, watchdog, startup before IPC, Java, or a
+server. Other direct mutators that bypass `runtime::reserve`, enrollment
+changes, GUI Kill, and writers outside the cooperating fixture such as
+long-lived Java children are not covered. Same-boot fixture only; no
+power-loss or production restart guarantee.
 
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new

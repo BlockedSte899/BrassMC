@@ -11,7 +11,8 @@ mod retention;
 mod start;
 
 const SLOT: &str = "alpha";
-const META: &[u8] = br#"{"id":"alpha","name":"Alpha","core":"vanilla","java":21,"mc_version":"1.20.4","jar":"server.jar","min_ram":512,"max_ram":1024,"created_at":"fixture","is_proxy":false,"auto_start_on_boot":true}"#;
+// Both receipt-bound trees carry the same schedule from fixture creation.
+const META: &[u8] = br#"{"id":"alpha","name":"Alpha","core":"vanilla","java":21,"mc_version":"1.20.4","jar":"server.jar","min_ram":512,"max_ram":1024,"created_at":"fixture","is_proxy":false,"auto_start_on_boot":true,"schedule":[{"day":"every","hour":12,"minute":34,"action":"start"},{"day":"every","hour":12,"minute":35,"action":"start"}]}"#;
 const JAR: &[u8] = b"fixture jar path, never executed";
 const REGION: &[u8] = b"nested world data";
 const SNAPSHOT: &[u8] = b"in selected ZIP";
