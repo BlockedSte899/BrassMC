@@ -95,11 +95,11 @@ pub(super) async fn execute(
             .ok_or_else(|| Failure::new("not_found", "Server not found"))?;
         let current = core.settings.lock().await;
         check_inventory()?;
-        let lease = runtime::reserve(&core.process, &current, &target.meta.id, false)
+        let lease = runtime::reserve_control(&core.process, &current, &target.meta.id)
             .await
             .map_err(|e| Failure::new("rejected", e))?;
         drop(current);
-        // reserve() may have waited behind a long Start. Settings serialization
+        // Reservation may have waited behind a long Start. Settings serialization
         // alone does not fence inventory publications during that wait. Refuse
         // stale work while the provisional lease still protects the target.
         check_inventory()?;

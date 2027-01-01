@@ -11,6 +11,21 @@ use std::{fs, path::PathBuf, sync::Arc};
 #[cfg(target_os = "linux")]
 mod delete_linux;
 
+// Linux fixture seam only. The opaque owning guard must move with the
+// reservation into workers; a successful scan alone is not a fence.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) type RestoreMutationGuard = Box<dyn Send + Sync>;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) trait RestoreMutationProbe: Send + Sync {
+    fn check_mutation(
+        &self,
+        root: &std::path::Path,
+        id: &str,
+        directory: &ExactDirectory,
+    ) -> Result<RestoreMutationGuard, String>;
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeDraft {
     pub min_ram: String,
@@ -100,6 +115,8 @@ pub struct Reservation {
     directory: ExactDirectory,
     #[cfg(target_os = "linux")]
     stopped: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    restore_pin: Option<RestoreMutationGuard>,
 }
 impl Reservation {
     /// A process-local capability, never reconstructed from CLI/wire data.
@@ -207,6 +224,8 @@ impl ExactDirectory {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
+        #[cfg(all(test, target_os = "linux"))]
+        drop(self.restore_pin.take());
         self.pm
             .operations
             .lock()
@@ -214,12 +233,50 @@ impl Drop for Reservation {
             .remove(&self.id);
     }
 }
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    Mutation {
+        stopped: bool,
+    },
+    #[cfg(target_os = "linux")]
+    Control,
+}
+
 pub async fn reserve(
     pm: &ProcessManager,
     settings: &Settings,
     id: &str,
     stopped: bool,
 ) -> Result<Reservation, String> {
+    reserve_for(pm, settings, id, Purpose::Mutation { stopped }).await
+}
+
+/// CLI Start/Stop share the ordinary process-local reservation, not a
+/// mutation HOLD probe. Start has its own admission path; Stop must not
+/// acquire a HOLD lock or depend on journal readability.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reserve_control(
+    pm: &ProcessManager,
+    settings: &Settings,
+    id: &str,
+) -> Result<Reservation, String> {
+    reserve_for(pm, settings, id, Purpose::Control).await
+}
+
+async fn reserve_for(
+    pm: &ProcessManager,
+    settings: &Settings,
+    id: &str,
+    purpose: Purpose,
+) -> Result<Reservation, String> {
+    #[cfg(not(target_os = "linux"))]
+    let Purpose::Mutation { stopped } = purpose;
+    #[cfg(target_os = "linux")]
+    let stopped = match purpose {
+        Purpose::Mutation { stopped } => stopped,
+        Purpose::Control => false,
+    };
     valid_id(id)?;
     let config = pm.configuration.lock().await;
     pm.check_admission()?;
@@ -231,6 +288,26 @@ pub async fn reserve(
         return Err("Stop the server before this operation".into());
     }
     let directory = ExactDirectory::open(settings, id)?;
+    #[cfg(all(test, target_os = "linux"))]
+    let (directory, restore_pin) = match (purpose, &pm.restore_mutation_probe) {
+        (Purpose::Mutation { .. }, Some(probe)) => {
+            let probe = probe.clone();
+            let settings = settings.clone();
+            let slot = id.to_owned();
+            let checked = tokio::task::spawn_blocking(move || {
+                let pin = probe.check_mutation(&settings.servers_dir(), &slot, &directory)?;
+                directory.recheck(&settings, &slot)?;
+                Ok::<_, String>((directory, Some(pin)))
+            })
+            .await
+            .map_err(|_| "Restore mutation admission worker failed".to_owned())??;
+            // Quit can begin during the fixture's disk scan. No reservation
+            // becomes visible until both admission and the scan have succeeded.
+            pm.check_admission()?;
+            checked
+        }
+        _ => (directory, None),
+    };
     pm.operations
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -241,6 +318,8 @@ pub async fn reserve(
         directory,
         #[cfg(target_os = "linux")]
         stopped,
+        #[cfg(all(test, target_os = "linux"))]
+        restore_pin,
     })
 }
 pub async fn save(

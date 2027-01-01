@@ -2,7 +2,7 @@
 //! which physical root and marker were enrolled; the root cannot enroll itself.
 
 use super::{at, decode, encode, fs, Binding, File, HoldError, Object, OpenOptions, Result, Store};
-use crate::services::server::backups;
+use crate::services::server::{backups, runtime::ExactDirectory};
 use serde::{Deserialize, Serialize};
 use std::{fs::TryLockError, io, os::unix::fs::OpenOptionsExt};
 
@@ -81,6 +81,31 @@ impl RootPin {
         let live = pin_child(&root, &target.id).map_err(|e| e.to_string())?;
         backups::test_exchange::check_target(target, &self.dir, &live)?;
         Ok(live)
+    }
+
+    /// Corroborate both handles chosen by runtime admission. An equivalent
+    /// inode through another mount is not the same enrolled selection.
+    pub(super) fn check_operation_directory(
+        &self,
+        id: &str,
+        directory: &ExactDirectory,
+    ) -> Result<()> {
+        self.check_selection()?;
+        let root = Store::new(&self.dir)?;
+        let live = pin_child(&root, id)?;
+        let live = Object::from(&at("stat enrolled server slot", live.metadata())?);
+        for (handle, expected) in [
+            (directory.parent_handle(), self.directory),
+            (directory.handle(), live),
+        ] {
+            let metadata = at("stat reserved server directory", handle.metadata())?;
+            if Object::from(&metadata) != expected
+                || at("identify reserved server mount", backups::mount_id(handle))? != root.mount
+            {
+                return Err(HoldError::WrongBinding);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn require_unmarked(&self) -> Result<()> {

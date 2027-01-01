@@ -603,6 +603,53 @@ and does not allow any release other than the exact approved transition above.
 This is same-boot process-exit evidence, not power-loss durability,
 production restart registration, or production release or Start wiring.
 
+### Mutation reservation and automatic backup admission (Linux fixture only)
+
+An opt-in per-`ProcessManager` probe runs at the real `runtime::reserve`
+boundary for both stopped and non-stopped mutation reservations. Under the
+existing configuration admission, a blocking worker opens the independently
+registered journals and acquires a fresh nonblocking `RootPin`. It reads
+the witness, index and HOLD from disk and refuses the pending slot, unreadable
+or unknown evidence, an unexpected selection or a competing root owner.
+Terminal release is deliberately **not** authority for mutation; the
+existing Start probe can still independently use a verified release.
+
+Before a clean reservation can be published, the probe corroborates the
+selected root and exact slot's pinned device/inode and mount against
+`ExactDirectory`. The worker also rechecks the configured path while
+holding the pin. The pin moves into the ordinary reservation and hence
+into any worker that owns it. Cancelling an async waiter does not release
+a blocking worker's pin. A refusal creates no reservation; a persistent
+HOLD is not a permanent in-memory lease. The lock is for cooperating
+writers only and does not make later pathname writes atomic against
+external replacement.
+
+Linux CLI Start and Stop use the same ordinary local reservation checks
+without the mutation probe. Start keeps its own checks; Stop does not
+depend on journal readability or reacquire the mutation root lock. This
+does not bypass existing local busy or directory checks. A synthetic
+control test exercises reserved dispatch without IPC or a child: Stop
+reaches the normal “not running” result, pending Start refuses, released
+Start reaches only the pre-spawn sentinel, and empty-manager shutdown
+completes even while another owner holds the root lock.
+
+Four synthetic tests cover a retained HOLD after authenticated child exit,
+both `stopped` flags and refusal of a valid runtime metadata save without
+byte changes, fresh scans after disk evidence loss, unrelated and substituted
+directory selection, lock contention and blocking-worker ownership after
+caller cancellation. The two real periodic tick entry points each encounter
+the probe with an eligible, due schedule. A clean control publishes an
+actual Worlds ZIP and a registered automatic full bundle and prunes aged
+fixture copies on both tracks. With HOLD or unknown evidence, neither tick
+creates or prunes a copy; the fixture compares the server tree, both histories
+and journal bytes before and after.
+
+No shipped HOLD or mutation probe is enabled. This does not cover direct
+mutators that bypass `runtime::reserve`, settings or enrollment changes,
+GUI Kill, scheduler execution, or writers outside the cooperating fixture
+such as long-lived Java children. Same-boot fixture only; no power-loss or
+production restart guarantee.
+
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new
 Windows native test is introduced; the existing Windows Worlds ZIP hold

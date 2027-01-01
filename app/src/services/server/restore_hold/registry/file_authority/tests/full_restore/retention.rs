@@ -21,6 +21,10 @@ mod crash;
 mod released;
 mod witness;
 
+pub(super) fn interrupted_retained(observed: Observed) -> Scenario {
+    crash::interrupted(observed)
+}
+
 const NO_RETENTION: &str = "no independently confirmed retained Restore binding";
 
 fn observe(scenario: &Scenario, key: &Key) -> Observation<(Observed, Option<RetainedOld>)> {

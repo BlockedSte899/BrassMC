@@ -20,7 +20,7 @@ const MISSING_INDEX: &str =
     "Restore HOLD storage cannot be verified: Restore HOLD: find expected record:";
 const MISSING_WITNESS: &str =
     "Restore HOLD storage cannot be verified: Restore HOLD: read trusted registry enrollment:";
-const SPAWN_SENTINEL: &str = "fixture stopped immediately before spawn";
+pub(super) const SPAWN_SENTINEL: &str = "fixture stopped immediately before spawn";
 const JAVA_STUB: &str = "java-must-not-exist";
 
 #[derive(Debug)]
@@ -43,11 +43,21 @@ fn unknown(error: HoldError) -> String {
     format!("{UNKNOWN}{error}")
 }
 
-fn held(slot: &str, operation: Uuid) -> String {
+pub(super) fn held(slot: &str, operation: Uuid) -> String {
     format!("Restore HOLD blocks {slot} ({operation})")
 }
 
 impl Probe {
+    fn new(fixture: &Fixture, remove_at_lookup: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            base: fixture.base.path().to_owned(),
+            index: fixture.index,
+            witness: fixture.witness,
+            steps: Default::default(),
+            remove_at_lookup,
+        })
+    }
+
     fn check(
         &self,
         base: &File,
@@ -105,6 +115,10 @@ impl Probe {
     }
 }
 
+pub(super) fn install_control_probe(fixture: &Fixture, core: &mut CoreState) {
+    core.process.restore_start_probe = Some(Probe::new(fixture, None));
+}
+
 impl RestoreStartProbe for Probe {
     fn check_before_java(&self, selected: &Path, id: &str) -> Result<RestoreBeforeSpawn, String> {
         let result = self.admit(selected, id);
@@ -152,13 +166,7 @@ async fn assert_attempt(f: &Fixture, boot: bool, end: End<'_>, remove_at_lookup:
         .java_overrides
         .insert(meta.java, absent.to_str().unwrap().into());
 
-    let probe = Arc::new(Probe {
-        base: f.base.path().to_owned(),
-        index: f.index,
-        witness: f.witness,
-        steps: Default::default(),
-        remove_at_lookup,
-    });
+    let probe = Probe::new(f, remove_at_lookup);
     let mut core = CoreState::new(settings.clone());
     core.process.restore_start_probe = Some(probe.clone());
     let core = Arc::new(core);

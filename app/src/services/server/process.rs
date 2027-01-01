@@ -67,6 +67,8 @@ pub struct ProcessManager {
     pub console_sessions: ConsoleSessions,
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) restore_start_probe: Option<Arc<dyn RestoreStartProbe>>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) restore_mutation_probe: Option<Arc<dyn super::runtime::RestoreMutationProbe>>,
 }
 
 impl ProcessManager {

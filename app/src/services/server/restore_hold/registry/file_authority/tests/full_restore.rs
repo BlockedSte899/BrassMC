@@ -4,6 +4,7 @@ use crate::services::server::{
     restore_hold::{registry::release::Observed, Key},
 };
 
+mod mutation;
 mod outcome;
 mod release;
 mod retention;

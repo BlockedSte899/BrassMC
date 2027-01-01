@@ -524,6 +524,14 @@ async fn full_backup_tick(state: Arc<CoreState>, now: std::time::SystemTime) -> 
     first.map_or(Ok(()), Err)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn test_full_backup_tick(
+    state: Arc<CoreState>,
+    now: std::time::SystemTime,
+) -> Result<(), String> {
+    full_backup_tick(state, now).await
+}
+
 /// Hourly sweep. `interval` ticks immediately, preserving the first sweep at
 /// manager startup (distinct from starting or stopping a game server).
 pub async fn run_auto_backups(state: Arc<CoreState>, sink: SharedSink) {
