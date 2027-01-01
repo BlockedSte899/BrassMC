@@ -695,11 +695,48 @@ directory cleanup before unlock on transfer error, blocking finalization
 error, and cancellation in the publication worker. No Java, network
 backend, UI or native notifications are used.
 
+### Settings root selection (Linux fixture only)
+
+The real `save_settings` uses the per-manager root-only probe for a changed
+`servers_dir`. For this fixture, independently supplied registrations route
+exact destination spellings before any path is opened. The destination must
+already exist, match the registered physical root and mount, and have a fresh
+verified empty registry. HOLD, terminal release, unknown or missing evidence,
+aliases, substitutions and a busy destination refuse before login startup or
+settings persistence. Existing running and local-operation checks still
+apply. The source is not acquired, updated or released: a manager can leave
+a held A for independently clean B, but cannot return to A while held,
+unknown or terminally released. Clean switches increment the epoch once
+each, including a return to the original root.
+
+Same-root preference saves do not activate a root or consult its journals.
+They still save preferences and any explicit login change, but under the
+probe they do not recreate an absent root and return no root-health verdict.
+Later admission checks diagnose missing or held roots independently.
+
+The fixture classifies on a read-only blocking worker, then holds the
+destination pin across login and disk/configuration/epoch publication,
+rechecking the physical destination before login and before the settings
+write. Its small synchronous fixture commit has no async cancellation point
+from the first side effect through memory publication. A failed recheck after
+login attempts the same login rollback as a failed persistence. It does not
+claim a pathname CAS or rollback of a change by an uncooperative writer
+after that final check. The shipped transaction and its cancellation behavior
+are unchanged.
+
+Four synthetic tests use temp settings and fake login only. They check clean
+A→B→A, held-source departure and fresh Start refusal on A, rejected return
+after HOLD or release, missing/unknown/unregistered/aliased/busy/substituted
+destinations and local lease refusal. They also inject a destination
+replacement during fake login and check rollback, and show that same-root
+preference saving leaves a missing root absent. No production registration,
+settings load, startup scan or boot admission is added.
+
 No shipped HOLD or mutation probe is enabled. Other direct mutators that
-bypass `runtime::reserve`, settings/root switches, enrollment changes,
-GUI Kill, scheduler execution, and writers outside the cooperating fixture
-such as long-lived Java children are not covered. Same-boot fixture only;
-no power-loss or production restart guarantee.
+bypass `runtime::reserve`, enrollment changes, GUI Kill, scheduler execution,
+and writers outside the cooperating fixture such as long-lived Java children
+are not covered. Same-boot fixture only; no power-loss or production restart
+guarantee.
 
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new

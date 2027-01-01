@@ -194,28 +194,62 @@ pub async fn save_settings(
             "Wait for server configuration changes before changing the servers directory".into(),
         );
     }
-    let next = draft.clone();
-    tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(next.servers_dir()).map_err(|e| e.to_string())?;
-        let change = old_autostart.is_some_and(|old| old != desired_autostart);
-        if change {
-            autostart.set_enabled(desired_autostart)?;
+    let selected = draft.servers_dir();
+    let ordinary = |next: crate::services::settings::Settings| {
+        let path = path.clone();
+        let autostart = autostart.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(next.servers_dir()).map_err(|e| e.to_string())?;
+                persist_settings(
+                    &next,
+                    &path,
+                    autostart.as_ref(),
+                    old_autostart,
+                    desired_autostart,
+                    || Ok(()),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
         }
-        if let Err(error) = next.save_to(&path) {
-            if let Some(old) = old_autostart.filter(|_| change) {
-                if let Err(rollback) = autostart.set_enabled(old) {
-                    return Err(format!(
-                        "{error}; login startup rollback failed: {rollback}"
-                    ));
-                }
-            }
-            return Err(error);
-        }
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    *configuration = Some(draft.servers_dir());
+    };
+    #[cfg(all(test, target_os = "linux"))]
+    let _destination_pin = if let Some(probe) = &core.process.restore_mutation_probe {
+        let pin = if draft.servers_dir != committed.servers_dir {
+            let probe = probe.clone();
+            let destination = selected.clone();
+            Some(
+                tokio::task::spawn_blocking(move || probe.check_provision(&destination))
+                    .await
+                    .map_err(|_| "Restore settings admission worker failed".to_owned())??,
+            )
+        } else {
+            None
+        };
+        core.process.check_admission()?;
+        // Fixture-only synchronous commit: no suspension from the first
+        // side effect through publication below. A same-root preference
+        // save writes settings without scanning or recreating the root.
+        persist_settings(
+            &draft,
+            &path,
+            autostart.as_ref(),
+            old_autostart,
+            desired_autostart,
+            || match &pin {
+                Some(pin) => pin.check_root(&selected),
+                None => Ok(()),
+            },
+        )?;
+        pin
+    } else {
+        ordinary(draft.clone()).await?;
+        None
+    };
+    #[cfg(not(all(test, target_os = "linux")))]
+    ordinary(draft.clone()).await?;
+    *configuration = Some(selected);
     if committed.servers_dir != draft.servers_dir {
         core.process.invalidate_consoles();
         core.directory_epoch.fetch_add(1, Ordering::AcqRel);
@@ -226,6 +260,32 @@ pub async fn save_settings(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = draft.clone();
     Ok(draft)
+}
+
+fn persist_settings(
+    next: &crate::services::settings::Settings,
+    path: &std::path::Path,
+    autostart: &dyn crate::services::autostart::Autostart,
+    old: Option<bool>,
+    desired: bool,
+    recheck: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    recheck()?;
+    let change = old.is_some_and(|old| old != desired);
+    if change {
+        autostart.set_enabled(desired)?;
+    }
+    if let Err(error) = recheck().and_then(|()| next.save_to(path)) {
+        if let Some(old) = old.filter(|_| change) {
+            if let Err(rollback) = autostart.set_enabled(old) {
+                return Err(format!(
+                    "{error}; login startup rollback failed: {rollback}"
+                ));
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Starts every server that opted into "launch with the app". Runs once,
