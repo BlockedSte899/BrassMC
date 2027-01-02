@@ -778,6 +778,40 @@ first real `boot_autostart` refuses before Java and the first stopped
 mutation reservation fails without a lease. The intact control reaches
 only the pre-spawn sentinel and obtains a root-lock-owning reservation.
 
+### Fresh-process registration reopen (Linux fixture only)
+
+The parent explicitly enrolls one versioned registration in a dedicated
+`bootstrap/registration` namespace, a sibling of configuration, the servers
+root and the journal namespaces. The record carries the logical binding and
+same-boot device/inode/mount observations of the root, index, witness and
+bootstrap directory. It contains no serialized paths. Enrollment exclusively
+creates the namespace and leaf, syncs the record and directory, checks exact
+readback, then syncs the namespace's parent. Reopen never creates, repairs or
+adopts a registration.
+
+The fresh child uses the exact authenticated fixture invocation and a
+separately supplied bootstrap-directory identity. This is the trust input:
+neither settings nor the index or witness select the bootstrap store. Only
+that store identity and the harness phase/token cross the environment; no
+root/index/witness identity or binding is passed to this activation child.
+Fixed components below the authenticated fixture parent locate the namespace,
+configuration and server root; the child checks the selected root identity
+before flock, then reuses the existing activation code. A readable
+registration does not bypass the independently checked root marker,
+witness, or empty-index requirement. Output is status and diagnostics only.
+
+One test starts eight fresh activation children serially for a clean reopen,
+missing settings, missing or unsupported registration, cross-fixture
+registration substitution, a retained HOLD, a same-spelling bootstrap
+replacement with a byte-identical private record, and a same-spelling
+replacement root. The clean child reaches a synthetic stopped reservation,
+observes the root lock and releases it; there is no server Start. The parent compares
+fixture directory entries and bytes around each invocation. The registration
+namespace is trusted fixture storage, not a cryptographically authenticated
+or rollback-resistant store. This tests a new process on the same Linux
+boot and unchanged mounts, with the parent retaining fixture authority; it
+does not model reboot, power loss or production registration recovery.
+
 No shipped HOLD or mutation probe is enabled. This does not call `lib.rs`
 startup, claim IPC/GUI readiness, or change production settings loading,
 boot admission or restart/recovery. Other direct mutators that bypass

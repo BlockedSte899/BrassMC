@@ -47,11 +47,25 @@ struct Probe {
 
 impl Probe {
     fn new(fixture: &Fixture) -> Arc<Self> {
+        Self::registered(
+            fixture.base.path().into(),
+            fixture.index,
+            fixture.witness,
+            fixture.selected_root.clone(),
+        )
+    }
+
+    fn registered(
+        base: PathBuf,
+        index: Registration,
+        witness: WitnessRegistration,
+        selected_root: Arc<File>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            base: fixture.base.path().into(),
-            index: fixture.index,
-            witness: fixture.witness,
-            selected_root: fixture.selected_root.clone(),
+            base,
+            index,
+            witness,
+            selected_root,
             attempts: Mutex::default(),
         })
     }

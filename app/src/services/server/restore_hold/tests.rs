@@ -9,7 +9,7 @@ use std::{
 
 pub(super) const CHILD_PHASE: &str = "ZINCMC_TEST_RESTORE_HOLD_EXIT_AT";
 pub(super) const CHILD_TOKEN: &str = "ZINCMC_TEST_RESTORE_HOLD_TOKEN";
-const CHILD_MARKER: &str = ".restore-hold-child";
+pub(super) const CHILD_MARKER: &str = ".restore-hold-child";
 const CHILD_ARGS: [&str; 2] = [
     "--exact",
     "services::server::restore_hold::tests::child_exit_before_exchange_leaves_partial_or_complete_hold",

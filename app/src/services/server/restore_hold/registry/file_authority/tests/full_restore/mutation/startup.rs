@@ -5,6 +5,8 @@ use crate::services::server::restore_hold::MAX_RECORD;
 const SETTINGS: &str = "settings.json";
 const BAD_SETTINGS: &str = "Invalid startup fixture settings";
 
+mod registered;
+
 #[derive(serde::Deserialize)]
 struct Selection {
     // Required even though Settings itself permits missing fields.
