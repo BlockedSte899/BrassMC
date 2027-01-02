@@ -18,26 +18,26 @@ use std::{
 mod scheduler;
 
 const UNKNOWN: &str = "Restore HOLD storage cannot be verified: ";
-const MISSING_INDEX: &str =
+pub(super) const MISSING_INDEX: &str =
     "Restore HOLD storage cannot be verified: Restore HOLD: find expected record:";
 const MISSING_WITNESS: &str =
     "Restore HOLD storage cannot be verified: Restore HOLD: read trusted registry enrollment:";
 pub(super) const SPAWN_SENTINEL: &str = "fixture stopped immediately before spawn";
-const JAVA_STUB: &str = "java-must-not-exist";
+pub(super) const JAVA_STUB: &str = "java-must-not-exist";
 
 #[derive(Debug)]
-enum Step {
+pub(super) enum Step {
     BeforeJava(String, Option<String>),
     Java,
     BeforeSpawn(String),
 }
 
 #[derive(Clone)]
-struct Probe {
+pub(super) struct Probe {
     base: PathBuf,
     index: Registration,
     witness: WitnessRegistration,
-    steps: Arc<Mutex<Vec<Step>>>,
+    pub(super) steps: Arc<Mutex<Vec<Step>>>,
     remove_at_lookup: Option<PathBuf>,
 }
 
@@ -50,11 +50,25 @@ pub(super) fn held(slot: &str, operation: Uuid) -> String {
 }
 
 impl Probe {
-    fn new(fixture: &Fixture, remove_at_lookup: Option<PathBuf>) -> Arc<Self> {
+    pub(super) fn new(fixture: &Fixture, remove_at_lookup: Option<PathBuf>) -> Arc<Self> {
+        Self::registered(
+            fixture.base.path().into(),
+            fixture.index,
+            fixture.witness,
+            remove_at_lookup,
+        )
+    }
+
+    pub(super) fn registered(
+        base: PathBuf,
+        index: Registration,
+        witness: WitnessRegistration,
+        remove_at_lookup: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            base: fixture.base.path().to_owned(),
-            index: fixture.index,
-            witness: fixture.witness,
+            base,
+            index,
+            witness,
             steps: Default::default(),
             remove_at_lookup,
         })
@@ -143,7 +157,7 @@ impl RestoreStartProbe for Probe {
 }
 
 #[derive(Clone, Copy)]
-enum End<'a> {
+pub(super) enum End<'a> {
     BeforeJava(&'a str),
     BeforeSpawn(&'a str),
 }
@@ -213,7 +227,7 @@ fn fixture_core(f: &Fixture, remove_at_lookup: Option<PathBuf>) -> (Arc<CoreStat
     (Arc::new(core), probe)
 }
 
-fn assert_steps<'a>(steps: &'a [Step], end: End<'_>) -> &'a str {
+pub(super) fn assert_steps<'a>(steps: &'a [Step], end: End<'_>) -> &'a str {
     let (id, error, expected) = match (end, steps) {
         (End::BeforeJava(expected), [Step::BeforeJava(id, Some(error))])
         | (

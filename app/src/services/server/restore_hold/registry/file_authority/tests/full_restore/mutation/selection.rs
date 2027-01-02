@@ -2,10 +2,19 @@ use super::*;
 use crate::services::autostart::Autostart;
 use std::{ffi::OsString, sync::atomic::Ordering};
 
-struct Routes(BTreeMap<OsString, Arc<Probe>>);
+pub(super) struct Routes(BTreeMap<OsString, Arc<Probe>>);
 
 impl Routes {
-    fn route(&self, root: &Path) -> Result<&Probe, String> {
+    pub(super) fn new(probes: impl IntoIterator<Item = Arc<Probe>>) -> Self {
+        Self(
+            probes
+                .into_iter()
+                .map(|probe| (probe.base.join(ROOT_DIR).into_os_string(), probe))
+                .collect(),
+        )
+    }
+
+    pub(super) fn route(&self, root: &Path) -> Result<&Probe, String> {
         // Do not normalize aliases or open an unregistered destination.
         self.0
             .get(root.as_os_str())
@@ -78,12 +87,8 @@ impl Selection {
         let path = a.base.path().join("settings.json");
         current.save_to(&path).unwrap();
         let mut core = CoreState::new(current);
-        core.process.restore_mutation_probe = Some(Arc::new(Routes(
-            [a, b]
-                .into_iter()
-                .map(|f| (settings(f).servers_dir().into_os_string(), Probe::new(f)))
-                .collect(),
-        )));
+        core.process.restore_mutation_probe =
+            Some(Arc::new(Routes::new([Probe::new(a), Probe::new(b)])));
         Self { core, path }
     }
 

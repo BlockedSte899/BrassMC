@@ -747,12 +747,43 @@ payload file at substituted Java lookup is detected by the final check
 under the same pin. The tests compare fixture identities and bytes, allowing
 only the test's explicit removals or the release's append-only records.
 
-No shipped HOLD or mutation probe is enabled. These tests do not run the
-scheduler loop, scheduled Stop, watchdog, startup before IPC, Java, or a
-server. Other direct mutators that bypass `runtime::reserve`, enrollment
-changes, GUI Kill, and writers outside the cooperating fixture such as
-long-lived Java children are not covered. Same-boot fixture only; no
-power-loss or production restart guarantee.
+These tests do not run the scheduler loop, scheduled Stop, watchdog, Java,
+or a server.
+
+### Headless root activation (Linux fixture only)
+
+A fixture-only initializer reads one explicit `settings.json` leaf relative
+to a caller-pinned private configuration directory. It reuses the existing
+2 KiB fixture record reader: no symlink, hard link, special file, mount
+crossing or unchecked substitution. Missing, malformed or invalid settings
+fail; `servers_dir` must be explicitly present and must not be normalized
+into an allowed selection. Other preference fields use normal settings
+validation. The settings file selects a root; it supplies no registration.
+
+Independently supplied fixture registrations route the exact spelling and
+reuse the provisioning gate: it refuses unregistered, aliased, missing or
+substituted roots, lock contention, pending HOLD, unknown evidence or
+terminal release. An acquired pin spans fresh empty-registry verification,
+`CoreState` construction, installing both per-manager probes and the final
+physical selection check. Initialization does not create roots, change
+settings, enroll a registry, start a server or schedule backups. It returns
+the guarded state, not a cached authorization for later work.
+
+Three synthetic tests compare private fixture data and journals across
+activation and refusal. They include HOLD after authenticated child exit,
+its witnessed release, missing or unsafe settings and loss of either local
+index or independent witness evidence. A clean activation selects one of
+two independently registered roots. After deliberate loss of its local index anchor, the
+first real `boot_autostart` refuses before Java and the first stopped
+mutation reservation fails without a lease. The intact control reaches
+only the pre-spawn sentinel and obtains a root-lock-owning reservation.
+
+No shipped HOLD or mutation probe is enabled. This does not call `lib.rs`
+startup, claim IPC/GUI readiness, or change production settings loading,
+boot admission or restart/recovery. Other direct mutators that bypass
+`runtime::reserve`, enrollment changes, GUI Kill, and external writers
+such as long-lived Java children are not covered. Same-boot fixture only;
+no power-loss guarantee.
 
 Run the suites through the existing Linux `cargo test --workspace --locked` CI
 gate; it has not run for this increment. No Windows record backend or new

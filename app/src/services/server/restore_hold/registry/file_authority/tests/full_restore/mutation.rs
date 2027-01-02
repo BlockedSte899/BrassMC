@@ -31,6 +31,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 
 mod provision;
 mod selection;
+mod startup;
 
 fn unknown(error: HoldError) -> String {
     format!("{UNKNOWN}{error}")
