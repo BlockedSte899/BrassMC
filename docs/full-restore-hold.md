@@ -780,37 +780,49 @@ only the pre-spawn sentinel and obtains a root-lock-owning reservation.
 
 ### Fresh-process registration reopen (Linux fixture only)
 
-The parent explicitly enrolls one versioned registration in a dedicated
+The parent explicitly enrolls one v2 (`ZMCRB\x02`) registration in a dedicated
 `bootstrap/registration` namespace, a sibling of configuration, the servers
-root and the journal namespaces. The record carries the logical binding and
+root and the journal namespaces. The record carries the logical binding,
 same-boot device/inode/mount observations of the root, index, witness and
-bootstrap directory. It contains no serialized paths. Enrollment exclusively
-creates the namespace and leaf, syncs the record and directory, checks exact
-readback, then syncs the namespace's parent. Reopen never creates, repairs or
-adopts a registration.
+bootstrap directory, and a synthetic epoch: two separately typed, distinct,
+non-nil UUIDs for the boot and mount namespace. It contains no serialized
+paths. Enrollment exclusively creates the namespace and leaf, syncs the
+record and directory, checks exact readback, then syncs the namespace's
+parent. Reopen rejects v1 (`ZMCRB\x01`) and unknown versions; it never
+creates, upgrades, repairs or adopts a registration.
 
 The fresh child uses the exact authenticated fixture invocation and a
-separately supplied bootstrap-directory identity. This is the trust input:
-neither settings nor the index or witness select the bootstrap store. Only
-that store identity and the harness phase/token cross the environment; no
-root/index/witness identity or binding is passed to this activation child.
-Fixed components below the authenticated fixture parent locate the namespace,
-configuration and server root; the child checks the selected root identity
-before flock, then reuses the existing activation code. A readable
-registration does not bypass the independently checked root marker,
-witness, or empty-index requirement. Output is status and diagnostics only.
+separately supplied bootstrap-directory identity and current synthetic epoch.
+The harness selects the bootstrap store independently of settings and the
+journals, and supplies the current epoch without consulting any records.
+Only the store identity, current synthetic epoch and harness phase/token
+cross the environment; no root/index/witness identity or logical binding is
+passed this way. The child refuses missing or invalid observations, or a
+change to either identity, before examining or locking the selected root,
+opening configuration or writing. The epoch comparison can only reject; a
+match does not authorize registration or recovery. The child still checks
+the root identity before flock and reuses the existing activation checks
+for the root marker, witness and empty index. The child does not print the
+epoch values.
 
-One test starts eight fresh activation children serially for a clean reopen,
-missing settings, missing or unsupported registration, cross-fixture
-registration substitution, a retained HOLD, a same-spelling bootstrap
-replacement with a byte-identical private record, and a same-spelling
-replacement root. The clean child reaches a synthetic stopped reservation,
-observes the root lock and releases it; there is no server Start. The parent compares
-fixture directory entries and bytes around each invocation. The registration
-namespace is trusted fixture storage, not a cryptographically authenticated
-or rollback-resistant store. This tests a new process on the same Linux
-boot and unchanged mounts, with the parent retaining fixture authority; it
-does not model reboot, power loss or production registration recovery.
+One test starts 14 fresh activation children serially: a clean reopen with
+the same epoch; five epoch denials (boot only changed, mount namespace only
+changed, missing observation, malformed UUID, nil UUID); missing settings;
+missing registration; legacy v1; an unknown version; a retained HOLD;
+cross-fixture registration substitution; a same-spelling bootstrap
+replacement with a byte-identical private record; and a same-spelling
+replacement root. The matching child reaches a synthetic stopped
+reservation and releases its root lock without starting a server. For the
+five epoch denials the parent holds the original clean root locked, so the
+child must report an epoch error rather than lock contention. In-process
+checks with the root path absent also require epoch errors before root
+lookup. Fixture directory entries and bytes are compared around each child.
+
+The registration namespace is trusted fixture storage, not a
+cryptographically authenticated or rollback-resistant store. The test
+assumes the same Linux boot and unchanged mounts. It does not read real
+boot or mount-namespace identifiers, change namespaces, or attest to reboot,
+power loss or production registration recovery.
 
 No shipped HOLD or mutation probe is enabled. This does not call `lib.rs`
 startup, claim IPC/GUI readiness, or change production settings loading,
